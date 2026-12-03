@@ -2006,6 +2006,24 @@ RUN_SIDECAR_NAME = "arwen-global-run.json"
 RUN_CONFIG_COPY_NAME = "arwen-global-run-config.toml"
 
 
+def _toml_basic_string(value) -> str:
+    """``value`` written as a TOML basic string.
+
+    A Windows path put raw between quotes does not read back: its backslashes are TOML escapes,
+    and ``C:\\Users`` is refused as an invalid ``\\U`` escape."""
+    out = []
+    for ch in str(value):
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\u{ord(ch):04X}")
+        else:
+            out.append(ch)
+    return '"' + "".join(out) + '"'
+
+
 def _with_ocean_keys(decoded: str, keys: dict[str, str]) -> str:
     """``decoded`` (a config's TOML text) with ``keys`` set in its ``[ocean]`` table.
 
@@ -2015,7 +2033,7 @@ def _with_ocean_keys(decoded: str, keys: dict[str, str]) -> str:
     table gains one."""
     import re
 
-    lines = [f'{k} = "{v}"' for k, v in keys.items()]
+    lines = [f"{k} = {_toml_basic_string(v)}" for k, v in keys.items()]
     header = re.search(r"^\[ocean\][ \t]*$", decoded, flags=re.M)
     if header is None:
         return decoded.rstrip("\n") + "\n\n[ocean]\n" + "\n".join(lines) + "\n"
@@ -2059,10 +2077,11 @@ def write_run_sidecar(outdir, config_path, surface_series=None, ocean_keys=None)
             # identity is not the checkpoints'.
             import re
 
-            line = f'series = "{surface_series}"'
+            line = f"series = {_toml_basic_string(surface_series)}"
             decoded = text.decode("utf-8")
             if re.search(r"^\[surface_update\]", decoded, flags=re.M):
-                decoded = re.sub(r"^series\s*=.*$", line, decoded, count=1, flags=re.M)
+                # a function as the replacement, so re.sub does not read the path's backslashes
+                decoded = re.sub(r"^series\s*=.*$", lambda _m: line, decoded, count=1, flags=re.M)
             else:
                 decoded = decoded.rstrip("\n") + f"\n\n[surface_update]\n{line}\n"
             text = decoded.encode("utf-8")

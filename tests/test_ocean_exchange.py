@@ -109,7 +109,9 @@ def test_overlap_geometry_matches_exact_hemispheres(grid):
     north_exact = float(area[grid.wet & (lat > 0)].sum())
     # cells that straddle the equator are split by the sampling: bound by the straddling row
     straddle = float(area[grid.wet & (np.abs(lat) < 2.0)].sum())
-    assert abs(w.overlap_area[0] - north_exact) <= straddle
+    # plus the rounding of the two sums: with no wet cell on the equator the straddle is 0, and two sums of
+    # about 2.5e14 m2 taken in a different order differ in their last bits (0.22 m2 on Windows, 1e-15 relative)
+    assert abs(w.overlap_area[0] - north_exact) <= straddle + 1e-13 * north_exact
     assert w.overlap_area.sum() == pytest.approx(float(area[grid.wet].sum()), rel=1e-13)
 
 

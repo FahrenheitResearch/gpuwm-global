@@ -48,3 +48,17 @@ def test_without_the_switches_the_copy_is_the_config_byte_for_byte(tmp_path):
     cfg.write_bytes(BASE.encode("utf-8"))
     write_run_sidecar(tmp_path / "run", cfg)
     assert (tmp_path / "run" / RUN_CONFIG_COPY_NAME).read_bytes() == BASE.encode("utf-8")
+
+
+def test_a_windows_path_reads_back_from_the_copy(tmp_path):
+    """On every platform, a Windows path (backslashes, and a \\U that TOML would take for an escape)
+    reads back from the copy unchanged, for the ocean keys and for --surface-series."""
+    cfg = tmp_path / "c.toml"
+    cfg.write_text(BASE + '\n[surface_update]\nseries = "old"\n', encoding="utf-8")
+    case = 'C:\\Unit\\runs\\case "q"'
+    series = "D:\\data\\unit\\series.npz"
+    write_run_sidecar(tmp_path / "run", cfg, surface_series=series,
+                      ocean_keys={"mode": "coupled_ocean", "coupled_case": case})
+    copy = tomllib.loads((tmp_path / "run" / RUN_CONFIG_COPY_NAME).read_text(encoding="utf-8"))
+    assert copy["ocean"] == {"mode": "coupled_ocean", "coupled_case": case}
+    assert copy["surface_update"] == {"series": series}

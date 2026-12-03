@@ -8,6 +8,8 @@ on the T255 L127 tempo_edmf day (base 10 hPa, order 16, 72 s at the lid): the to
 3-5 times less energy, the +24 h scores against the GDAS analysis move by at most 0.02, and no shipped day sets it.
 These hold the operator to its definition (exactly the drain where its weight is zero, the surface field untouched,
 its own transpose for the adjoint), its keys to all-or-none, and every shipped config to carrying none of it.
+The adjoint's check is in test_arwen_global_top_diffusion_adjoint.py: the adjoint operators import CuPy when they
+load, and tests/conftest.py marks a whole file that reaches CuPy as a card file.
 """
 from __future__ import annotations
 
@@ -113,20 +115,6 @@ def test_the_operator_is_the_drain_where_its_weight_is_zero_and_leaves_the_surfa
     assert np.array_equal(b[:, :2], c[:, :2])
     with pytest.raises(ValueError, match="level weights"):
         top.apply(c[:2], t, 300.0)
-
-
-def test_the_adjoint_reads_the_same_operator_and_it_is_its_own_transpose():
-    from arwen_global.ad.ops import spectral_ad as sad
-
-    t = SphericalHarmonicTransform.create(21)
-    top = ExponentialHyperdiffusion(order=16, e_folding_time_s_at_truncation=720.0, top_order=16,
-                                    top_e_folding_time_s_at_truncation=72.0, top_level_weights=(1.0, 0.5, 0.0))
-    rng = np.random.default_rng(5)
-    x = t.project(rng.standard_normal((3, 22, 22)) + 1j * rng.standard_normal((3, 22, 22)))
-    y = t.project(rng.standard_normal((3, 22, 22)) + 1j * rng.standard_normal((3, 22, 22)))
-    lhs = np.vdot(y, top.apply(x, t, 300.0)).real
-    rhs = np.vdot(sad.diffusion_adj(top, y, t, 300.0), x).real
-    assert abs(lhs - rhs) <= 1e-12 * max(abs(lhs), 1.0)
 
 
 @pytest.mark.parametrize("lines, words", [
