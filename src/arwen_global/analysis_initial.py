@@ -1417,8 +1417,21 @@ def analysis_initial_state(cfg, transform, frame=None, statics=None,
     # terrain is the one the surface pressure moves onto and the statics
     # carry; off returns the coefficients untouched.
     orography_n0 = float(getattr(cfg, "orography_filter_half_degree", 0.0) or 0.0)
+    # [initial] terrain_sampling = "area_mean" (experimental): the transform
+    # reads the cell area mean of the source terrain instead of its bilinear
+    # sample.  phi_src stays the bilinear terrain, the one the bilinear
+    # surface pressure belongs to, so the hypsometric move below starts from
+    # the right surface.  The default "bilinear" runs the lines as before.
+    sampling = getattr(cfg, "terrain_sampling", "bilinear")
+    area_terrain = None
+    if sampling == "area_mean" or getattr(cfg, "orography_filter_drag_variance", False):
+        from .terrain_area_mean import area_mean
+
+        area_terrain = area_mean(np.asarray(frame.fields["terrain_height"].values),
+                                 frame.latitude, frame.longitude, grid, terrain_src)
+    phi_transform = (GRAVITY_M_S2 * area_terrain if sampling == "area_mean" else phi_src)
     phi_spec = filter_orography_coefficients(
-        transform.forward(phi_src), transform, orography_n0)
+        transform.forward(phi_transform), transform, orography_n0)
     phi_model = transform.backend.to_numpy(transform.inverse(phi_spec))
     ln_source = np.log(levels)
     virtual_surface = surface_virtual_temperature(
@@ -1807,6 +1820,15 @@ def analysis_initial_state(cfg, transform, frame=None, statics=None,
             "half_degree": orography_n0,
             "factor": "exp(-ln2*(n(n+1)/(n0(n0+1)))^2), degree 0 kept",
         }
+    if sampling == "area_mean":
+        provenance["terrain_sampling"] = (
+            "area_mean: cos-latitude mean of the source points in each Gaussian cell "
+            "(arwen_global.terrain_area_mean), then the transform")
+    if getattr(cfg, "orography_filter_drag_variance", False):
+        # Not JSON: the runner takes it out before the provenance is written
+        # and adds it to the drag's VAR (runner.add_unresolved_terrain_variance).
+        provenance["_unresolved_terrain_variance_m2"] = (
+            area_terrain - np.asarray(phi_model, dtype=np.float64) / GRAVITY_M_S2) ** 2
     if world_provenance is not None:
         # Absent for Earth: an Earth provenance has the key set it had
         # before worlds existed.

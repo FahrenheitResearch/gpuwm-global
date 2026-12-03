@@ -1,6 +1,7 @@
 """``gpuwm-global ocean ...``: the dynamic ocean's files and its ocean-only run.
 
 * ``build-grid --etopo-bed BED [--etopo-surface SURF] --out ocean-grid-v1.npz``
+  (``--kind tripolar_025``: the opt-in GFSv17-class 1/4 degree x 75 tripolar grid)
 * ``build-init --grid G --valid YYYYMMDDHH --godas-dir D --woa-dir W --out F``
 * ``init-from-state --grid G --base-init F --state S --out F2``: an initial
   file from an ocean-only run's state (a spun-up start), the targets kept
@@ -24,11 +25,19 @@ def add_arguments(parser) -> None:
     grid.add_argument("--etopo-bed", type=Path, required=True)
     grid.add_argument("--etopo-surface", type=Path, default=None)
     grid.add_argument("--out", type=Path, required=True)
+    grid.add_argument("--kind", choices=("regular_1deg", "tripolar_025"), default="regular_1deg",
+                      help="tripolar_025: the opt-in GFSv17-class grid (experimental)")
     init = legs.add_parser("build-init", help="an initial state from GODAS pentads and WOA23")
     init.add_argument("--grid", type=Path, required=True)
     init.add_argument("--valid", required=True, help="YYYYMMDDHH")
-    init.add_argument("--godas-dir", type=Path, required=True)
+    init.add_argument("--godas-dir", type=Path, default=None, help="GODAS pentads (the default start)")
     init.add_argument("--woa-dir", type=Path, required=True)
+    init.add_argument("--start", choices=("godas", "rtofs"), default="godas",
+                      help="the start's source: godas (default) or, on a tripolar grid, rtofs (experimental, "
+                           "opt-in: the day's NOAA RTOFS nowcast; needs --rtofs-dir)")
+    init.add_argument("--rtofs-dir", type=Path, default=None,
+                      help="with --start rtofs: the dated folder 'gpuwm-ocean fetch --date D --analysis rtofs' "
+                           "wrote (it holds rtofs/rtofs_0p25/)")
     init.add_argument("--barotropic", choices=("remove", "godas"), default="remove")
     init.add_argument("--out", type=Path, required=True)
     fs = legs.add_parser("init-from-state", help="an initial file from an ocean-only run's state")
@@ -46,24 +55,42 @@ def add_arguments(parser) -> None:
     run.add_argument("--xp", choices=("cupy", "numpy"), default="cupy")
     run.add_argument("--checkpoint-days", type=float, default=5.0)
     run.add_argument("--sst-restore-days", type=float, default=None,
-                     help="restore the top cell toward GODAS's own SST (the restored arm)")
+                     help="restore the top cell toward GODAS's own SST over this many days (the restored "
+                          "arm); on a tripolar grid it is on by default at GODAS's own rate (its 10 m "
+                          "over 5 days: 1 day on the 2 m top level); 0 turns it off")
+    run.add_argument("--preset", choices=("stage1", "gfsv17"), default=None,
+                     help="the grid's own configuration when omitted: stage1 on the 1 degree grid, "
+                          "gfsv17 (the GFSv17-class configuration, 900 s) on a tripolar grid, where "
+                          "stage1 is refused")
+    run.add_argument("--sea-ice", choices=("none", "mevp_5cat"), default="none",
+                     help="mevp_5cat: the opt-in 5-category mEVP sea ice of the GFSv17-class "
+                          "configuration (experimental; ocean-only, refused in a coupled run)")
+    run.add_argument("--ice-start", type=Path, default=None, help="OISST v2.1 daily file")
+    run.add_argument("--maps", action="store_true", help="draw maps with gpuwm's renderer")
 
 
 def main(args) -> int:
     from .grid import OceanGrid, build_grid
 
     if args.ocean_command == "build-grid":
-        grid, report = build_grid(args.etopo_bed, args.etopo_surface)
+        if args.kind == "tripolar_025":
+            from .tripolar import build_tripolar_grid
+
+            grid, report = build_tripolar_grid(args.etopo_bed, args.etopo_surface)
+        else:
+            grid, report = build_grid(args.etopo_bed, args.etopo_surface)
         report["sha256"] = grid.write(args.out)
         print(json.dumps(report, indent=1, default=str))
         return 0
     if args.ocean_command == "build-init":
         from .init import build_init
 
+        if args.start == "godas" and args.godas_dir is None:
+            raise SystemExit("build-init: --godas-dir is required for the GODAS start")
         grid = OceanGrid.load(args.grid)
         out = build_init(grid, valid=datetime.strptime(args.valid, "%Y%m%d%H"),
                          godas_dir=args.godas_dir, woa_dir=args.woa_dir, out_path=args.out,
-                         barotropic=args.barotropic)
+                         barotropic=args.barotropic, source=args.start, rtofs_dated=args.rtofs_dir)
         print(json.dumps(out, indent=1, default=str))
         return 0
     if args.ocean_command == "init-from-state":
@@ -81,7 +108,11 @@ def main(args) -> int:
                          "--out", str(args.out), "--xp", args.xp, "--checkpoint-days",
                          str(args.checkpoint_days)]
                         + ([] if args.sst_restore_days is None
-                           else ["--sst-restore-days", str(args.sst_restore_days)]))
+                           else ["--sst-restore-days", str(args.sst_restore_days)])
+                        + ([] if args.preset is None else ["--preset", args.preset])
+                        + ["--sea-ice", args.sea_ice]
+                        + ([] if args.ice_start is None else ["--ice-start", str(args.ice_start)])
+                        + (["--maps"] if args.maps else []))
     raise ValueError(args.ocean_command)
 
 

@@ -99,7 +99,13 @@ def pytest_collection_modifyitems(config, items):
             text = Path(source).read_text(encoding="utf-8")
         except OSError:  # pragma: no cover
             continue
-        if _opens_a_device(text) and "gpu" not in item.keywords:
+        # A module can reach a card only through a fixture it imports from
+        # another test file (`from test_x_cuda import cupy`): none of the
+        # spellings above appears in it, so the fixture's name marks it too
+        # (test_arwen_global_snow_fresh_albedo_cuda.py ran unmarked on a
+        # cardless host with CuPy installed and failed four times).
+        uses_device_fixture = "cupy" in getattr(item, "fixturenames", ())
+        if (_opens_a_device(text) or uses_device_fixture) and "gpu" not in item.keywords:
             item.add_marker(pytest.mark.gpu)
         if NO_LOCAL_GPU and item.get_closest_marker("gpu") is not None:
             item.add_marker(_SKIP_LOCAL)
@@ -291,6 +297,22 @@ HAS_GPU = has_gpu()
 
 #: The mark the carved tests already use by name.
 requires_gpu = pytest.mark.skipif(not HAS_GPU, reason="no CUDA GPU / cupy")
+
+
+def as_0_4_0_absorber(cfg):
+    """``cfg`` as every release before 0.5.0 read it: the top absorber's pressure ramp from 50 hPa.
+
+    0.5.0 moved the default absorber to the ln p ramp from 5 hPa (a defect fix, CHANGELOG 0.5.0 Fixed), so
+    every shipped config that names no absorber of its own has a new hash.  A config that restates
+    ``[sponge] absorber_ramp = "pressure"`` runs and hashes as before; this is that restatement on a
+    loaded config, the way the tests holding pinned hashes read an older era's identity.  A config that
+    names its own absorber (the 80-level days) comes back unchanged.
+    """
+    from dataclasses import replace
+
+    if cfg.sponge_absorber_ramp == "log_pressure" and cfg.sponge_base_pa == 500.0:
+        return replace(cfg, sponge_absorber_ramp="pressure", sponge_base_pa=5000.0)
+    return cfg
 
 
 # ------------------------------------------- the static-fields rows variant

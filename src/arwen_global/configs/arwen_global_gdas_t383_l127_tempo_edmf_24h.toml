@@ -1,0 +1,130 @@
+# T383 L127 with the opt-in tempo_edmf physics suite on the semi-Lagrangian
+# core at dt = 300 s for a forecast day: arwen_global_gdas_t255_l127_tempo_edmf_24h
+# at truncation 383 (576 x 1152), dx_m at T383's equatorial spacing and the
+# departure-point extrapolation every shipped day from T383 up takes; nothing
+# else changed.
+#
+# EXPERIMENTAL and OPT-IN, as the T255 day (the suite and the grid).  It does
+# not fit one 32 GB card at any plan (MEASURED 2026-11-28: out of card after
+# step 49 at eight bands, docs/arwen-global-l127.md) and the door refuses it
+# there by name with the 32.10 GiB it proved; it is planned on a bigger card.
+# No skill is claimed.
+#
+[arwen_global]
+schema = "gpuwm.arwen-global-run/v1"
+name = "arwen-global-gdas-t383-l127-tempo-edmf-24h"
+acknowledgement = "research-only-arwen-global-v1"
+backend = "cupy"
+precision = "float32"
+
+[grid]
+truncation = 383
+dealias_factor = 1.5
+
+# 86400/300 = 288 whole steps; 10800/300 = 36-step output cadence.
+[time]
+dt_s = 300.0
+duration_s = 86400.0
+output_interval_s = 10800.0
+integrator = "sl_si"
+minimum_fold_determinant = 0.2
+
+[semilag]
+quasi_monotone = true
+trajectory_iterations = 3
+# The departure-point form of the time extrapolation (Hortal 2002), as on
+# every shipped day from T383 up: the shipped "settls" reads it at the
+# arrival point and puts grid-scale divergent stripes across the fastest
+# jets from T383 up (CHANGELOG 0.2.5).
+extrapolation = "settls_departure"
+
+# NOAA's 127-level GFS coordinate: its level count and its 0.999 Pa top
+# come with the table, so neither is restated here.
+[vertical]
+coordinate = "gfs_l127"
+
+# analysis_mapping is the packaged authority's BARE ID, not a path: the
+# resolver globs rw-wps-<id>-*.mapping.json under gpuwm/authorities and
+# requires exactly one match, so this spelling resolves from an installed
+# wheel as well as from a checkout root.
+[initial]
+mode = "analysis"
+analysis_grib = "cases/baseline-2026090100/gdas.t00z.pgrb2.0p25.f000"
+analysis_mapping = "gdas-mesosphere"
+surface_water_kg_m2 = 500.0
+
+# The T255 127-level tempo_edmf day's options unchanged: radiation every
+# 3000 s (ten whole steps), the land model every step, dx_m at the T383
+# equatorial spacing (the surface layer's grid-spacing
+# branches and the GSL drag read it).
+[physics]
+mode = "arwen-native"
+native_adapter_name = "arwen-cuda-column-suite-v1"
+native_adapter_options = { acknowledgement = "device-pending-arwen-native-physics-v1", start_time_utc = "2026-09-01T00:00:00Z", suite = "tempo_edmf", radiation_interval_s = 3000.0, radiation_column_chunk = 12500, radiation_validation_mode = "fused", land_surface_interval_s = 300.0, dx_m = 34750.0 }
+
+# The eddy absorber ramped in ln p from 0.3 hPa to the 0.01 hPa lid (the
+# 0.5.0 ramp, based higher here).  The 0.4.0 ramp, linear in pressure from 50 hPa,
+# puts 90 percent of the 15-minute lid rate on every ring above about 10 hPa
+# under this lid.  MEASURED 2026-11-28, T255 L127 default suite from GDAS
+# 2026-11-20 00Z, +24 h against the GDAS analysis, RMSE for the 0.4.0 ramp /
+# the ln p ramp from 1 hPa / from 0.3 hPa (persistence): wind at 0.4 hPa
+# 11.64 / 10.86 / 6.51 m/s (7.94), at 1 hPa 11.29 / 6.08 / 4.69 (6.21), at
+# 5 hPa 13.00 / 2.78 / 2.74 (6.02); temperature at 1 hPa 3.90 / 3.94 / 2.72 K
+# (3.23), at 50 hPa 3.67 / 1.00 / 1.00 (1.96); the top level -0.84 / -0.73 /
+# -0.61 K over the day.  The zonal-mean drag keeps its default.
+[sponge]
+absorber_ramp = "log_pressure"
+base_pa = 30.0
+
+# The semi-Lagrangian core's own drain (config.SEMILAG_DIFFUSION_ORDER,
+# MEASURED 2026-09-07 on the dry T255 ladder): order 16 at 12 min at the
+# truncation on the six-point gather keeps 0.973 / 0.915 / 1.025 / 0.965 of
+# the Eulerian core's 500 hPa vorticity power at n = 61-120 / 121-180 /
+# 181-230 / 231-255, where the cubic gather at order 8 and 36 min kept
+# 0.835 / 0.576 / 0.474 / 0.502.
+[diffusion]
+enabled = true
+order = 16
+e_folding_time_s_at_truncation = 720.0
+preserve_degree = 1
+
+[semi_implicit]
+enabled = true
+weight = 1.0
+off_centring_weight = 0.55
+
+[repair]
+mass_fixer = true
+water_fixer = true
+positivity_repair = true
+
+[gates]
+transform_roundtrip_relative_linf = 1.0e-6
+transform_parseval_relative_error = 5.0e-7
+mass_relative_drift = 1.0e-4
+total_water_relative_drift = 1.0e-3
+# physics_water_repair gate, NATIVE-suite sizing (2026-09-01).  The
+# precision-wide 5e-4 envelope (runner._FIXER_ABSORPTION_LIMITS) was
+# measured on the reference suite, which has no kernel-internal closure
+# channel; the native suite has two -- Morrison's rainncv credited 1:1 to
+# the reservoir vs the actual column debit its fp32 process arithmetic
+# applies, and the post-kernel negative-species clamp (tolerance 1e-7 per
+# level-species; the creation ceiling is order 3e-3 kg/m2 at 20 levels and
+# the same order at 40, the column mass being the same) --
+# both genuine fp32 accumulation, NOT booking routes: the CPU repro
+# (water-repair-262, 2026-09-01, real model.step with verbatim-noah water
+# arithmetic, 217,800 column-calls of drip/melt/partition/evap/dew/qfx
+# forcing) put every booking route at <= 2 x 2^-14 = 1.22e-4 kg/m2, the
+# same ledger-summation floor the reference suite reads (~1e-4).
+# Measurement: day 1 of this config on the RTX 5090 (GDAS 2026-08-30 18Z,
+# 1440 steps) read max repair 0.00262451171875 kg/m2 = exactly 43 x 2^-14,
+# the fp32 quantum of the worst column's [512,1024) kg/m2 ledger total.
+# Sizing: 4 x that measured max = 0.010498046875 = 43 x 2^-12, which
+# admits the same 43-quantum excursion class on column totals up to the
+# 4096 kg/m2 binade (the convicted-era worst columns totalled ~1150,
+# where the class reads 5.25e-3) while staying 100x below the smallest
+# booking-route conviction at run scale (1.0943603515625, precip
+# double-entry, fixed 7d7b528d0) and 1e5 below the runoff-store
+# conviction (1072, fixed 89571245d) -- the unbooked-route breakage this
+# gate exists to catch.  Reference configs keep the 5e-4 envelope.
+physics_water_repair_max_step_kg_m2 = 0.010498046875

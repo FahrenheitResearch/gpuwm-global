@@ -228,6 +228,56 @@ class PersistentNativeState:
         # and arithmetic are the ones it had before the plane existed.
         if SURFACE_STRESS_PLANE in self.arrays:
             self._array(SURFACE_STRESS_PLANE, s, 0.0)
+        # Opt-in Noah-MP persistent carriers (only allocated when land_surface == "noahmp").
+        if getattr(self.options, "land_surface", "noah") == "noahmp":
+            from gpuwm.core import noahmp_runtime as _nmp
+            for name in _nmp.NOAHMP_STATE_2D:
+                self._array("noahmp_" + name, s, 0.0)
+            # The integer planes (ISNOW and friends) are int32 to the engine's
+            # glacier and snow drivers.  A checkpoint stores them as written,
+            # and state_from_checkpoint hands every physics array back in the
+            # run's float type, so a restart brought them back float32 and
+            # the first land call refused ("glacier driver requires
+            # contiguous resident f32 planes and i32 ISNOW").  The cast is
+            # exact: the values are small integers.
+            for name in _nmp.NOAHMP_STATE_INT_2D:
+                self._array("noahmp_" + name, s, 0, dtype=self.xp.int32)
+            for name in _nmp.NOAHMP_STATE_SNOW_3D:
+                self._array("noahmp_" + name, (3,) + s, 0.0)
+            for name in _nmp.NOAHMP_STATE_SNOWSOIL_3D:
+                self._array("noahmp_" + name, (3 + len(SOIL_LAYER_THICKNESS_M),) + s, 0.0)
+            for name in ("t2mvxy", "t2mbxy", "q2mvxy", "q2mbxy", "fvegxy"):
+                self._array("noahmp_" + name, s, 0.0)
+            # The convective parts of land_rainbl (kg/m2 since the last land
+            # call): the deep scheme's landed rain and the shallow scheme's,
+            # so Noah-MP is forced as WRF's driver forces it (RAINCV and
+            # RAINSHV apart from RAINNCV, module_sf_noahmpdrv.F:776-786).
+            for name in ("rain_deep", "rain_shallow"):
+                self._array("noahmp_" + name, s, 0.0)
+            self.metadata.setdefault("noahmp_cold_started", False)
+        # Opt-in SAS (cumulus = "gfs_sas") / NSCV cloud base and top index
+        # planes: SAS writes them, NSCV reads them (WRF's HBOT/HTOP).
+        if (
+            getattr(self.options, "cumulus_scheme", None) == "gfs_sas"
+            or getattr(self.options, "shallow_cumulus", "none") == "nscv"
+        ):
+            self._array("sas_hbot", s, 0.0)
+            self._array("sas_htop", s, 0.0)
+        # Opt-in diagnostic subgrid cloud condensate for TEMPO radiation coupling
+        # (only allocated when microphysics == "tempo" and tempo_subgrid_cloud_s > 0).
+        if (
+            getattr(self.options, "microphysics", "morrison") == "tempo"
+            and float(getattr(self.options, "tempo_subgrid_cloud_s", 0.0)) > 0.0
+        ):
+            self._array("tempo_subgrid_qc", v, 0.0)
+            self._array("tempo_subgrid_qi", v, 0.0)
+        # The deep convection's own cloud for the radiation (option
+        # radiation_convective_cloud = "samf"): the latest SAS call's
+        # convective cloud water (kg/kg) and cover, read by the radiation
+        # only.  Not water the model carries: no ledger counts them.
+        if getattr(self.options, "radiation_convective_cloud", "none") == "samf":
+            self._array("cnv_cloud_water", v, 0.0)
+            self._array("cnv_cloud_cover", v, 0.0)
         # Screen-level diagnostics (sfclay t2/th2/q2): seeded from the
         # lowest full level so a state exported before the first surface-
         # layer call still carries a finite value; the first call overwrites

@@ -95,11 +95,15 @@ def test_sections_are_attributed_to_their_own_path_and_summed_per_step():
         profiler.end_step()
     assert profiler.profiled_steps == 2
     rows = {row["section"]: row for row in profiler.summary()}
-    assert rows["step.a"]["host_ms"] == pytest.approx(30.0, abs=8.0)
-    assert rows["step.a.inner"]["host_ms"] == pytest.approx(10.0, abs=5.0)
-    # Two calls of the same section in one step fold into one row.
-    assert rows["step.b"]["host_ms"] == pytest.approx(10.0, abs=5.0)
-    assert rows["step"]["host_ms"] >= rows["step.a"]["host_ms"] + rows["step.b"]["host_ms"]
+    # A sleep never returns early but overshoots on a loaded host, so each time is bounded below by
+    # what was slept and above by the section that holds it, not by the wall clock.
+    a, inner = rows["step.a"]["host_ms"], rows["step.a.inner"]["host_ms"]
+    b, step = rows["step.b"]["host_ms"], rows["step"]["host_ms"]
+    assert inner >= 9.5
+    assert a >= inner + 19.5  # a's own 20 ms and its inner section, attributed to a
+    # Two calls of the same section in one step fold into one row (one call alone is 5 ms).
+    assert b >= 9.5
+    assert step >= a + b
     # Past the window the profiler is inert.
     profiler.begin_step(3)
     assert profiler.active is False

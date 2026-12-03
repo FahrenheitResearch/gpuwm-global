@@ -299,9 +299,20 @@ def imex_step(
     *,
     profiler=None,
     mark=None,
+    paired_rhs=None,
 ):
     """One IMEX step of ``rhs`` (explicit, ``E = F - L``) and the scheme's
     operator ``L`` (implicit through ``scheme.solve_shifted``).
+
+    ``paired_rhs(stage)``, when given, returns ``(rhs(stage), L(stage))``:
+    the explicit residual together with the operator it subtracted.  The
+    model's own right-hand side evaluates ``scheme.linear_tendencies`` on
+    the stage to form ``E = F - L``, so the stage's operator is already in
+    hand and the second evaluation below is the same call on the same
+    state; reusing it removes one operator evaluation per stage and
+    changes no bit (the same arrays the second call would have returned).
+    A caller-supplied ``rhs`` with another split passes None and keeps the
+    separate evaluation.
 
     Returns the advanced state and the semi-implicit metric: the largest
     divergence increment the implicit part contributed over the step,
@@ -347,11 +358,19 @@ def imex_step(
                 with prof.section(f"stage{i}_solve"):
                     stage = scheme.solve_shifted(stage, transform, vertical, dt * a[i, i])
         with prof.section(f"stage{i}_rhs"):
-            explicit = rhs(stage)
+            if paired_rhs is None:
+                explicit = rhs(stage)
+            else:
+                explicit, linear = paired_rhs(stage)
         # The operator at the stage, only where a later coefficient reads it.
         needs_operator = b[i] != 0.0 or any(a[k, i] != 0.0 for k in range(i + 1, stages))
+        # The section stays in the profile schema; under paired_rhs the
+        # operator was measured inside stage{i}_rhs and this one is empty.
         with prof.section(f"stage{i}_linear"):
-            linear = scheme.linear_tendencies(stage, transform, vertical) if needs_operator else None
+            if paired_rhs is None:
+                linear = scheme.linear_tendencies(stage, transform, vertical) if needs_operator else None
+            elif not needs_operator:
+                linear = None
         accumulate = prof.section(f"stage{i}_accumulate")
         accumulate.__enter__()
         # Python floats: a numpy float64 scalar would lift a complex64

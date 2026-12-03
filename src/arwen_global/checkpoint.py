@@ -64,6 +64,9 @@ FLOAT64_PHYSICS_ACCOUNTS = frozenset((
 #: The dynamic ocean's physics-state arrays (ocean_dyn.coupler.PREFIX),
 #: present only under [ocean] mode = "dynamic".
 DYNAMIC_OCEAN_PREFIX = "ocean_dyn_"
+#: The coupled ocean's arrays (ocean_coupled.coupler.PREFIX: the gpuwm-ocean state,
+#: the window's sums, the planes), present only under [ocean] mode = "coupled_ocean".
+COUPLED_OCEAN_PREFIX = "ocean_coupled_"
 
 TRACKER_KEYS = (
     "maximum_spectral_cfl",
@@ -1016,10 +1019,18 @@ def state_from_checkpoint(
                     # (arwen_global.ocean_dyn.model.STATE_DTYPES), in every
                     # run precision.
                     or name.removeprefix("physics__").startswith(DYNAMIC_OCEAN_PREFIX)
+                    or name.removeprefix("physics__").startswith(COUPLED_OCEAN_PREFIX)
                     # The stochastic pattern state is float64 in every run
                     # precision (arwen_global.stochastic), so a restart
                     # continues the same AR(1) sequence bit for bit.
                     or name.removeprefix("physics__").startswith("stochastic_")
+                    # Integer planes (Noah-MP's snow-layer count ISNOW and
+                    # its growing-season flag, the tempo_edmf suite) stay
+                    # integers: cast to the float type, a restart of that
+                    # suite stopped on its first step in the glacier driver,
+                    # which takes ISNOW as int32 only.  No default run
+                    # carries an integer plane, so its restart is unchanged.
+                    or np.issubdtype(value.dtype, np.integer)
                     else backend.float_dtype
                 ),
             )

@@ -14,15 +14,15 @@ tree the package was cut from. It does not say which differences are on
 purpose, which is what this one is for.
 
 **Which engine the rows describe.** The rows below were measured against
-gpuwm 2.8.5. This release needs gpuwm 3.0.5, and against 3.0.5 the same
+gpuwm 2.8.5. This release needs gpuwm 3.0.8; against 3.0.5 the same
 measurement (`tools/fingerprint_engine_divergence.py`, 2026-11-23) finds
 1,030 differences no row covers yet and 430 of the 963 rows that no longer
 match (counted as `tests/test_engine_divergence.py` counts them), most
 of them in `core/physics.py` and `core/rrtmgp.py`: the engine moved between
-the two versions. Until the rows are re-measured and classified at 3.0.5,
+the two versions. Until the rows are re-measured and classified,
 read them as a record of 2.8.5, and the two tests that hold them to an
-installed engine skip on 3.0.5. What the carried physics reaches in the
-engine is pinned separately at 3.0.5 (the 49 seam files `doctor` checks).
+installed engine skip on 3.0.8. What the carried physics reaches in the
+engine is pinned separately at 3.0.8 (the 49 seam files `doctor` checks).
 
 ## How to use it
 
@@ -113,7 +113,31 @@ normalisation exactly and is what recomputes it.
   Blackwell cards only. The longwave lid fix then added two hunks, measured on the same engine, filed as `RRTMGP-26`. The valid-year gas selection added one more, measured on the same engine, filed as `RRTMGP-27`. The in-cloud path factor added three, measured on the same engine, filed as `RRTMGP-28`. The 2.8.0 baseline
   before it is in the git history of this file; it read 361 hunks forward
   from 2.7.3, dropped 14 and read 66 new ones.
-* **Where the rows stand at 0.4.0 (2026-11-22).** The declared range is
+* **Where the rows stand at 0.5.0 (2026-11-28).** The declared range is
+  `gpuwm>=3.0.8,<3.1`. The rows were not re-baselined: they still name
+  2.8.5 (and 2.9.13 for the four marked so below), and the two comparison
+  nodes skip, naming both versions. The engine seam is re-pinned at 3.0.8:
+  fourteen of its 49 files moved against 3.0.7 (`config.py`,
+  `core/state.py`, `core/preflight.py`, `physics_compat.py`,
+  `physics_vertical_contract.py`, `data_assets.py`, `core/microphysics.py`,
+  `core/noahmp_runtime.py`, `core/mynn_pbl_runtime.py`,
+  `core/rrtmg_legacy.py`, `core/refl.py`, `core/kf.py`,
+  `ingest/wrf_ozone.py`, `kernel_compile_notice.py`), none in a part the
+  default suite runs: configuration fields with off defaults, the
+  adjoint's seam markers, memory pricing, the engine's own RTE+RRTMGP
+  layer count (this package carries its own), opt-in Noah-MP, MYNN and
+  legacy RRTMG paths, the engine's Morrison REFL_10CM, which leaves out
+  WRF's melting-snow term outside exact mode (this package's forecast never
+  computes REFL_10CM; the reflectivity constants the carried float64 mirror
+  reads did not move), Kain-Fritsch phase rows for more microphysics
+  schemes (bound here only at `cu_physics = 1`, which no shipped suite
+  selects), an opt-in blocked ozone interpolation behind an engine switch
+  (the climatology loader and time weights the carried radiation reads did
+  not move), and the engine's kernel-compile notice, which moves no number.
+  At 3.0.7 one file had moved against 3.0.5,
+  `core/preflight.py`, in two places this package does not reach.
+  `gpuwm/core/constants.py` did not move.
+* **Where the rows stood at 0.4.0 (2026-11-22).** The declared range was
   `gpuwm>=3.0.5,<3.1`. The rows were not re-baselined at 3.0.5: they still
   name 2.8.5 (and 2.9.13 for the four marked so below), and the two
   comparison nodes skip, naming both versions. The engine seam is re-pinned

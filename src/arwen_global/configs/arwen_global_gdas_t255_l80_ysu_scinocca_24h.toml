@@ -55,7 +55,11 @@ coordinate = "ifs_class"
 nlev = 80
 p_top_pa = 100.0
 
+# The 80-level days keep the absorber they were graded with (0.4.0): the
+# pressure ramp from 50 hPa.  The 0.5.0 default (the ln p ramp from 5 hPa)
+# was measured on the 40-level days only.
 [sponge]
+absorber_ramp = "pressure"
 base_pa = 5000.0
 lid_relaxation_time_s = 600.0
 

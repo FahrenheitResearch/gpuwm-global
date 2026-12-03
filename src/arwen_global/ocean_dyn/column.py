@@ -6,11 +6,72 @@ Arrays are (nz, ...) with the solve along axis 0; a row whose thickness is 0
 solved in the same pass."""
 from __future__ import annotations
 
+from functools import lru_cache
+
+
+@lru_cache(maxsize=2)
+def _thomas_cuda(dtype_name):
+    import cupy
+
+    scalar, mul, div = {"float32": ("float", "__fmul_rn", "__fdiv_rn"),
+                        "float64": ("double", "__dmul_rn", "__ddiv_rn")}[dtype_name]
+    source = r"""
+    extern "C" __global__ void solve_columns(
+        const Real* a, const Real* b, const Real* c, const Real* d,
+        Real* cp, Real* x, long long ncol, int levels)
+    {
+        const long long col = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+        if (col >= ncol) return;
+        long long index = col;
+        Real upper = DIV(c[index], b[index]);
+        Real rhs = DIV(d[index], b[index]);
+        cp[index] = upper;
+        x[index] = rhs;
+        for (int level = 1; level < levels; ++level) {
+            index += ncol;
+            const Real diagonal = b[index] - MUL(a[index], upper);
+            upper = DIV(c[index], diagonal);
+            rhs = DIV(d[index] - MUL(a[index], rhs), diagonal);
+            cp[index] = upper;
+            x[index] = rhs;
+        }
+        for (int level = levels - 2; level >= 0; --level) {
+            index -= ncol;
+            rhs = x[index] - MUL(cp[index], rhs);
+            x[index] = rhs;
+        }
+    }
+    """.replace("Real", scalar).replace("MUL", mul).replace("DIV", div)
+    # Each original CuPy ufunc rounded once. Preserve its multiply and subtract
+    # boundaries and its IEEE division when combining the recurrences.  The
+    # products and quotients are the round-to-nearest intrinsics, which are
+    # never merged into a multiply-add: gpuwm's default ("fast") numerics drop
+    # --fmad=false at the compile boundary (gpuwm/numerics.py), and with plain
+    # operators the kernel then contracts and differs from the ufuncs by an
+    # ulp (measured on a 16 GB sm_120 card, CuPy 14.2, NVRTC 13.4).
+    return cupy.RawKernel(source, "solve_columns",
+                          options=("--fmad=false", "--prec-div=true", "--ftz=false"))
+
 
 def thomas(a, b, c, d, xp):
     """Solve a_k x_{k-1} + b_k x_k + c_k x_{k+1} = d_k (a_0 and c_{n-1}
     ignored)."""
     n = b.shape[0]
+    if (xp.__name__ == "cupy" and n > 0 and b.size > 0
+            and b.dtype.name in ("float32", "float64")
+            and all(v.shape == b.shape and v.dtype == b.dtype for v in (a, c, d))):
+        import numpy as np
+
+        ncol = b.size // n
+        cp = xp.empty(b.shape, dtype=b.dtype)
+        x = xp.empty(b.shape, dtype=b.dtype)
+        inputs = tuple(xp.ascontiguousarray(v) for v in (a, b, c, d))
+        threads = 128
+        _thomas_cuda(b.dtype.name)(
+            ((ncol + threads - 1) // threads,), (threads,),
+            (*inputs, cp, x, np.int64(ncol), np.int32(n)),
+        )
+        return x
     cp = xp.empty_like(b)
     dp = xp.empty_like(d)
     cp[0] = c[0] / b[0]
@@ -102,7 +163,13 @@ def by_rows(fn, nchunks: int, ny: int, _xp, *args, **kwargs):
     column is unchanged).  An array argument whose axis -2 has ``ny``
     entries is sliced there; everything else is passed whole.  ``fn``
     returns an array, a tuple of arrays or a dict of arrays."""
-    if nchunks <= 1:
+    # A 262144-element FP64 field occupies 2 MiB. For these small
+    # independent solves the full workspace is modest and row splitting
+    # just repeats each kernel launch. Keep the requested split for KPP,
+    # which has level reductions, and for large ocean grids.
+    if (nchunks <= 1 or
+            (_xp.__name__ == "cupy" and fn in (thomas, implicit_diffusion)
+             and args and args[0].size <= 262144)):
         return fn(*args, **kwargs)
     edges = [round(ny * i / nchunks) for i in range(nchunks + 1)]
 
@@ -112,18 +179,28 @@ def by_rows(fn, nchunks: int, ny: int, _xp, *args, **kwargs):
             return a[..., j0:j1, :]
         return a
 
-    parts = []
+    # each block's results are copied into the whole arrays at once and dropped, so the
+    # blocks' results and the joined arrays are never held together (the same values as a
+    # concatenation of the blocks)
+    out = None
     for j0, j1 in zip(edges[:-1], edges[1:]):
         if j1 <= j0:
             continue
-        parts.append(fn(*[cut(a, j0, j1) for a in args],
-                        **{k: cut(v, j0, j1) for k, v in kwargs.items()}))
-    first = parts[0]
-    if isinstance(first, dict):
-        return {k: _xp.concatenate([p[k] for p in parts], axis=-2) for k in first}
-    if isinstance(first, tuple):
-        return tuple(_xp.concatenate([p[i] for p in parts], axis=-2) for i in range(len(first)))
-    return _xp.concatenate(parts, axis=-2)
+        part = fn(*[cut(a, j0, j1) for a in args], **{k: cut(v, j0, j1) for k, v in kwargs.items()})
+        items = part.items() if isinstance(part, dict) else enumerate(part if isinstance(part, tuple) else (part,))
+        if out is None:
+            out = {k: _xp.empty(v.shape[:-2] + (ny,) + v.shape[-1:], dtype=v.dtype) for k, v in items}
+            items = part.items() if isinstance(part, dict) else enumerate(
+                part if isinstance(part, tuple) else (part,))
+        for k, v in items:
+            out[k][..., j0:j1, :] = v
+        kind = dict if isinstance(part, dict) else (tuple if isinstance(part, tuple) else None)
+        del part, items
+    if kind is dict:
+        return out
+    if kind is tuple:
+        return tuple(out[i] for i in range(len(out)))
+    return out[0]
 
 
 __all__ = ["by_rows", "implicit_diffusion", "thomas"]

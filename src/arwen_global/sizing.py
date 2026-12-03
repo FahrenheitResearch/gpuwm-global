@@ -387,8 +387,15 @@ DEVICE_PEAK_MEASURES = (
 
 def legendre_runtime_bytes(truncation: int, nlat: int, itemsize: int,
                            band: int = DEFAULT_BAND,
-                           streaming: bool = False) -> int:
+                           streaming: bool = False,
+                           retain: bool = False) -> int:
     """Term 1: the three packed tables and their three expansion scratches.
+
+    ``retain=True`` (``[memory] retain_legendre_bands``, experimental)
+    holds every band's dense expansion in place of the one-band scratch:
+    ``(T+1)**2 x nlat`` elements per table
+    (BandedLegendreTable.retained_elements; the first band shares its
+    packed block, so this errs one band high, the admitting-safe side).
 
     The band is the transform's own ``legendre_band``, which became a
     reachable door on 2026-09-06 and which the packed table's size
@@ -412,7 +419,11 @@ def legendre_runtime_bytes(truncation: int, nlat: int, itemsize: int,
         elements = int(band) * (int(truncation) + 1) * int(nlat)
         return elements * (2 * _HOST_TABLE_ITEMSIZE + 2 * itemsize)
     packed = packed_table_elements(truncation, nlat, band)
-    scratch = expansion_scratch_elements(truncation, nlat, band)
+    if retain:
+        t1 = int(truncation) + 1
+        scratch = t1 * t1 * int(nlat)
+    else:
+        scratch = expansion_scratch_elements(truncation, nlat, band)
     return DEVICE_LEGENDRE_TABLES * (packed + scratch) * itemsize
 
 
@@ -1220,6 +1231,13 @@ class GlobalMemoryEstimate:
     #: prices a run at a larger one (:func:`completed_plan_ceiling`).
     #: Appended last.
     semilag_gather_batch: int = SEMILAG_DEFAULT_GATHER_BATCH
+    #: A named physics suite's own device bytes beyond the default column
+    #: suite the fit was measured on (physics_suites.PhysicsSuite.
+    #: device_arrays_per_level, counted per grid point and level in float32
+    #: equivalents from the suite's measured peaks).  Held whole at every
+    #: band count: the suite's state and workspaces do not band.  Zero with
+    #: no suite.  Appended last.
+    physics_suite_bytes: int = 0
 
     @property
     def resident_bytes(self) -> int:
@@ -1253,7 +1271,8 @@ class GlobalMemoryEstimate:
                 + self.surface_grid_bytes + self.resident_grid_bytes
                 + self.working_grid_bytes + self.physics_column_bytes
                 + self.cumulus_column_bytes + self.fixed_bytes
-                + self.trajectory_bytes + self.ocean_dynamic_bytes)
+                + self.trajectory_bytes + self.ocean_dynamic_bytes
+                + self.physics_suite_bytes)
 
     @property
     def host_peak_bytes(self) -> int:
@@ -1338,6 +1357,12 @@ class GlobalMemoryEstimate:
                  "fitted; inside the one-band envelope above; a banded peak "
                  "carries it at one band's rows plus a "
                  f"{self.semilag_halo_rows}-row halo either side)"))
+        if self.physics_suite_bytes:
+            rows.append(
+                ("physics suite", self.physics_suite_bytes,
+                 "the named physics suite's state and workspaces beyond the default "
+                 "column suite, per grid point and level from its measured peaks "
+                 "(counted, not fitted; held whole at every band count)"))
         if self.ocean_dynamic_bytes:
             rows.append(
                 ("dynamic ocean", self.ocean_dynamic_bytes,
@@ -1439,7 +1464,8 @@ def estimate_global_memory(cfg) -> GlobalMemoryEstimate:
         float_itemsize=itemsize,
         complex_itemsize=complex_itemsize,
         legendre_table_bytes=legendre_runtime_bytes(
-            cfg.truncation, nlat, itemsize, band, streaming),
+            cfg.truncation, nlat, itemsize, band, streaming,
+            retain=bool(getattr(cfg, "retain_legendre_bands", False))),
         legendre_build_bytes=legendre_build_bytes(
             cfg.truncation, nlat, itemsize, band, streaming),
         spectral_state_bytes=math.ceil(
@@ -1507,7 +1533,65 @@ def estimate_global_memory(cfg) -> GlobalMemoryEstimate:
             getattr(getattr(cfg, "semilag", None), "gather_batch",
                     SEMILAG_DEFAULT_GATHER_BATCH)
             or SEMILAG_DEFAULT_GATHER_BATCH),
+        physics_suite_bytes=(_physics_suite_bytes(cfg, nlev, points) if cupy else 0),
     )
+
+
+def _physics_suite_bytes(cfg, nlev: int, points: int) -> int:
+    """0 unless the config names a physics suite whose row prices its own
+    device bytes (physics_suites.PhysicsSuite.device_arrays_per_level and
+    device_fixed_bytes)."""
+    options = getattr(cfg, "native_adapter_options", None) or {}
+    name = options.get("suite") if isinstance(options, dict) else None
+    if not name:
+        return 0
+    from .physics.physics_suites import PHYSICS_SUITES
+
+    row = PHYSICS_SUITES.get(str(name).strip().lower())
+    if row is None:
+        return 0
+    return (int(row.device_fixed_bytes)
+            + math.ceil(float(row.device_arrays_per_level) * nlev * points * 4))
+
+
+#: A NAMED SUITE'S MEASURED CARD FLOORS.  A run of the suite at this shape
+#: ran out of the card at the door's plan, so no plan of the shape, at any
+#: band count or spill, is priced under the card that run proved it needs;
+#: the door then refuses the shape on a smaller card, saying so, and admits
+#: it on a card that has the room.  A floor binds every truncation and level
+#: count at or above its own (a larger grid needs no less).  THE BREAKAGE:
+#: the door priced T383 L127 tempo_edmf at 25.83 GiB of card and admitted
+#: it on a 32 GB card, where it ran out after step 49.
+NAMED_SUITE_CARD_FLOORS = (
+    {
+        "suite": "tempo_edmf", "truncation": 383, "nlev": 127,
+        # The card total (32,607 MiB) less the 62 MiB it had free, plus the
+        # 321 MiB it was asked for: the least the run needed.
+        "card_bytes_at_least": 34_462_790_656,
+        "measured_on": "2026-11-28", "device": "a 32 GB sm_120 card",
+        "run": "T383 L127 tempo_edmf, GDAS 2026-11-20 00Z, through the door "
+               "at its eight-band plan with every slice parked (priced 25.83 "
+               "GiB of card against 30.90 free), TEMPO's work area held: out "
+               "of card after step 49, 28,951,866,368 bytes live, the pool "
+               "holding 30.04 GiB, 62 MiB free when 321 MiB was asked",
+    },
+)
+
+
+def named_suite_card_floor(cfg, estimate) -> dict | None:
+    """The :data:`NAMED_SUITE_CARD_FLOORS` row binding ``cfg``'s suite at
+    this shape, or ``None``."""
+    options = getattr(cfg, "native_adapter_options", None) or {}
+    name = options.get("suite") if isinstance(options, dict) else None
+    if not name:
+        return None
+    name = str(name).strip().lower()
+    for row in NAMED_SUITE_CARD_FLOORS:
+        if (row["suite"] == name
+                and int(estimate.truncation) >= int(row["truncation"])
+                and int(estimate.nlev) >= int(row["nlev"])):
+            return row
+    return None
 
 
 def semilag_banded_held_arrays(cfg) -> int:
@@ -2887,6 +2971,7 @@ def plan_run_memory(cfg, free_bytes: int | None, estimate=None,
         )
     declared_bands = int(getattr(cfg, "latitude_bands", 0) or 0)
     sizes = dict(census) if census else _spill_census_estimate(cfg, estimate)
+    suite_floor = named_suite_card_floor(cfg, estimate)
     priced_spill = bool(sizes) and any(int(v) > 0 for v in sizes.values())
     # THE RADIATION CHUNK IS PART OF THE ALLOCATION PATTERN, so it is part
     # of what the plan is priced at.  MEASURED 2026-09-06, twice in the
@@ -2911,13 +2996,17 @@ def plan_run_memory(cfg, free_bytes: int | None, estimate=None,
         # measurement, with no model margin, because a live peak is the
         # plan's own and read the same on every run of it.
         ceiling = completed_plan_ceiling(estimate, bands, slices)
+        # The completed runs were measured on the column suites a config
+        # spells option by option; a named suite's own bytes stand beside
+        # what they held (GlobalMemoryEstimate.physics_suite_bytes).
+        suite_bytes = int(getattr(estimate, "physics_suite_bytes", 0) or 0)
         # A row at exactly this plan IS the figure, above or below the
         # model; a lighter row bounds it from above.
         capped = ceiling is not None and (
             completed_plan_is_exact(estimate, bands, slices, ceiling)
-            or int(ceiling["peak_used_bytes"]) < live)
+            or int(ceiling["peak_used_bytes"]) + suite_bytes < live)
         if capped:
-            live = int(ceiling["peak_used_bytes"])
+            live = int(ceiling["peak_used_bytes"]) + suite_bytes
         # A plan that parks anything is priced at the SPILLED population's
         # fragmentation, because the tier is what makes a run fragment
         # that way: crediting the parked bytes and then charging the
@@ -2938,6 +3027,23 @@ def plan_run_memory(cfg, free_bytes: int | None, estimate=None,
             card = int(measured["card_bytes_measured"])
             pool = int(measured.get("pool_limit_bytes")
                        or measured["held_bytes"])
+        elif suite_bytes:
+            # A NAMED SUITE ON A PLAN THE DEFAULT SUITE'S CARD WAS MEASURED
+            # AT is priced at no less than that card and that pool plus the
+            # suite's own bytes.  MEASURED 2026-11-28, RTX 5090, the door
+            # holding the pool to its price: the tempo_edmf T255 L127 day at
+            # one band was priced at 20.64 GiB of card from the resident
+            # pool ratio (x1.0872 on its live figure) and took 24,378 MiB,
+            # the pool lifted from 19.90 to 22.56 GiB (held/live 1.231), and
+            # its step ran 7.233 s against 4.870 with the pool unheld, the
+            # pool thrashing at a limit set under what it needed.
+            row = measured_card_row(estimate, bands, slices, for_suite=True)
+            if row is not None:
+                card = max(card, int(row["card_bytes_measured"]) + suite_bytes)
+                pool = max(pool, int(row.get("pool_limit_bytes")
+                                     or row["held_bytes"]) + suite_bytes)
+        if suite_floor is not None:
+            card = max(card, int(suite_floor["card_bytes_at_least"]))
         # The kept cuFFT plans, charged on top of every figure (fitted or
         # measured), at what they were measured to add at this size.
         kept_plans = fft_plan_cache_bytes(estimate.truncation)
@@ -3084,7 +3190,13 @@ def plan_run_memory(cfg, free_bytes: int | None, estimate=None,
             f"({widest_bands})"
             + ("" if not slices else " with every slice parked")
             + f" still prices at {card / GIB:.2f} GiB of card against "
-            f"{int(free_bytes) / GIB:.2f} GiB free"),
+            f"{int(free_bytes) / GIB:.2f} GiB free"
+            + ("" if suite_floor is None else
+               f" (the {suite_floor['suite']} suite at T"
+               f"{suite_floor['truncation']} L{suite_floor['nlev']} and up "
+               f"needs at least "
+               f"{int(suite_floor['card_bytes_at_least']) / GIB:.2f} GiB of "
+               f"card, measured: {suite_floor['run']})")),
     )
 
 
@@ -3574,6 +3686,89 @@ COMPLETED_PLAN_PEAKS = (
                "door had refused before this row, read 12.49 GiB live, "
                "14.64 held, 15,746 MiB of card and 1.418 s a step",
     },
+    # THE 127-LEVEL T255 DAYS (NOAA's GFS 127-level table, [vertical]
+    # coordinate = "gfs_l127").  The calibration table's level counts are 20,
+    # 40 and 48, so the model scales its levelled terms to 127 by structure
+    # and read 28.98 GB live for the one-band plan (32.16 GiB of card) and
+    # 26.08 GB for the eight-band plan with the host tier, where the two
+    # runs below held 16.59 and 9.52: the door refused one band on a 32 GB
+    # card and took eight bands with everything parked.  Neither run's pool
+    # was held to a limit, so held_bytes and card_bytes_measured are what an
+    # unheld pool took on a card with room (the pool grows into it): the
+    # figures bound the plan from above.  A row bounds every config of the
+    # shape, so the tempo_edmf day is priced at it plus its suite's own bytes.
+    {
+        "label": "T255 L127 on the semi-Lagrangian core, one band, nothing parked, 12,500-column chunk, the 32 GB card",
+        "truncation": 255, "nlat": 384, "nlon": 768, "nlev": 127,
+        "precision": "float32", "core": "semilag",
+        "radiation_column_chunk": 12_500,
+        "bands": 1, "spill_slices": (),
+        "peak_used_bytes": 16_591_554_560, "held_bytes": 21_790_787_584,
+        "card_bytes_measured": 22_472 * 1024 * 1024,
+        "step_s": 3.843,
+        "measured_on": "2026-11-28", "device": "NVIDIA GeForce RTX 5090",
+        "run": "the T255 L127 GDAS 2026-11-20 00Z semi-Lagrangian day "
+               "(arwen_global_gdas_t255_l127_24h) cut to 2 h, at one band "
+               "with nothing parked (--latitude-bands 1 --host-spill off), "
+               "the card to itself: 24 steps, the radiation called at steps "
+               "0, 10 and 20, 3.843 s a step, status pass, 15.45 GiB live (inside "
+               "the radiation call), 20.29 held, 22,472 MiB on the card "
+               "(nvidia-smi every second).  The door refused this plan before "
+               "this row; it was weighed with that refusal overridden",
+    },
+    {
+        "label": "T255 L127 on the semi-Lagrangian core, eight bands, every slice parked, 12,500-column chunk, the 32 GB card",
+        "truncation": 255, "nlat": 384, "nlon": 768, "nlev": 127,
+        "precision": "float32", "core": "semilag",
+        "radiation_column_chunk": 12_500,
+        "bands": 8, "spill_slices": ("physics", "surface", "tracers"),
+        "peak_used_bytes": 9_523_388_928, "held_bytes": 14_156_325_376,
+        "card_bytes_measured": 15_166 * 1024 * 1024,
+        "step_s": 3.813,
+        "measured_on": "2026-11-28", "device": "NVIDIA GeForce RTX 5090",
+        "run": "the 24 h T255 L127 GDAS 2026-11-20 00Z semi-Lagrangian day "
+               "(arwen_global_gdas_t255_l127_24h) at the plan the door chose "
+               "against 30.90 GiB free (eight bands, physics, surface and "
+               "tracers in the pinned host tier), the card to itself: 288 "
+               "steps, 3.813 s a step, status pass, 8.87 GiB live, 13.18 "
+               "held, 15,166 MiB on the card (nvidia-smi every 2 s)",
+    },
+    {
+        # Weighed twice.  First unheld, with the door's refusal overridden
+        # (every plan of the shape was refused): 19.95 GiB live, the pool
+        # grown into the card (28.01 GiB held, 30,400 MiB), 4.588 s a step.
+        # Then through the door with this row's live figure in place and the
+        # pool held to its price: the pool started at 22.91 GiB, lifted
+        # twice to 25.86, the card read 28,124 MiB, and the step ran 11.015
+        # s, the pool thrashing at a limit under what it needed.  Held again
+        # from 25.86 GiB, it lifted once to 27.73 and read 30,068 MiB and
+        # 8.516 s a step: where a held pool ends wanders from run to run
+        # (the T383 L40 row's note), so the row is the heavier held day, its
+        # card and the level its pool ended at.  One band with nothing parked ran out of the
+        # card in its first step at 26.53 GiB live inside the radiation
+        # call, so this row bounds four bands and up and nothing lighter.
+        "label": "T383 L127 on the semi-Lagrangian core, four bands, every slice parked, 12,500-column chunk, the 32 GB card",
+        "truncation": 383, "nlat": 576, "nlon": 1152, "nlev": 127,
+        "precision": "float32", "core": "semilag",
+        "radiation_column_chunk": 12_500,
+        "bands": 4, "spill_slices": ("physics", "surface", "tracers"),
+        "peak_used_bytes": 21_421_576_192, "held_bytes": 26_749_617_664,
+        "pool_limit_bytes": 29_772_881_920,
+        "card_bytes_measured": 30_068 * 1024 * 1024,
+        "step_s": 4.588,
+        "measured_on": "2026-11-28", "device": "NVIDIA GeForce RTX 5090",
+        "run": "the T255 L127 GDAS 2026-11-20 00Z semi-Lagrangian day "
+               "(arwen_global_gdas_t255_l127_24h) at truncation 383 "
+               "(576 x 1152), cut to 1 h, at four bands with physics, surface "
+               "and tracers in the pinned host tier, the card to itself: 12 "
+               "steps, the radiation called at steps 0 and 10, status pass "
+               "both times, 19.95 GiB live both times; unheld 4.588 s a step, "
+               "28.01 GiB held and 30,400 MiB on the card; through the door "
+               "with the pool held from 22.91 GiB and lifted twice to 25.86, "
+               "11.015 s a step, 25.83 GiB held and 28,124 MiB on the card; "
+               "held again from 25.86 GiB and lifted once to 27.73, 8.516 s "
+               "a step, 24.91 GiB held and 30,068 MiB on the card",
+    },
     # THE 16 GB DESKTOP PLANS OF THE 34.7 km DAY, MEASURED 2026-11-11 on the
     # RTX 5070 Ti, the card otherwise empty, nvidia-smi sampled every 250 ms.
     # The one-band day held 14.89 GiB of pool and 15,624 MiB of card on that
@@ -3968,11 +4163,19 @@ def _gather_batch_of(item) -> int:
     return int(value or SEMILAG_DEFAULT_GATHER_BATCH)
 
 
-def measured_card_row(estimate, bands, slices) -> dict | None:
+def measured_card_row(estimate, bands, slices, *, for_suite: bool = False
+                      ) -> dict | None:
     """The completed run of EXACTLY this plan that recorded what the card
-    gave up to it (``card_bytes_measured``), or ``None``."""
+    gave up to it (``card_bytes_measured``), or ``None``.
+
+    ``for_suite``: the default suite's row of the plan even when the
+    estimate names a physics suite, which the caller prices beside the
+    suite's own bytes (no completed run of a named suite is a row)."""
 
     if bands is None:
+        return None
+    if int(getattr(estimate, "physics_suite_bytes", 0) or 0) and not for_suite:
+        # No completed run of a named suite recorded what the card gave up.
         return None
     row = completed_plan_ceiling(estimate, int(bands), slices)
     if (row is not None and row.get("card_bytes_measured")

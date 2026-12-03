@@ -255,6 +255,21 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
         help="write a record of this run's own low degrees for --forcing "
              "(options: degree (42), every_h (the output interval), fields "
              "(all five), dtype (complex128 or complex64)); off by default")
+    parser.add_argument(
+        "--coupled-ocean", default=None, metavar="CASE_DIR",
+        help="experimental, off by default: couple the gpuwm-ocean ocean and sea ice "
+             "(pip install \"gpuwm-global[ocean]\") to this run's atmosphere; CASE_DIR is a "
+             "gpuwm-ocean real-Earth case (gpuwm-ocean init); couples every 1800 s with "
+             "900 s ocean steps ([ocean] coupled_interval_s / coupled_dt_ocn_s in the TOML "
+             "set others)",
+    )
+    parser.add_argument(
+        "--coupled-ocean-rivers", default=None, choices=("routed", "table"),
+        help="experimental, off by default: where the coupled ocean's river water comes from; "
+             "routed (the default: the atmosphere's land outflow, routed to the nearest ocean "
+             "columns) or table (the case's river table, gpuwm-ocean init --runoff dai2017; the "
+             "routed outflow is then not handed over); [ocean] coupled_ocean_rivers in the TOML",
+    )
     _add_memory_lever_arguments(parser)
 
 
@@ -459,7 +474,10 @@ def _add_memory_lever_arguments(parser: argparse.ArgumentParser) -> None:
              "the Legendre contraction still runs at K = N = nlat on every "
              "card, so two cards return the single-card answer bit for "
              "bit.  Every rank needs --card-rank and the same "
-             "--card-addresses list",
+             "--card-addresses list.  A link slower than the 2.0 GB/s the "
+             "two-card speed figures assume does not fail the run: its "
+             "receipt carries the measured rate and a named warning, and no "
+             "two-card speedup is claimed",
     )
     parser.add_argument(
         "--card-exchange", choices=("gather", "partial"), default=None,
@@ -514,8 +532,14 @@ def _add_memory_lever_arguments(parser: argparse.ArgumentParser) -> None:
         help="'auto' (default) carries the device exchanges on NCCL when "
              "every rank runs on a CUDA device and can open it (in one box: "
              "NVLink or PCIe peer traffic, no host staging), and on the TCP "
-             "mesh otherwise; it never refuses.  The TCP mesh is always the "
-             "rendezvous and the host channel.  Both move bytes only, so the "
+             "mesh otherwise; it never refuses.  When NCCL fails while it is "
+             "brought up (the communicator or its first collective) on any "
+             "rank, every rank drops it together and the TCP mesh carries "
+             "the run; across hosts NCCL is given the interface that routes "
+             "to the card addresses unless NCCL_SOCKET_IFNAME is set, and "
+             "the receipt says which transport ran and why.  The TCP mesh is "
+             "always the rendezvous and the host channel.  Both move bytes "
+             "only, so the "
              "answer is the same on either; 'nccl' refuses by name where it "
              "cannot be built, 'tcp' never tries NCCL",
     )
@@ -566,6 +590,15 @@ def _add_memory_lever_arguments(parser: argparse.ArgumentParser) -> None:
              "orders at a time (default off): the entry point for a "
              "truncation whose tables do not fit, at 37.7x a resident "
              "synthesis and 15,144x a resident analysis (MEASURED T383)",
+    )
+    parser.add_argument(
+        "--retain-legendre-bands", choices=("on", "off"), default=None,
+        help="EXPERIMENTAL (config [memory].retain_legendre_bands, default "
+             "off): hold every Legendre band's dense expansion on the card "
+             "instead of rebuilding it per contraction; the same bits, about "
+             "one dense table more per resident table, priced by the sizer "
+             "and kept only when the card's free memory covers the run's "
+             "predicted peak (cupy, one card, resident tables)",
     )
     parser.add_argument(
         "--device-allocator", choices=("default", "slab", "async"), default=None,
@@ -702,6 +735,9 @@ def _memory_lever_overrides(args: argparse.Namespace) -> dict[str, object]:
     streaming = getattr(args, "streaming", None)
     if streaming is not None:
         overrides["streaming"] = streaming == "on"
+    retain = getattr(args, "retain_legendre_bands", None)
+    if retain is not None:
+        overrides["retain_legendre_bands"] = retain == "on"
     allocator = getattr(args, "device_allocator", None)
     if allocator is not None:
         from .device_memory import DEVICE_ALLOCATORS
@@ -1826,6 +1862,13 @@ def build_parser() -> argparse.ArgumentParser:
     from .world.twin import WORLD_HELP, add_world_arguments
 
     add_world_arguments(sub.add_parser("world", help=WORLD_HELP))
+    # The adjoint (arwen_global.ad, experimental).  Building these parsers
+    # imports no derivative code and no CuPy.
+    from .ad.cli import (ADJOINT_TEST_HELP, SENSITIVITY_HELP,
+                         add_adjoint_test_arguments, add_sensitivity_arguments)
+
+    add_adjoint_test_arguments(sub.add_parser("adjoint-test", help=ADJOINT_TEST_HELP))
+    add_sensitivity_arguments(sub.add_parser("sensitivity", help=SENSITIVITY_HELP))
     return parser
 
 
@@ -1963,7 +2006,33 @@ RUN_SIDECAR_NAME = "arwen-global-run.json"
 RUN_CONFIG_COPY_NAME = "arwen-global-run-config.toml"
 
 
-def write_run_sidecar(outdir, config_path, surface_series=None) -> None:
+def _with_ocean_keys(decoded: str, keys: dict[str, str]) -> str:
+    """``decoded`` (a config's TOML text) with ``keys`` set in its ``[ocean]`` table.
+
+    The command-line switches ``--coupled-ocean`` and ``--coupled-ocean-rivers`` join the run's
+    config identity exactly as the same keys in ``[ocean]`` do, so the copy that travels with
+    the run states them.  A key already in the table is replaced; a config with no ``[ocean]``
+    table gains one."""
+    import re
+
+    lines = [f'{k} = "{v}"' for k, v in keys.items()]
+    header = re.search(r"^\[ocean\][ \t]*$", decoded, flags=re.M)
+    if header is None:
+        return decoded.rstrip("\n") + "\n\n[ocean]\n" + "\n".join(lines) + "\n"
+    start = header.end()
+    nxt = re.search(r"^\[", decoded[start:], flags=re.M)
+    end = start + nxt.start() if nxt else len(decoded)
+    body = decoded[start:end]
+    for k in keys:
+        body = re.sub(rf"^[ \t]*{re.escape(k)}[ \t]*=.*(\n|$)", "", body, flags=re.M)
+    rest = body.strip("\n")
+    table = "\n" + "\n".join(lines) + ("\n" + rest if rest else "") + "\n"
+    if end < len(decoded):
+        table += "\n"
+    return decoded[:start] + table + decoded[end:]
+
+
+def write_run_sidecar(outdir, config_path, surface_series=None, ocean_keys=None) -> None:
     """Copy the config into the run directory and index it.
 
     Costs one small file per run.  What it buys: `gpuwm-global render RUNDIR`
@@ -1997,6 +2066,8 @@ def write_run_sidecar(outdir, config_path, surface_series=None) -> None:
             else:
                 decoded = decoded.rstrip("\n") + f"\n\n[surface_update]\n{line}\n"
             text = decoded.encode("utf-8")
+        if ocean_keys:
+            text = _with_ocean_keys(text.decode("utf-8"), dict(ocean_keys)).encode("utf-8")
         copy.write_bytes(text)
         (outdir / RUN_SIDECAR_NAME).write_text(json.dumps({
             "schema": "gpuwm-global-run-sidecar-v1",
@@ -2074,6 +2145,15 @@ def _run_failure_sentence(exc: BaseException, receipt_written: bool) -> str:
 
 def _run(args: argparse.Namespace) -> int:
     loaded = _with_surface_series(args, load_config(args.config))
+    if getattr(args, "coupled_ocean", None):
+        from .boundary_options import with_coupled_ocean
+
+        loaded = dataclasses.replace(loaded, ocean=with_coupled_ocean(loaded.ocean, args.coupled_ocean))
+    if getattr(args, "coupled_ocean_rivers", None):
+        from .boundary_options import with_coupled_ocean_rivers
+
+        loaded = dataclasses.replace(loaded, ocean=with_coupled_ocean_rivers(loaded.ocean,
+                                                                             args.coupled_ocean_rivers))
     loaded = _with_member(args, loaded)
     # The orographic drag's cache, built (and its WPS_GEOG dataset staged)
     # BEFORE the card is priced: the shipped forecast days turn the drag on
@@ -2087,8 +2167,18 @@ def _run(args: argparse.Namespace) -> int:
     # The config travels with the run.  Written after the sizer has accepted
     # it, so a directory that carries a config is a directory a run actually
     # started in, and never after a refusal.
+    # --coupled-ocean / --coupled-ocean-rivers join the config identity as their [ocean] keys do,
+    # so the copy states them; without them `render RUNDIR` refused the run's own checkpoints
+    # ("checkpoint config identity does not match this run").
+    ocean_keys = {}
+    if getattr(args, "coupled_ocean", None):
+        ocean_keys["mode"] = "coupled_ocean"
+        ocean_keys["coupled_case"] = str(Path(args.coupled_ocean).resolve())
+    if getattr(args, "coupled_ocean_rivers", None):
+        ocean_keys["coupled_ocean_rivers"] = str(args.coupled_ocean_rivers)
     write_run_sidecar(args.outdir, args.config,
-                      surface_series=getattr(cfg, "surface_series", None))
+                      surface_series=getattr(cfg, "surface_series", None),
+                      ocean_keys=ocean_keys or None)
     # The machine surface, for anything watching this run rather than reading
     # its console: `go` and `render` wrote one and the FORECAST DOOR, the
     # longest-running command in the distribution, did not.  A workspace
@@ -2155,6 +2245,12 @@ def _run(args: argparse.Namespace) -> int:
     # The MEASURED peak, after the run; the line printed before the run
     # was the sizing model's prediction and says so.
     print(f"{_door_name(args)}: {device_peak_sentence(result['device_memory'])}")
+    # The receipt's named warnings, one line each (a two-card link below
+    # WIRE-1's floor is one: its speed claim is withdrawn, the run is not
+    # failed).
+    for warning in result.get("warnings") or ():
+        print(f"{_door_name(args)}: warning ({warning['scope']}): "
+              f"{warning['message']}", flush=True)
     print(json.dumps({
         "name": result["name"],
         "status": result["status"],
@@ -3387,6 +3483,14 @@ def main(argv: list[str] | None = None) -> int:
             from .world.twin import world_main
 
             return world_main(args)
+        if args.command == "adjoint-test":
+            from .ad.cli import adjoint_test_main
+
+            return adjoint_test_main(args)
+        if args.command == "sensitivity":
+            from .ad.cli import sensitivity_main
+
+            return sensitivity_main(args)
         if args.command == "microwave":
             return _microwave(args)
         if args.command == "abi-score":

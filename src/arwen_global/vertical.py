@@ -91,6 +91,32 @@ _STANDARD_ATMOSPHERE_LAYERS = (
 )
 
 
+#: Published level sets: [vertical] coordinate name -> its file under
+#: ``data/vertical-levels``.  Each file carries ``a_half_pa``, ``b_half``
+#: (model top to surface), ``nlev`` and the source it was taken from with
+#: that file's sha256.  Adding a level set is adding a row here and a file.
+VERTICAL_LEVEL_TABLES = {
+    # NOAA's GFS 127-layer coordinate (GFSv16/v17), top 0.999 Pa, about
+    # 80 km: global_hyblev.l128.txt of the global workflow's fix files.
+    "gfs_l127": "gfs-l127.json",
+}
+
+
+def vertical_level_table(name: str) -> dict:
+    """The parsed row of a published level set (:data:`VERTICAL_LEVEL_TABLES`)."""
+    import json
+    from pathlib import Path
+
+    try:
+        file_name = VERTICAL_LEVEL_TABLES[name]
+    except KeyError:
+        raise ValueError(
+            f"no published vertical level table {name!r}; the tables are "
+            + ", ".join(repr(key) for key in VERTICAL_LEVEL_TABLES)) from None
+    path = Path(__file__).resolve().parent / "data" / "vertical-levels" / file_name
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def standard_atmosphere_height_m(pressure_pa):
     """ICAO standard-atmosphere geopotential height (m) of a pressure (Pa)."""
     p = np.asarray(pressure_pa, dtype=np.float64)
@@ -509,6 +535,25 @@ class HybridCoordinate:
         a[-1] = 0.0
         b[-1] = 1.0
         return cls(a, b)
+
+    @classmethod
+    def from_table(cls, name: str) -> "HybridCoordinate":
+        """A published level set, read from its row in ``data/vertical-levels``.
+
+        A new model level set is a table row, not a constructor: the file
+        names the coefficients, where they came from and the digest of the
+        source file, and this reads them as written (the A/B arrays are
+        the configuration identity, so they are never re-derived).  The
+        rows are :data:`VERTICAL_LEVEL_TABLES`.
+        """
+        doc = vertical_level_table(name)
+        coordinate = cls(np.asarray(doc["a_half_pa"], dtype=np.float64),
+                         np.asarray(doc["b_half"], dtype=np.float64))
+        if coordinate.nlev != int(doc["nlev"]):
+            raise ValueError(
+                f"vertical level table {name!r} states nlev {doc['nlev']} but "
+                f"carries {coordinate.nlev} layers")
+        return coordinate
 
     def thickest_layer_pa_between(
         self, p_top_pa: float, p_bottom_pa: float,

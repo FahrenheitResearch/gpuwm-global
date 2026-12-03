@@ -600,6 +600,31 @@ must lie in `0 < n0 <= truncation`, joins the hash, and is named in the
 receipt's `initial.provenance.orography_filter`. Only an analysis start
 reads it; the analytic modes refuse the key.
 
+KNOWN LIMIT: the unfiltered terrain rings at T255 and below. Cut sharply at
+the truncation, the 0.25 degree analysis orography still holds about a
+third of its n = 100 amplitude at n = 255, and from GDAS 2026-11-20 00Z the
+cut put a sign-changing ripple of 10.0 m RMS and up to 36 m on the open
+east Pacific 600-1200 km off the Andes; the default T255 and T127 days draw
+it as rows of evenly spaced rain cells west of Ecuador and closed 588 dam
+contours over the northern Andes. Stating the half degree that leaves a
+tenth of the amplitude at the truncation
+(`spectral.orography_filter.default_orography_half_degree`: 46.54 at T63,
+93.94 at T127, 188.75 at T255, 283.57 at T383) takes the ripple to 0.98 m
+RMS at T255 and the rings off the maps, at a cost measured at +24 h on two
+starts (CHANGELOG 0.5.0, Added): a lower mean 500 hPa height and a higher
+Z500 RMSE in the northern extratropics on every day (T255 10.34 to 10.93 m
+from GDAS 2026-11-20, 8.95 to 9.18 m from 2026-11-10), a tropics gain on
+three of the four days, and on the 11-20 start less rain on the northern
+Andes (2.40 to 2.08 mm at T255), where the model is already drier than NOAA
+CPC's CMORPH (3.37 mm). Two more experimental keys go with it:
+`terrain_sampling = "area_mean"` hands the transform the cell area mean of
+the analysis terrain instead of its bilinear sample (alone it leaves the
+rings), and `orography_filter_drag_variance = true` adds the terrain the
+model does not resolve to the orographic drag's sub-grid standard
+deviation; with the filter it makes NH Z500 RMSE better than unfiltered on
+both starts (10.05 and 8.54 m) but keeps the NH mean lower, loses the
+tropics gain and leaves the Andes drier.
+
 The semi-Lagrangian T533, T799 and T1023 days set it, at `350.0` each (the
 T533 configs on other cores, untested, do not). On the T1023 day
 (`arwen_global_gdas_t1023_native_sl_si_24h`), unfiltered, the
@@ -1454,6 +1479,24 @@ the predicted live peak and card requirement, what was chosen, who chose
 it, and one sentence saying why. `latitude_bands` and `host_spill` in
 `[memory]`, and `--latitude-bands` / `--host-spill` on all three doors,
 override the choice; a named value is priced rather than searched.
+
+**Retained Legendre bands (experimental, off by default).**
+`[memory] retain_legendre_bands = true`, or `--retain-legendre-bands on`,
+keeps every band's dense Legendre expansion on the card instead of
+rebuilding each band in one scratch buffer at every contraction. The
+GEMMs read the same values in the same shapes, so the forecast is the
+same bytes and the switch is in no identity; it costs about one dense
+table, (T+1)^2 x nlat elements, for each of the three resident tables
+(2.55 GiB at T533 float32, by that arithmetic). The sizer prices it, and
+the run keeps the bands only when the card's free memory, less the
+out-of-pool reserve, covers the run's predicted peak; otherwise it runs
+the shipped expansion and says so on stderr and in the receipt's
+`memory` row. cupy, one card and resident tables only; numpy, streaming
+and multi-card runs refuse it by name. Measured on a 32 GB sm_120 card at
+T533 L40, it is not faster there: priced in, it moved the IMEX day from
+one latitude band to two (5.47 s a step against 4.75 without it) and left
+the semi-Lagrangian day at one band about level (2.80 against 2.77 s a
+step). It is for cards with room to spare.
 
 ### What a card has to hold
 

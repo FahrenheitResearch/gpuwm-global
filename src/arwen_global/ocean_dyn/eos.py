@@ -45,4 +45,44 @@ def density_derivatives(t_c, s, p_pa, xp=None):
     return rho, (p0_t * den - pp * den_t) * inv2, (p0_s * den - pp * den_s) * inv2
 
 
-__all__ = ["density", "density_derivatives"]
+def adiabatic_lapse_rate(s, t68_c, p_dbar):
+    """The adiabatic temperature gradient (K per dbar) of sea water, Bryden
+    (1973) as given by UNESCO (1983, Fofonoff and Millard, Technical Papers
+    in Marine Science 44): IPTS-68 temperature, practical salinity, pressure
+    in decibars."""
+    ds = s - 35.0
+    t = t68_c
+    p = p_dbar
+    return (((-2.1687e-16 * t + 1.8676e-14) * t - 4.6206e-13) * p
+            + ((2.7759e-12 * t - 1.1351e-10) * ds
+               + ((-5.4481e-14 * t + 8.733e-12) * t - 6.7795e-10) * t + 1.8741e-8)) * p \
+        + (-4.2393e-8 * t + 1.8932e-6) * ds \
+        + ((6.6228e-10 * t - 6.836e-8) * t + 8.5258e-6) * t + 3.5803e-5
+
+
+def potential_temperature(t_c, s, p_dbar, p_ref_dbar=0.0):
+    """Potential temperature (deg C, ITS-90) at ``p_ref_dbar`` of water of
+    in-situ temperature ``t_c`` (deg C, ITS-90) and practical salinity ``s``
+    at ``p_dbar``: the lapse rate above integrated by Fofonoff's (1977)
+    fourth-order Runge-Kutta step, as UNESCO (1983) gives it (check value
+    there: 36.89073 C for S 40, T68 40 C, 10000 dbar; IPTS-68 = 1.00024
+    ITS-90).  WOA23's ``t_an`` is in-situ temperature; this model's
+    temperature is potential."""
+    t = 1.00024 * t_c
+    h = p_ref_dbar - p_dbar
+    xk = h * adiabatic_lapse_rate(s, t, p_dbar)
+    t = t + 0.5 * xk
+    q = xk
+    p = p_dbar + 0.5 * h
+    xk = h * adiabatic_lapse_rate(s, t, p)
+    t = t + 0.29289322 * (xk - q)
+    q = 0.58578644 * xk + 0.121320344 * q
+    xk = h * adiabatic_lapse_rate(s, t, p)
+    t = t + 1.707106781 * (xk - q)
+    q = 3.414213562 * xk - 4.121320344 * q
+    p = p + 0.5 * h
+    xk = h * adiabatic_lapse_rate(s, t, p)
+    return (t + (xk - 2.0 * q) / 6.0) / 1.00024
+
+
+__all__ = ["adiabatic_lapse_rate", "density", "density_derivatives", "potential_temperature"]

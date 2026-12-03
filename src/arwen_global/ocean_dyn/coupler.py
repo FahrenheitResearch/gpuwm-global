@@ -24,7 +24,9 @@ one-step lag):
   (rho_a u*^2 along the 10 m wind, rho_a = 1.2 kg m-3), the ice cover, the
   fresh water ((1 - A) P - E, P from the rain accumulators, E from qfx or
   the lead tile's), and the ice volume grown (for the brine salt);
-* at each whole hour since the start the means are remapped to the ocean
+* at each whole ocean step since the start (an hour; 900 s on a tripolar
+  grid, whose GFSv17-class configuration this run takes, so the atmosphere's
+  step must divide 900 s) the means are remapped to the ocean
   grid (conservatively: the ocean receives exactly what the owned columns
   exchanged), one ocean step runs, and the new SST, the basal-heat
   potential and the frazil are remapped back.
@@ -81,10 +83,27 @@ def params_from_options(options) -> OceanParams:
     from dataclasses import replace
 
     p = OceanParams()
-    return replace(p,
-                   sss_piston_m_per_day=options.dynamic_sss_restoring_m_per_day,
-                   sst_restoring_days=options.dynamic_sst_restoring_days,
-                   gm_kappa=float(options.dynamic_gm_kappa_m2_s))
+    kw = dict(
+        sss_piston_m_per_day=options.dynamic_sss_restoring_m_per_day,
+        sst_restoring_days=options.dynamic_sst_restoring_days,
+        gm_kappa=float(options.dynamic_gm_kappa_m2_s),
+    )
+    if getattr(options, "dynamic_grid_kind", "regular_1deg") != "regular_1deg":
+        # A tripolar grid steps (and couples) at the GFSv17-class configuration's 900 s, with
+        # its settings: the stage-1 configuration's 3600 s step blew up the bipolar cap
+        # (driver.TRIPOLAR_STAGE1_REFUSAL).  The barotropic substeps follow the grid at 900 s
+        # (DynamicOceanProvider).
+        from .driver import GFSV17_PARAMS
+
+        p = replace(p, **GFSV17_PARAMS)
+        kw["grid"] = str(options.dynamic_grid_kind)
+    if getattr(options, "dynamic_sea_ice", "none") != "none":
+        kw["sea_ice"] = str(options.dynamic_sea_ice)
+    if getattr(options, "dynamic_mixing_stage2", False):
+        kw["mixing_stage2"] = True
+    if getattr(options, "dynamic_visc_biharmonic", 0.0) > 0.0:
+        kw["visc_biharmonic"] = float(options.dynamic_visc_biharmonic)
+    return replace(p, **kw)
 
 
 class DynamicOceanProvider(SlabProvider):
@@ -94,6 +113,11 @@ class DynamicOceanProvider(SlabProvider):
         super().__init__(options, climatology, qflux, grid, start_time=start_time,
                          cold_surface=cold_surface, **kw)
         self.ogrid = OceanGrid.load(options.dynamic_grid)
+        kind = getattr(options, "dynamic_grid_kind", "regular_1deg")
+        if (kind != "regular_1deg") != bool(getattr(self.ogrid, "tripolar", False)):
+            raise ValueError(f"ocean.dynamic_grid_kind = \"{kind}\" does not match the grid file "
+                             f"{options.dynamic_grid} (tripolar: {getattr(self.ogrid, 'tripolar', False)}); "
+                             "build the grid with `gpuwm-global ocean build-grid --kind ...`")
         if self.ogrid.sha256 != options.dynamic_grid_sha256:
             raise ValueError(f"the ocean grid {options.dynamic_grid} changed since the config "
                              "was read")
@@ -104,6 +128,12 @@ class DynamicOceanProvider(SlabProvider):
         if self.oinit.provenance.get("grid_sha256") not in (None, self.ogrid.sha256):
             raise ValueError("the ocean initial file was built on another ocean grid")
         self.oparams = params_from_options(options)
+        if getattr(self.ogrid, "tripolar", False) and self.oparams.substeps is None:
+            from dataclasses import replace
+
+            # the grid file's substeps are for 3600 s (grid.COUPLING_S)
+            self.oparams = replace(self.oparams,
+                                   substeps=self.ogrid.barotropic_substeps(self.oparams.dt))
         self.remap = Remap(self.ogrid, atm_lat_deg=self.latitude_deg,
                            atm_weights=np.asarray(grid.quadrature_weights, dtype=np.float64),
                            atm_nlon=int(self.longitude_deg.size), atm_ocean=self.ocean,
@@ -348,9 +378,35 @@ class DynamicOceanProvider(SlabProvider):
                                            dtype=xp.float64), xp)
         if abs(acc_s - m.p.dt) > 1.0e-6:
             raise ValueError(f"the dynamic ocean accumulated {acc_s:g} s for a {m.p.dt:g} s step")
+        if getattr(self.ogrid, "tripolar", False):
+            from .tripolar import rotate_geo_to_grid
+            og_dev = m.g
+            taux, tauy = rotate_geo_to_grid(taux, tauy, og_dev["cos_rot"], og_dev["sin_rot"])
         fc = {"q_ns": q_ns, "q_sw": q_sw, "taux": taux, "tauy": tauy, "fw": fw,
               "ice": xp.clip(ice, 0.0, 1.0), "ice_growth_m": growth, "time_s": t - 0.5 * acc_s}
         ost = self.ocean_state(state, xp)
+        # Optional coupled 5-category mEVP dynamic sea-ice step (opt-in via dynamic_sea_ice="mevp_5cat")
+        if m.sea_ice_model is not None:
+            ice_st = getattr(self, "_mevp_state", None)
+            if ice_st is None:
+                a0 = xp.zeros((m.sea_ice_model.p.ncat, self.ogrid.ny, self.ogrid.nx), dtype=xp.float64)
+                v0 = xp.zeros_like(a0)
+                a0[1] = xp.clip(ice, 0.0, 1.0)
+                v0[1] = a0[1] * 1.0
+                ice_st = m.sea_ice_model.new_state(a_cat=a0, v_cat=v0)
+            ice_fc = {
+                "taux_air": taux, "tauy_air": tauy,
+                "u_ocn": ost["u"][0].astype(xp.float64), "v_ocn": ost["v"][0].astype(xp.float64),
+                "eta": ost["eta"], "t_ocn_c": ost["theta"][0], "s_ocn": ost["salt"][0],
+                "f_sw_down": xp.maximum(q_sw, 0.0),
+            }
+            ice_st, ice_diag = m.sea_ice_model.step(ice_st, ice_fc)
+            self._mevp_state = ice_st
+            fc["ice"] = ice_diag["ice_fraction"]
+            fc["taux"] = taux * (1.0 - ice_diag["ice_fraction"]) + ice_diag["tau_io_x"]
+            fc["tauy"] = tauy * (1.0 - ice_diag["ice_fraction"]) + ice_diag["tau_io_y"]
+            fc["q_ns"] = q_ns + ice_diag["q_ocn_delta_j_m2"] / acc_s
+            fc["ice_growth_m"] = ice_diag["ice_vol_change_m"]
         books_res = float(r_ns + r_sw) * acc_s
         new, diag = m.step(ost, fc)
         b = new["books"]
@@ -367,9 +423,11 @@ class DynamicOceanProvider(SlabProvider):
         _put_array(physics, PREFIX + "frazil_atm", xp.where(owned, frazil, 0.0))
         for name, value in self._tape_planes(new, xp).items():
             _put_array(physics, name, value)
-        # the slab temperature on owned columns follows at once
+        # the slab temperature on owned columns follows at once (the SST plane through the
+        # tier's door too: a parked slot handed to the card's where() is refused there)
         _put_array(physics, SLAB_TEMPERATURE, xp.where(
-            owned, physics.arrays[PREFIX + "sst_atm"], _resident(xp, physics.arrays[SLAB_TEMPERATURE])))
+            owned, _resident(xp, physics.arrays[PREFIX + "sst_atm"]),
+            _resident(xp, physics.arrays[SLAB_TEMPERATURE])))
         for name in ACCUMULATORS:
             _put_array(physics, PREFIX + name, xp.zeros(self.ocean.shape, dtype=xp.float64))
         meta.update(last_couple_s=float(t), acc_s=0.0, couplings=int(meta["couplings"]) + 1)
@@ -413,6 +471,9 @@ class DynamicOceanProvider(SlabProvider):
         uT = 0.5 * (u[0] + xp.roll(u[0], 1, axis=-1))
         vT = v[0].copy()
         vT[1:] = 0.5 * (v[0][1:] + v[0][:-1])
+        if getattr(self.ogrid, "tripolar", False):
+            from .tripolar import rotate_grid_to_geo
+            uT, vT = rotate_grid_to_geo(uT, vT, g["cos_rot"], g["sin_rot"])
         z = g["z_t_nom"]
         tm = g["tmask"]
         thm = xp.where(tm, th, -99.0)

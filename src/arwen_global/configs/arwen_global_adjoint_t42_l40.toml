@@ -1,0 +1,77 @@
+# T42 L40 with the physics suite the adjoint differentiates
+# (arwen_global.ad; docs/adjoint.md): RRTMGP, the MM5 surface layer, Noah,
+# YSU, Morrison, New Tiedtke and Scinocca non-orographic drag, on the
+# semi-Lagrangian semi-implicit core in float32.  EXPERIMENTAL: the small
+# case the adjoint's doors (`gpuwm-global adjoint-test` and
+# `gpuwm-global sensitivity`) run on, not a forecast configuration.
+#
+# An analytic planet: the baroclinic-wave start with 1,500 m terrain and no
+# frozen columns (no sea ice, no land ice), because the engine's
+# frozen-surface path has no adjoint yet and the doors refuse a start that
+# has frozen columns.  It needs no download and no statics.  The orographic
+# drag is off: the engine refuses it on a synthetic planet, which has no
+# sub-grid terrain statistics.
+#
+# T42 at dealias 1.5 quadrature is 130 x 65: 2*pi*6371.22 km / 130 =
+# 307.9 km at the equator; dx_m below is 312,800 m.  Radiation every
+# 1,800 s (six steps), so a six-step window holds a radiation call and
+# steps on held radiative tendencies.
+[arwen_global]
+schema = "gpuwm.arwen-global-run/v1"
+name = "arwen-global-adjoint-t42-l40"
+acknowledgement = "research-only-arwen-global-v1"
+backend = "cupy"
+precision = "float32"
+
+[grid]
+truncation = 42
+dealias_factor = 1.5
+
+[time]
+dt_s = 300.0
+duration_s = 21600.0
+output_interval_s = 3600.0
+integrator = "sl_si"
+minimum_fold_determinant = 0.2
+
+[semilag]
+quasi_monotone = true
+trajectory_iterations = 3
+
+[vertical]
+coordinate = "surface_stretched"
+nlev = 40
+p_top_pa = 100.0
+
+[initial]
+mode = "analytic"
+surface_pressure_pa = 100000.0
+surface_temperature_k = 300.0
+top_temperature_k = 205.0
+qv_surface = 0.018
+zonal_wind_m_s = 18.0
+perturbation_amplitude = 0.015
+zonal_wavenumber = 3
+terrain_amplitude_m = 1500.0
+surface_water_kg_m2 = 500.0
+
+[physics]
+mode = "arwen-native"
+native_adapter_name = "arwen-cuda-column-suite-v1"
+native_adapter_options = { acknowledgement = "device-pending-arwen-native-physics-v1", start_time_utc = "2026-09-01T12:00:00Z", radiation = "rrtmgp", radiation_interval_s = 1800.0, radiation_column_chunk = 8192, radiation_validation_mode = "fused", surface_layer = "sfclay", sfclay_option = 1, land_surface = "noah", land_surface_interval_s = 300.0, pbl = "ysu", ysu_topdown_pblmix = 1, microphysics = "morrison", morr_rimed_ice = 1, dx_m = 312800.0, orographic_drag = "none", cumulus = "ntiedtke", cumulus_column_chunk = 8192, ntiedtke_adjustment_time_factor = 0.35, nonorographic_gwd = "scinocca" }
+
+[diffusion]
+enabled = true
+order = 16
+e_folding_time_s_at_truncation = 720.0
+preserve_degree = 1
+
+[semi_implicit]
+enabled = true
+weight = 1.0
+off_centring_weight = 0.55
+
+[repair]
+mass_fixer = true
+water_fixer = true
+positivity_repair = true

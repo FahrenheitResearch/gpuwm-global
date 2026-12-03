@@ -13,6 +13,7 @@ from test_arwen_global_gf_default_d import gf_0_2_4
 from arwen_global.configs_dir import config_root as _shipped_configs
 from pathlib import Path
 
+from conftest import as_0_4_0_absorber
 import numpy as np
 import pytest
 
@@ -210,7 +211,7 @@ def test_pressure_blend_stays_selectable_and_hash_stable():
         # back under [semi_implicit] scheme = "external", which keeps the
         # identity byte-for-byte.  The vertical-mode default is a different
         # trajectory and must not share the hash.
-        archived = replace(cfg, semi_implicit_scheme="external")
+        archived = replace(as_0_4_0_absorber(cfg), semi_implicit_scheme="external")
         assert gf_0_2_4(archived).config_hash == expected, path  # 0.2.4 GF (D, 0.2.5)
         assert cfg.config_hash != expected, path
 
@@ -258,7 +259,9 @@ def test_the_vertical_table_defaults_and_refusals(tmp_path):
     p_ref = a + b * 101_325.0
     assert np.all(np.diff(p_ref) > 0.0) and b[-1] == 1.0 and b[0] == 0.0
     assert ifs.config_hash != bare.config_hash
-    with pytest.raises(ValueError, match="2..114"):
+    # The cap is the RRTMGP column it stood for (0.6.0): 115 levels under a
+    # 100 Pa lid need 129 layers with the 14 above-lid cap layers.
+    with pytest.raises(ValueError, match="at most 114 levels fit under this top"):
         load_config(write("deep.toml", 'coordinate = "ifs_class"\nnlev = 115\n'))
 
 

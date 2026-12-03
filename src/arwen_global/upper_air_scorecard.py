@@ -537,8 +537,16 @@ def receipt_orography_filter_half_degree(receipt: dict) -> float:
     return float(config.get("orography_filter_half_degree", 0.0) or 0.0)
 
 
+def receipt_terrain_sampling(receipt: dict) -> str:
+    """The ``[initial] terrain_sampling`` the run built its terrain with
+    ("bilinear" when the identity does not carry it)."""
+    config = receipt.get("config") or {}
+    return str(config.get("terrain_sampling", "bilinear") or "bilinear")
+
+
 def surface_geopotential_from_frame(frame, transform,
-                                    orography_filter_half_degree: float = 0.0) -> np.ndarray:
+                                    orography_filter_half_degree: float = 0.0,
+                                    terrain_sampling: str = "bilinear") -> np.ndarray:
     """The model's surface geopotential: the analysis terrain regridded to
     the Gaussian grid, spectrally truncated and, when the run filtered its
     orography, filtered the same way, as analysis_initial does.
@@ -558,6 +566,14 @@ def surface_geopotential_from_frame(frame, transform,
 
     regrid = _global_regridder(frame.latitude, frame.longitude, transform.grid)
     phi_src = GRAVITY_M_S2 * regrid(frame.fields["terrain_height"].values)
+    if terrain_sampling == "area_mean":
+        # [initial] terrain_sampling = "area_mean": the run transformed the
+        # cell area mean of the source terrain (analysis_initial).
+        from .terrain_area_mean import area_mean
+
+        phi_src = GRAVITY_M_S2 * area_mean(
+            np.asarray(frame.fields["terrain_height"].values), frame.latitude,
+            frame.longitude, transform.grid, phi_src / GRAVITY_M_S2)
     coeff = filter_orography_coefficients(
         transform.forward(phi_src), transform, float(orography_filter_half_degree))
     return np.asarray(transform.inverse(coeff), dtype=np.float64)
@@ -580,6 +596,8 @@ def surface_geopotential_cache_name(digest: str, receipt: dict) -> str:
     nlat, nlon = int(geometry["nlat"]), int(geometry["nlon"])
     half_degree = receipt_orography_filter_half_degree(receipt)
     suffix = f"-orogf{half_degree:g}" if half_degree > 0.0 else ""
+    if receipt_terrain_sampling(receipt) != "bilinear":
+        suffix += f"-{receipt_terrain_sampling(receipt)}"
     return f"phi-surface-{digest[:16]}-T{truncation}-{nlat}x{nlon}{suffix}.npz"
 
 
@@ -684,7 +702,8 @@ def surface_geopotential_for_run(
                 return np.array(archive["phi"]), {**provenance, "cache": str(cache)}
     frame, decode = decode_reference(mapping, path)
     provenance["decode"] = decode
-    phi = surface_geopotential_from_frame(frame, transform, half_degree)
+    phi = surface_geopotential_from_frame(frame, transform, half_degree,
+                                          receipt_terrain_sampling(receipt))
     if cache is not None:
         cache.parent.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(cache, phi=phi)

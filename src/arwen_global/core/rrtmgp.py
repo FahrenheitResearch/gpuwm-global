@@ -213,6 +213,10 @@ SNOW_TREATMENT_FULL_MASS = "full-snow-mass-into-ice"
 SNOW_TREATMENT_WRF_DISCOUNT = "wrf-rrtmg-130um-snow-discount"
 SNOW_TREATMENTS = (SNOW_TREATMENT_FULL_MASS, SNOW_TREATMENT_WRF_DISCOUNT)
 
+#: The radiation's cloud fraction: WRF's icloud = 1 (Xu-Randall, the
+#: default) or icloud = 3 (Thompson et al. 2016, core.cldfra3).
+CLOUD_FRACTION_SCHEMES = ("xu-randall", "thompson2016")
+
 _SNOW_TREATMENT_BY_COMPATIBILITY = {
     # Native RTE+RRTMGP selection: not a WRF-mapped run, keeps the
     # adapter's original coupling unchanged.
@@ -1683,6 +1687,7 @@ def _bound_cloud_sizes_fused(clwp, ciwp, reliq, dgice, bounds, cldfra,
         kernel = xp.RawKernel(_BOUND_SIZES_SOURCE, "arwen_bound_cloud_sizes",
                               options=("-fmad=false",))
         _BOUND_SIZES_KERNELS[key] = kernel
+    kernel = _observe_launch("rrtmgp_bound_cloud_sizes", "arwen_bound_cloud_sizes", kernel)
     f32 = np.float32
     ncol, nlay = clwp.shape
     clwp_o, ciwp_o = xp.empty_like(clwp), xp.empty_like(ciwp)
@@ -2584,7 +2589,9 @@ def hydrometeor_paths(plev, qc, qr=None, qi=None, qs=None, *,
                       snow_treatment=SNOW_TREATMENT_FULL_MASS,
                       size_bounds: CloudSizeBounds | None = None,
                       validate=True,
-                      path_sums: bool = True) -> HydrometeorPaths:
+                      path_sums: bool = True,
+                      xland=None,
+                      wrf_radius_fill: bool = False) -> HydrometeorPaths:
     """Convert hydrometeor mixing ratios to cloud-optics inputs on device.
 
     Mixing ratios and Morrison number concentrations are per kg dry air.
@@ -2718,6 +2725,17 @@ def hydrometeor_paths(plev, qc, qr=None, qi=None, qs=None, *,
         if validate:
             _require_finite_nonnegative(effc=re_c, effi=re_i, effs=re_s)
             _require_plausible_radii_um(effc=re_c, effi=re_i, effs=re_s)
+        if wrf_radius_fill:
+            # The cloud_fraction_scheme "thompson2016" coupling: WRF's
+            # wrapper radii for a cloudy layer at the background radius
+            # (cldfra3.wrf_fill_radii).  Off, nothing here runs.
+            if cldfra is None or tlay is None or xland is None:
+                raise ValueError(
+                    "wrf_radius_fill reads cldfra, tlay and xland")
+            from .cldfra3 import wrf_fill_radii
+            re_c, re_i, re_s = wrf_fill_radii(
+                re_c, re_i, re_s, cldfra,
+                _device_profile(tlay, qc.shape, "tlay"), xland, xp=cp)
         tiny = DTYPE(1.0e-20)
         if snow_treatment == SNOW_TREATMENT_WRF_DISCOUNT:
             # WRF v4.6.1 option-4 explicit-snow-radius coupling, FP32 in
@@ -3734,7 +3752,8 @@ def _cam_ozone_kernel_on(device: int):
 def _cam_ozone_kernel():
     import cupy as cp
 
-    return _cam_ozone_kernel_on(int(cp.cuda.Device().id))
+    return _observe_launch("rrtmgp_cam_ozone", "cam_ozone",
+                           _cam_ozone_kernel_on(int(cp.cuda.Device().id)))
 
 
 @dataclass
@@ -3814,10 +3833,29 @@ class RRTMGPRadiation:
     #: (arwen_global.physics.aerosol_climatology); the native option
     #: radiation_aerosol hands it in.
     aerosol_climatology: str = "none"
+    #: The cloud fraction the optics read.  "xu-randall" (default): WRF's
+    #: icloud = 1 (:func:`cal_cldfra1`), and the call is the call it always
+    #: was.  "thompson2016": WRF's icloud = 3 (:mod:`arwen_global.core.
+    #: cldfra3`), which also hands the radiation condensate for partly
+    #: cloudy layers and radiates it at the RRTMG wrappers' radii; the call
+    #: then reads ``fields["xland"]`` and ``atmosphere["dz"]``, and
+    #: ``cloud_fraction_gridkm`` is its grid length.  The native option
+    #: radiation_cloud_fraction hands it in.
+    cloud_fraction_scheme: str = "xu-randall"
+    cloud_fraction_gridkm: float = 0.0
 
     def __post_init__(self) -> None:
         import cupy as cp
 
+        if self.cloud_fraction_scheme not in CLOUD_FRACTION_SCHEMES:
+            raise ValueError(
+                "cloud_fraction_scheme must be one of "
+                + ", ".join(repr(n) for n in CLOUD_FRACTION_SCHEMES))
+        if (self.cloud_fraction_scheme == "thompson2016"
+                and not float(self.cloud_fraction_gridkm) > 0.0):
+            raise ValueError(
+                "cloud_fraction_scheme 'thompson2016' needs the grid length "
+                "cloud_fraction_gridkm (km, > 0): WRF's RH thresholds read it")
         if not isinstance(self.start_time, datetime):
             raise TypeError("radiation_start_time must be a datetime")
         self.latitude_deg = cp.ascontiguousarray(
@@ -4420,18 +4458,70 @@ class RRTMGPRadiation:
                           if active_bl else 1),
         }
 
+        # icloud = 3 (cloud_fraction_scheme "thompson2016", core.cldfra3):
+        # the fraction AND the cloud water and ice the radiation reads come
+        # from Thompson's scheme, which needs the layer thicknesses and the
+        # land/water flag besides the species.
+        thompson_fraction = self.cloud_fraction_scheme == "thompson2016"
+        if thompson_fraction:
+            if not ice_active:
+                raise ValueError(
+                    f"cloud_fraction_scheme 'thompson2016' needs cloud ice: WRF "
+                    "refuses icloud = 3 without QC and QI "
+                    "(module_radiation_driver.F:1504), and the "
+                    f"{scheme!r} coupling carries no ice")
+            if "dz" not in atmosphere or "xland" not in fields:
+                raise ValueError(
+                    "cloud_fraction_scheme 'thompson2016' reads "
+                    "atmosphere['dz'] (layer thickness, m) and fields['xland'] "
+                    "(WRF's 1 land / 2 water flag); the caller handed neither")
+            from .cldfra3 import cal_cldfra3
+            dz_cols = _ColumnPacker(atmosphere["dz"], xp=cp)
+            xland_cols = cp.ascontiguousarray(
+                cp.asarray(fields["xland"], dtype=DTYPE).reshape(-1))
+            if scheme in ("wsm6", "thompson", "nssl"):
+                # The radii WRF's RRTMG wrappers give a scheme that supplies
+                # its own (has_reqc/i/s): a cloudy layer still at the
+                # scheme's background radius, which is where the added
+                # condensate lies, radiates 10.5 / 7.5 um liquid and the
+                # retab ice size (cldfra3.wrf_fill_radii).
+                column_kwargs.update({"tlay": tlay, "xland": xland_cols})
+                static_kwargs["wrf_radius_fill"] = True
+
+        # The convection's own cloud (atmosphere["cnvw"] / ["cnvc"], handed in
+        # only under the native option radiation_convective_cloud = "samf"):
+        # added to what the radiation reads, never to the model's water
+        # (cldfra3.add_convective_cloud).
+        convective = "cnvw" in atmosphere
+        if convective:
+            from .cldfra3 import add_convective_cloud
+            cnvw_cols = _ColumnPacker(atmosphere["cnvw"], xp=cp)
+            cnvc_cols = _ColumnPacker(atmosphere["cnvc"], xp=cp)
+
         def cloud_fraction(sl, columns=None):
             """This chunk's (qc, qi, cldfra) as the optics see them: WRF's
-            cal_cldfra1, then the MYNN boundary-layer cloud merge (which
-            returns its inputs untouched away from MYNN).  ``columns`` is
-            the caller's own ``(qv, tlay, play)`` already packed for
-            ``sl`` (cal_cldfra1 only reads them), or None to pack here."""
+            cal_cldfra1 (or, under "thompson2016", cal_cldfra3 with the
+            condensate it adds), then the MYNN boundary-layer cloud merge
+            (which returns its inputs untouched away from MYNN).
+            ``columns`` is the caller's own ``(qv, tlay, play)`` already
+            packed for ``sl`` (the fractions only read them), or None to
+            pack here."""
             qc_chunk, qi_chunk = qc_cols[sl], qi_cols[sl]
             qv_chunk, tlay_chunk, play_chunk = (
                 (qv[sl], tlay[sl], play[sl]) if columns is None else columns)
-            fraction = cal_cldfra1(
-                qv_chunk, qc_chunk, qi_chunk, qs_cols[sl], tlay_chunk,
-                play_chunk, f_qc=True, f_qi=ice_active, f_qs=snow_species)
+            if thompson_fraction:
+                fraction, qc_chunk, qi_chunk = cal_cldfra3(
+                    qv_chunk, qc_chunk, qi_chunk, qs_cols[sl], tlay_chunk,
+                    play_chunk, dz_cols[sl], xland_cols[sl],
+                    self.cloud_fraction_gridkm)
+            else:
+                fraction = cal_cldfra1(
+                    qv_chunk, qc_chunk, qi_chunk, qs_cols[sl], tlay_chunk,
+                    play_chunk, f_qc=True, f_qi=ice_active, f_qs=snow_species)
+            if convective:
+                qc_chunk, qi_chunk, fraction = add_convective_cloud(
+                    qc_chunk, qi_chunk, fraction, cnvw_cols[sl], cnvc_cols[sl],
+                    tlay_chunk, xp=cp)
             return merge_mynn_bl_clouds(
                 qc_chunk, qi_chunk, fraction,
                 qc_bl=bl_fields["qc_bl"][sl] if active_bl else None,
@@ -4441,7 +4531,7 @@ class RRTMGPRadiation:
 
         def condensate(sl):
             """This chunk's (qc, qi) as the paths see them."""
-            if not active_bl:
+            if not active_bl and not thompson_fraction and not convective:
                 return qc_cols[sl], qi_cols[sl]
             qc_chunk, qi_chunk, _ = cloud_fraction(sl)
             return qc_chunk, qi_chunk
@@ -4995,10 +5085,12 @@ FUSED_PLANCK_ENV = "GPUWM_RRTMGP_FUSED_PLANCK"
 #: Compute capabilities where the in-solver Planck was MEASURED to give the
 #: standalone kernel's bytes (2026-11-16, NVRTC 13.5; whole-firing sha256 at
 #: 192x384x40, and at T383 576x1152x40 on sm_89): RTX 4090 (8.9), RTX 5070
-#: Ti and RTX PRO 6000 Server (12.0).  Every other card keeps the standalone
+#: Ti and RTX PRO 6000 Server (12.0); and (2026-12-01) an H200 (9.0), where
+#: tests/test_arwen_global_rrtmgp_chunk_identity.py's in-solver-against-
+#: standalone rows passed with 9.0 in this set.  Every other card keeps the standalone
 #: kernel until it is measured, because the bare standalone code's
 #: contractions are ptxas's per-architecture choice.
-_FUSED_PLANCK_VERIFIED_CC = frozenset({"89", "120"})
+_FUSED_PLANCK_VERIFIED_CC = frozenset({"89", "90", "120"})
 
 
 def _fused_planck() -> bool:
@@ -6355,3 +6447,7 @@ __all__ = ["CloudOpticsResult", "CloudTables", "DATA_DIR", "FluxResult",
            "lw_rte", "mcica_cloud_masks", "planck_sources",
            "rfmip_clear_sky", "rrtmgp_above_model_layer_counts",
            "sw_rte", "trace_gases"]
+
+
+# The launch-observer slot (empty by default); see arwen_global.core.launch_observer.
+from .launch_observer import observe as _observe_launch  # noqa: E402

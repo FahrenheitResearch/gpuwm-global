@@ -5,7 +5,8 @@ rows 1/3 deg for |lat| <= 10, a smooth (geometric) ramp to 1 deg at |lat| =
 30, 1 deg poleward, from 78S to 65N (209 rows), every row edge snapped to a
 whole arc-minute so the ETOPO 2022 60-arc-second cells aggregate exactly.
 Vertical: 50 z* levels, 22 of 10 m to 220 m, then a tanh stretching to
-5500 m; partial bottom cells (at least 20 % of the level and 5 m).
+5500 m; partial bottom cells (at least 20 % of the level and 5 m); below
+2,000 m no cell is one cell wide (:func:`shoal_channels`).
 
 Index conventions, everywhere in this package (arrays are (nz, ny, nx), x
 periodic, rows south to north, level 0 at the top):
@@ -36,6 +37,29 @@ import numpy as np
 from ..spectral.constants import EARTH_RADIUS_M, EARTH_ROTATION_RATE_S, GRAVITY_M_S2
 
 SCHEMA = "gpuwm.arwen-global-ocean-grid/v1"
+
+
+def refuse_older_grid(provenance: dict, path) -> None:
+    """Refuse a real grid built before the deep-channel rule, by name.
+
+    Guard for the deep-trench jets (fix/050-dynamic-ocean-trenches): a grid
+    built from ETOPO by gpuwm-global 0.4.0 or earlier keeps deep channels one
+    cell wide, whose single face has no Coriolis force; from a GODAS start
+    they ran 1.5 m/s along the Hjort Trench.  Such a grid's provenance names
+    no ``channels_shoaled_below_m``.  Idealised grids are built in memory and
+    are not affected."""
+    if "etopo_bed_sha256" not in provenance or "channels_shoaled_below_m" in provenance:
+        return
+    kind = " --kind tripolar_025" if provenance.get("tripolar") else ""
+    raise ValueError(
+        f"{path}: this dynamic-ocean grid was built by an older gpuwm-global grid builder "
+        f"(0.4.0 or earlier), which keeps deep channels one cell wide; they drive near-bottom "
+        f"currents of 1.5 to 3 m/s in deep trenches. Rebuild the grid and then the start from it: "
+        f"gpuwm-global ocean build-grid{kind} --etopo-bed BED [--etopo-surface SURF] --out GRID; "
+        f"gpuwm-global ocean build-init --grid GRID --valid YYYYMMDDHH --godas-dir D --woa-dir W "
+        f"--out INIT")
+
+
 #: Boussinesq reference density and heat capacity (design 4).
 RHO0 = 1035.0
 CP0 = 3992.0
@@ -314,13 +338,18 @@ class OceanGrid:
     def load(cls, path) -> "OceanGrid":
         path = Path(path)
         with np.load(path, allow_pickle=False) as data:
-            if str(data["schema"]) != SCHEMA:
+            schema = str(data["schema"])
+            if schema == "gpuwm.arwen-global-ocean-grid-tripolar/v2":
+                from .tripolar import TripolarOceanGrid
+                return TripolarOceanGrid.load(path)
+            if schema != SCHEMA:
                 raise ValueError(f"{path} is not an ocean grid file ({SCHEMA})")
             grid = cls(lon_edges_deg=data["lon_edges_deg"], lat_edges_deg=data["lat_edges_deg"],
                        z_edges_m=data["z_edges_m"], kmt=data["kmt"],
                        bottom_dz_m=data["bottom_dz_m"], substeps=int(data["substeps"]),
                        periodic=bool(data["periodic"]),
                        provenance=json.loads(str(data["provenance_json"])))
+        refuse_older_grid(grid.provenance, path)
         grid.sha256 = sha256_of(path)
         return grid
 
@@ -345,6 +374,55 @@ def partial_bottom(depth_m: np.ndarray, z_edges: np.ndarray, *, min_depth_m: flo
     thick = np.minimum(thick, dz)
     kmt = np.where(wet, kb + 1, 0).astype(np.int32)
     return kmt, np.where(wet, thick, 0.0)
+
+
+#: below this depth every wet cell keeps a wet neighbour at its own level both
+#: east-west and north-south (:func:`shoal_channels`)
+CHANNEL_DEPTH_M = 2000.0
+
+
+def shoal_channels(kmt, bottom_dz_m, z_edges, *, below_m: float = CHANNEL_DEPTH_M, fold: bool = False):
+    """Shoal the deep cells that are one cell wide: below ``below_m`` a wet cell
+    with no wet neighbour at its level to the east or west, or none to the
+    north or south, is made land at that level (the column ends one level up,
+    on a whole cell; never above ``below_m``).  Returns ``(kmt, bottom_dz,
+    cells)``.
+
+    Such a cell is a channel the C grid cannot turn: its one face carries no
+    Coriolis force (no face of the other direction meets it at that level),
+    so any along-channel pressure gradient accelerates it with nothing to
+    balance it.  On the 1 degree grid (cell means of ETOPO 60 s, no smoothing)
+    the Hjort Trench at 58S 157.5E is one: from a GODAS start the ACC front's
+    deep pressure gradient (2.4e-5 m s-2 against 1.8e-5 from the free
+    surface) ran 0.6 m/s along it at 4,289 m in a day and 1.5 m/s by day 15.
+    With ``fold`` the last row's northern neighbour is the same row reversed
+    (the tripolar fold)."""
+    kmt = np.asarray(kmt, dtype=np.int32).copy()
+    bot = np.asarray(bottom_dz_m, dtype=np.float64).copy()
+    dz = np.diff(np.asarray(z_edges, dtype=np.float64))
+    k_top = int(np.searchsorted(z_edges, below_m, side="left"))  # first level wholly below below_m
+    shoaled = 0
+    for _ in range(dz.size):
+        changed = False
+        for k in range(dz.size - 1, max(k_top, 1) - 1, -1):
+            wet = kmt > k
+            if not wet.any():
+                continue
+            x = np.roll(wet, 1, axis=1) | np.roll(wet, -1, axis=1)
+            y = np.zeros_like(wet)
+            y[1:] |= wet[:-1]
+            y[:-1] |= wet[1:]
+            if fold:
+                y[-1] |= wet[-1, ::-1]
+            bad = wet & ~(x & y)
+            if bad.any():
+                shoaled += int(bad.sum())
+                kmt[bad] = k
+                bot[bad] = dz[k - 1]
+                changed = True
+        if not changed:
+            break
+    return kmt, bot, shoaled
 
 
 def idealized(*, lat_edges_deg, lon_edges_deg, z_edges_m, depth_m, periodic=True,
@@ -461,16 +539,18 @@ def build_grid(bed_path, surface_path=None, *, south_deg=SOUTH_DEG, north_deg=NO
     for row in report["straits"]:
         row["connected"] = bool(keep[row["row"], row["col"]])
     kmt, bottom = partial_bottom(H, z_edges)
+    kmt, bottom, shoaled = shoal_channels(kmt, bottom, z_edges)
+    report["channel_cells_shoaled"] = shoaled
     provenance = {"etopo_bed_sha256": sha256_of(bed_path), "etopo_bed": bed_path.name,
                   "etopo_surface_sha256": None if surface_path is None else sha256_of(surface_path),
                   "straits": [list(s) for s in STRAITS], "min_depth_m": MIN_DEPTH_M,
-                  "wet_fraction_threshold": 0.5}
+                  "wet_fraction_threshold": 0.5, "channels_shoaled_below_m": CHANNEL_DEPTH_M}
     grid = OceanGrid(lon_edges_deg=lon_edges, lat_edges_deg=lat_edges, z_edges_m=z_edges,
                      kmt=kmt, bottom_dz_m=bottom, provenance=provenance)
     report.update(grid.receipt())
     return grid, report
 
 
-__all__ = ["CP0", "GRAVITY", "OMEGA", "OceanGrid", "RADIUS", "RHO0", "SCHEMA", "STRAITS",
+__all__ = ["CHANNEL_DEPTH_M", "CP0", "GRAVITY", "OMEGA", "OceanGrid", "RADIUS", "RHO0", "SCHEMA", "STRAITS",
            "build_grid", "idealized", "level_edges", "partial_bottom", "row_edges",
-           "sha256_of", "write_npz"]
+           "refuse_older_grid", "sha256_of", "shoal_channels", "write_npz"]

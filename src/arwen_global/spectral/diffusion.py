@@ -41,6 +41,19 @@ class ExponentialHyperdiffusion:
     #: model surfaces (IFS corrects its temperature diffusion to pressure
     #: surfaces for that reason, Part III below eq. 2.59).
     background_fields: str = "all"
+    #: The top diffusion (``[diffusion] top_base_pa``, off by default): a third
+    #: term of the same form, exp(-(dt/top_tau) w_k (n(n+1)/N(N+1))^top_order),
+    #: on every LEVELLED field (vorticity, divergence, theta, vapour; the
+    #: surface pressure has no level and keeps the drain alone).  ``w_k`` is the
+    #: weight of model level k (top first), 1 at the lid and 0 at and below the
+    #: base (``top_level_weights``, built by the runner from the level table with
+    #: the eddy absorber's ln p cos^2 ramp).  It is scale-selective where the
+    #: absorber is not: the absorber relaxes every eddy toward the zonal mean,
+    #: this drains only the degrees next to the truncation.  An empty weight
+    #: tuple (the default) is exactly the operator without it.
+    top_order: int = 0
+    top_e_folding_time_s_at_truncation: float = 0.0
+    top_level_weights: tuple = ()
 
     def __post_init__(self) -> None:
         if self.background_fields not in BACKGROUND_FIELDS:
@@ -57,6 +70,16 @@ class ExponentialHyperdiffusion:
             tau = self.background_e_folding_time_s_at_truncation
             if not math.isfinite(tau) or tau <= 0:
                 raise ValueError("background e-folding time must be finite and positive when the term is on")
+        if self.top_level_weights:
+            tau = self.top_e_folding_time_s_at_truncation
+            if self.top_order < 1 or not math.isfinite(tau) or tau <= 0:
+                raise ValueError("the top diffusion needs top_order >= 1 and a finite positive e-folding time")
+            if not all(0.0 <= float(w) <= 1.0 for w in self.top_level_weights):
+                raise ValueError("top_level_weights must lie in [0, 1]")
+
+    @property
+    def top_on(self) -> bool:
+        return bool(self.top_level_weights) and any(float(w) > 0.0 for w in self.top_level_weights)
 
     def background_acts_on(self, field_name: str) -> bool:
         """Whether the background term acts on the named spectral field."""
@@ -64,9 +87,8 @@ class ExponentialHyperdiffusion:
             return False
         return self.background_fields == "all" or field_name in MOMENTUM_FIELDS
 
-    def factors(self, transform: SphericalHarmonicTransform, dt_s: float, *, background: bool = True):
-        xp = transform.backend.xp
-        n = np.arange(transform.truncation + 1, dtype=np.float64)
+    def _exponent(self, truncation: int, dt_s: float, background: bool):
+        n = np.arange(truncation + 1, dtype=np.float64)
         lam = n * (n + 1.0)
         top = max(1.0, lam[-1])
         exponent = -(float(dt_s) / self.e_folding_time_s_at_truncation) * (lam / top) ** self.order
@@ -74,13 +96,37 @@ class ExponentialHyperdiffusion:
             exponent = exponent - (
                 float(dt_s) / self.background_e_folding_time_s_at_truncation
             ) * (lam / top) ** self.background_order
+        return exponent, lam / top
+
+    def factors(self, transform: SphericalHarmonicTransform, dt_s: float, *, background: bool = True):
+        xp = transform.backend.xp
+        exponent, _ = self._exponent(transform.truncation, dt_s, background)
         factor = np.exp(exponent)
         factor[: self.preserve_degree + 1] = 1.0
+        return xp.asarray(factor, dtype=transform.backend.float_dtype)
+
+    def level_factors(self, transform: SphericalHarmonicTransform, dt_s: float, *, background: bool = True):
+        """``(nlev, T+1)``: the drain (and background term) with the top
+        diffusion added level by level, ``top_level_weights`` long."""
+        xp = transform.backend.xp
+        exponent, ratio = self._exponent(transform.truncation, dt_s, background)
+        weights = np.asarray(self.top_level_weights, dtype=np.float64)
+        top_term = (float(dt_s) / self.top_e_folding_time_s_at_truncation) * ratio ** self.top_order
+        factor = np.exp(exponent[None, :] - weights[:, None] * top_term[None, :])
+        factor[:, : self.preserve_degree + 1] = 1.0
         return xp.asarray(factor, dtype=transform.backend.float_dtype)
 
     def apply(self, coeff, transform: SphericalHarmonicTransform, dt_s: float, *, strength: float = 1.0,
               background: bool = True):
         if strength < 0 or not math.isfinite(strength):
             raise ValueError("diffusion strength must be finite and nonnegative")
+        if self.top_on and getattr(coeff, "ndim", 0) == 3:
+            if coeff.shape[0] != len(self.top_level_weights):
+                raise ValueError(
+                    f"the top diffusion has {len(self.top_level_weights)} level weights; "
+                    f"the field has {coeff.shape[0]} levels"
+                )
+            factor = self.level_factors(transform, dt_s, background=background) ** float(strength)
+            return transform.project(coeff * factor[:, :, None])
         factor = self.factors(transform, dt_s, background=background) ** float(strength)
         return transform.project(coeff * factor[:, None])

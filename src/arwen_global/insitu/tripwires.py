@@ -91,13 +91,28 @@ THRESHOLDS: dict[str, tuple[str, float | None, str]] = {
     "spectral_top_decile_growth": (
         "max", 2.1,
         "max over levels of top-decile band KE (rot+div) against its "
-        "6-sample trailing mean: T63 healthy maximum 1.055 (52 samples, "
-        "the band stays flat on a real analysis); 2x = 2.1.  KNOWN TRIP "
-        "CLASS: the T21 analytic baroclinic wave fills an initially empty "
-        "band as the wave grows, ratio first over 2.1 at step 80 (hour 8), "
-        "peak 19.8 at hours 15-17 - a regime change in the band by "
-        "construction, recorded, never refused; replaying the T63 and "
-        "smoke ledgers through the live wires trips nothing",
+        "6-sample trailing mean, HELD ON TWO SUCCESSIVE SAMPLES by the same "
+        "level (the smaller of the two ratios is the value): T63 healthy "
+        "maximum 1.055 (52 samples, the band stays flat on a real "
+        "analysis); 2x = 2.1.  KNOWN TRIP CLASS: the T21 analytic "
+        "baroclinic wave fills an initially empty band as the wave grows, "
+        "ratio first over 2.1 at step 80 (hour 8), peak 19.8 at hours "
+        "15-17 - a regime change in the band by construction, recorded, "
+        "never refused; replaying the T63 and smoke ledgers through the "
+        "live wires trips nothing.  WHY TWO SAMPLES (2026-11-29): on the "
+        "T255 L127 tempo_edmf day (GDAS 2026-11-20 00Z) one sample read "
+        "2.21 at level 10 (0.63 hPa, step 80): a terrain-locked burst of "
+        "near-truncation vorticity over Tibet passing down through the "
+        "stratopause one level per sample (level 9 at step 70, 10 at 80, "
+        "11 at 90), each level falling back at the next sample, the band "
+        "ending the day below its start.  Draining that band three times "
+        "harder (a top diffusion) left the single-sample ratio at 2.44: a "
+        "ratio of a band to its own trailing mean reads how bursty the "
+        "band's source is, not whether energy accumulates.  A pile-up is "
+        "growth a level holds: the largest ratio held on two successive "
+        "samples is 1.77 on that day (1.92 with the band drained), 1.64 "
+        "on the T255 L127 default day, 1.43 / 1.31 on the T255 L40 "
+        "default / tempo_edmf days",
     ),
     "mass_fixer_jump": (
         "max", 4.5,
@@ -286,6 +301,9 @@ class TripwireSet:
         self._band_history: deque[list[float]] = deque(
             maxlen=SPECTRAL_WINDOW_SAMPLES
         )
+        # Each level's ratio at the previous spectra sample (None before the
+        # first evaluated one): the wire trips on growth a level HOLDS.
+        self._previous_band_ratios: list[float] | None = None
         self._previous_kinetic: float | None = None
         self._initial_reservoir: float | None = None
         self._rows_seen = 0
@@ -434,13 +452,23 @@ class TripwireSet:
             )
         ]
         trips: list[dict] = []
+        ratios = None
         if len(self._band_history) >= 2:
-            worst = 0.0
-            worst_level = None
+            ratios = []
             for level, value in enumerate(band):
                 trailing = _mean(history[level] for history in self._band_history)
-                if trailing > 0.0 and value / trailing > worst:
-                    worst = value / trailing
+                ratios.append(value / trailing if trailing > 0.0 else 0.0)
+        previous = self._previous_band_ratios
+        self._previous_band_ratios = ratios
+        if ratios is not None and previous is not None and len(previous) == len(ratios):
+            # The growth a level held over two successive samples: a burst
+            # passing through a level and falling back is not a pile-up.
+            worst = 0.0
+            worst_level = None
+            for level, (before, now) in enumerate(zip(previous, ratios)):
+                held = min(before, now)
+                if held > worst:
+                    worst = held
                     worst_level = level
             if worst_level is not None:
                 trip = self._trip(

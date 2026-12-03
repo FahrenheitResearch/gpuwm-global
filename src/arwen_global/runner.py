@@ -3,11 +3,13 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 import struct
 import math
 from pathlib import Path
+import sys
 import time
 
 from arwen_global.spectral.diffusion import ExponentialHyperdiffusion
@@ -162,7 +164,8 @@ def build_transform(cfg: ArwenGlobalConfig) -> SphericalHarmonicTransform:
     # Until this call carried them a config could name either and the
     # transform was built on the defaults regardless, which is the flag
     # parsed and silently ignored, not a lever.
-    return SphericalHarmonicTransform.create(
+    retain, note = _admit_retained_legendre_bands(cfg)
+    transform = SphericalHarmonicTransform.create(
         cfg.truncation,
         nlat=cfg.nlat,
         nlon=cfg.nlon,
@@ -172,7 +175,55 @@ def build_transform(cfg: ArwenGlobalConfig) -> SphericalHarmonicTransform:
         tensor_core_contractions=cfg.tensor_core_contractions,
         legendre_band=cfg.legendre_band,
         streaming=cfg.streaming,
+        retain_legendre_bands=retain,
     )
+    if note is not None:
+        transform.retain_legendre_note = note
+    return transform
+
+
+def _admit_retained_legendre_bands(cfg: ArwenGlobalConfig) -> tuple[bool, str | None]:
+    """The memory admission of ``[memory] retain_legendre_bands``
+    (EXPERIMENTAL, off by default).
+
+    Retained only when the card's free memory, less the out-of-pool
+    reserve, covers the run's predicted peak, which prices the retained
+    bands (sizing.legendre_runtime_bytes).  Otherwise the run builds the
+    shipped scratch expansion -- the same bits -- and says so in one line
+    on stderr and in the receipt's ``memory`` row.  Returns ``(retain,
+    note)``; the note is None when the switch is off.
+    """
+    if not bool(getattr(cfg, "retain_legendre_bands", False)):
+        return False, None
+    if int(getattr(cfg, "cards", 1)) > 1:
+        raise ValueError(
+            "retain_legendre_bands is one-card only: the per-rank plan of a "
+            "multi-card run does not price the retained bands, so a rank "
+            "could be admitted without the memory they take"
+        )
+    from .device_memory import GIB, OUT_OF_POOL_RESERVE_BYTES
+    from .sizing import _free_device_bytes
+
+    try:
+        free = _free_device_bytes()
+    except Exception:  # noqa: BLE001 - an unreadable card admits nothing
+        free = None
+    peak = None if free is None else _sizing_model_peak_bytes(cfg, free_bytes=free)
+    if free is None or peak is None:
+        note = ("retain_legendre_bands not retained: the card's free memory or "
+                "the run's predicted peak could not be read")
+        retain = False
+    else:
+        room = int(free) - OUT_OF_POOL_RESERVE_BYTES
+        figures = (f"predicted peak {int(peak) / GIB:.2f} GiB with the retained "
+                   f"bands, {room / GIB:.2f} GiB free beyond the "
+                   f"{OUT_OF_POOL_RESERVE_BYTES / GIB:.2f} GiB reserve")
+        retain = room >= int(peak)
+        note = (f"retain_legendre_bands retained: {figures}" if retain else
+                f"retain_legendre_bands not retained (same forecast, scratch "
+                f"expansion): {figures}")
+    print(f"gpuwm-global: {note}", file=sys.stderr, flush=True)
+    return retain, note
 
 
 def build_diffusion(cfg: ArwenGlobalConfig):
@@ -194,6 +245,13 @@ def build_diffusion(cfg: ArwenGlobalConfig):
             tail_degrees=cfg.closure_tail_degrees,
             preserve_degree=cfg.diffusion_preserve_degree,
         )
+    top = {}
+    if cfg.diffusion_top_base_pa > 0.0:
+        top = dict(
+            top_order=cfg.diffusion_top_order,
+            top_e_folding_time_s_at_truncation=cfg.diffusion_top_efold_s,
+            top_level_weights=top_diffusion_weights(cfg.vertical, cfg.diffusion_top_base_pa),
+        )
     return ExponentialHyperdiffusion(
         order=cfg.diffusion_order,
         e_folding_time_s_at_truncation=cfg.diffusion_efold_s,
@@ -201,7 +259,44 @@ def build_diffusion(cfg: ArwenGlobalConfig):
         background_order=cfg.diffusion_background_order,
         background_e_folding_time_s_at_truncation=cfg.diffusion_background_efold_s,
         background_fields=cfg.diffusion_background_fields,
+        **top,
     )
+
+
+#: The surface pressure the top diffusion reads its level pressures at.  Every
+#: level the weights reach is a pure-pressure level on the shipped tables
+#: (b = 0 above 50 hPa on gfs_l127), so the choice moves nothing there.
+TOP_DIFFUSION_REFERENCE_PS_PA = 101_325.0
+
+
+def top_diffusion_weights(vertical, base_pa: float) -> tuple[float, ...]:
+    """Per model level (top first): cos^2 of the eddy absorber's ln p ramp
+    (dynamics.absorber_ramp, "log_pressure") from ``base_pa`` to the lid, so 1
+    at the lid and 0 at and below the base, at the full-level pressures of the
+    level table at TOP_DIFFUSION_REFERENCE_PS_PA."""
+    import numpy as np
+
+    from .dynamics import absorber_ramp
+
+    a = np.asarray(vertical.a_half_pa, dtype=np.float64)
+    b = np.asarray(vertical.b_half, dtype=np.float64)
+    p_half = a + b * TOP_DIFFUSION_REFERENCE_PS_PA
+    flipped = p_half[0] > p_half[-1]
+    if flipped:
+        p_half = p_half[::-1]
+    lid = float(p_half[0])
+    if not base_pa > lid:
+        raise ValueError(
+            f"diffusion.top_base_pa = {base_pa:g} Pa is not below the model lid "
+            f"({lid:g} Pa): the top diffusion would act on no level"
+        )
+    p_full = np.sqrt(np.maximum(p_half[:-1], 1.0e-6) * p_half[1:])
+    ramp = absorber_ramp(p_full, lid, float(base_pa), "log_pressure",
+                         log=np.log, maximum=np.maximum, clip=np.clip)
+    weights = np.where(p_full < base_pa, np.cos(0.5 * math.pi * ramp) ** 2, 0.0)
+    if flipped:
+        weights = weights[::-1]
+    return tuple(float(w) for w in weights)
 
 
 def build_physics(cfg: ArwenGlobalConfig, backend, clock=None, grid=None):
@@ -609,6 +704,40 @@ def _world_spin(cfg: ArwenGlobalConfig, world) -> dict[str, float]:
     return {"rotation_rate_s": planet.rotation_rate_s}
 
 
+def add_unresolved_terrain_variance(physics, variance_m2, provenance) -> None:
+    """[initial] orography_filter_drag_variance (experimental): VAR becomes
+    sqrt(VAR^2 + (cell area mean of the analysis terrain - model terrain)^2)
+    on the columns that carry statistics (VAR > 0; water stays 0), so the
+    terrain the model's filter takes out of the resolved mountains is handed
+    to the orographic drag instead of being lost.  The statistics' identity
+    records it, so a restart under different statistics is refused."""
+    import numpy as np
+
+    adapter = getattr(physics, "adapter", None)
+    statistics = getattr(adapter, "orographic_statistics", None)
+    if statistics is None:
+        raise ValueError(
+            "[initial] orography_filter_drag_variance = true needs an orographic "
+            "drag (native physics with orographic_drag set); this run has none")
+    var = np.asarray(statistics.planes["VAR"], dtype=np.float64)
+    added = np.asarray(variance_m2, dtype=np.float64)
+    if added.shape != var.shape:
+        raise ValueError(f"unresolved terrain variance {added.shape} against VAR {var.shape}")
+    land = var > 0.0
+    new = np.where(land, np.sqrt(var * var + added), var).astype(np.float32)
+    statistics.planes["VAR"] = new
+    statistics._bands.clear()
+    digest = hashlib.sha256(new.tobytes()).hexdigest()
+    statistics.identity = dict(statistics.identity, var_with_unresolved_terrain_sha256=digest)
+    provenance["orography_filter_drag_variance"] = {
+        "rule": "VAR = sqrt(VAR^2 + (area mean of the analysis terrain - model terrain)^2) where VAR > 0",
+        "var_mean_before_m": float(var[land].mean()) if land.any() else 0.0,
+        "var_mean_after_m": float(new[land].mean()) if land.any() else 0.0,
+        "var_max_after_m": float(new.max()),
+        "var_sha256": digest,
+    }
+
+
 def build_model_and_cold_state(cfg: ArwenGlobalConfig, transform=None, *,
                                scratch_destination: str | Path | None = None,
                                card_session=None):
@@ -630,12 +759,14 @@ def build_model_and_cold_state(cfg: ArwenGlobalConfig, transform=None, *,
             f"initial mode {cfg.initial_mode!r}, which has no frame: set "
             "[initial] mode = \"analysis\" (a world that changes only the sun "
             "or the air starts from any initial state)")
+    unresolved_variance = None
     if cfg.initial_mode == "analysis":
         from .analysis_initial import analysis_initial_state
 
         cold, surface_geopotential, initial_provenance = analysis_initial_state(
             cfg, transform, scratch_destination=scratch_destination
         )
+        unresolved_variance = initial_provenance.pop("_unresolved_terrain_variance_m2", None)
     elif cfg.initial_mode == "baroclinic_wave":
         from .testcases import baroclinic_wave_initial_state
 
@@ -710,6 +841,7 @@ def build_model_and_cold_state(cfg: ArwenGlobalConfig, transform=None, *,
         sponge_heat_booking=cfg.sponge_heat_booking,
         sponge_mean_drag_base_pa=cfg.sponge_mean_drag_base_pa,
         sponge_mean_drag_time_s=cfg.sponge_mean_drag_time_s,
+        sponge_absorber_ramp=cfg.sponge_absorber_ramp,
         initial_provenance=initial_provenance,
         spectral_chunk=cfg.spectral_chunk,
         synthesis_memo=cfg.synthesis_memo,
@@ -720,6 +852,8 @@ def build_model_and_cold_state(cfg: ArwenGlobalConfig, transform=None, *,
         card_halo_rows=int(getattr(cfg, "card_halo_rows", 16)),
         stochastic=_build_stochastic(cfg, transform),
     )
+    if unresolved_variance is not None:
+        add_unresolved_terrain_variance(model.physics, unresolved_variance, initial_provenance)
     model.forecast_clock = clock
     # Not "world": the card exchange already uses that word for its rank count.
     model.world_spec = world
@@ -1733,12 +1867,13 @@ def _surface_services_for(cfg, model, cold) -> SurfaceServices:
         "anomaly", "climatology")
     series = ocean.mode == "series"
     slab = ocean.mode in ("slab", "dynamic")
+    coupled_ocean = ocean.mode == "coupled_ocean"
     calibrate = bool(getattr(ocean, "qflux_calibration", False))
     response = bool(getattr(ocean, "mixed_layer_response", False))
     real = getattr(cfg.statics, "source", None) == "real"
-    if not (rule or series or slab or response or (greenness_daily and real)):
+    if not (rule or series or slab or coupled_ocean or response or (greenness_daily and real)):
         return SurfaceServices(cfg)
-    if (slab or calibrate or response) and cfg.physics_mode not in ("reference",
+    if (slab or coupled_ocean or calibrate or response) and cfg.physics_mode not in ("reference",
                                                                     "arwen-native"):
         raise ValueError(
             f"[ocean] mode = {ocean.mode!r}"
@@ -1764,7 +1899,40 @@ def _surface_services_for(cfg, model, cold) -> SurfaceServices:
         statics_fields, statics_provenance = load_statics(cfg.statics, grid)
     provider = None
     coupler = None
-    if slab:
+    if coupled_ocean:
+        from .ocean_coupled.coupler import CoupledOceanIceProvider
+        from .ocean_rules import cold_surface_planes
+
+        dt = float(cfg.dt_s)
+        iv = float(ocean.coupled_interval_s)
+        if not 0.0 < dt <= iv or abs(iv / dt - round(iv / dt)) > 1.0e-9:
+            raise ValueError(
+                f"[ocean] mode = \"coupled_ocean\" couples every {iv:g} s, which dt_s = {dt:g} s "
+                "does not divide")
+        if int(getattr(cfg, "cards", 1) or 1) > 1:
+            raise ValueError('[ocean] mode = "coupled_ocean" runs on one card')
+        if cfg.physics_mode != "arwen-native":
+            raise ValueError(
+                '[ocean] mode = "coupled_ocean" needs [physics] mode = "arwen-native": the '
+                "ocean is driven by the atmosphere's own surface-layer and radiation fluxes "
+                f"(swdown, glw, hfx, qfx), which physics mode {cfg.physics_mode!r} does not write")
+        if getattr(cfg, "backend", "cupy") != "cupy":
+            raise ValueError('[ocean] mode = "coupled_ocean" runs on a card (backend = "cupy"): '
+                             "the gpuwm-ocean model is GPU-only")
+        provider = CoupledOceanIceProvider(
+            ocean, grid, start_time=start, cold_surface=cold_surface_planes(cold.surface),
+            physics_mode=cfg.physics_mode, case_dir=ocean.coupled_case,
+            coupling_interval_s=iv, dt_ocn_s=float(ocean.coupled_dt_ocn_s))
+        oc = provider.model
+        print(f"gpuwm-global: coupled ocean (experimental) gpuwm-ocean {provider.ocean_version}, "
+              f"{oc.nx}x{oc.ny}x{oc.nz} (grid sha256 {provider.grid_sha256[:12]}, start sha256 "
+              f"{provider.start_sha256[:12]}) on {provider.stats['owned_columns']} owned columns, "
+              f"coupled every {iv:g} s in {provider.ocean_steps} ocean steps", flush=True)
+        if provider.rivers_table:
+            print("gpuwm-global: coupled ocean rivers (experimental): the case's river table "
+                  f"(runoff.npz sha256 {str(provider.river_table_sha256)[:12]}); the atmosphere's "
+                  "routed land outflow is not handed over", flush=True)
+    elif slab:
         from .ocean_coupler import SlabProvider, physics_identity
         from .ocean_qflux import load_qflux
         from .ocean_rules import RuleProvider, cold_surface_planes, reference_sst
@@ -3195,13 +3363,20 @@ def _run_tracked(
     products.finish(run_complete=state.step >= int(round(cfg.duration_s / cfg.dt_s)))
     retention.prune()
     final_diag = model.diagnostics(state)
-    # The cards block is built BEFORE the gates, because gate WIRE-1 is
-    # one of them and it reads the achieved rate out of this block.
+    # The cards block is built BEFORE the gates, because the contraction
+    # agreement gate reads it.  WIRE-1's row joins it on a multi-card run
+    # only (a single card's block is unchanged) and is outside the status:
+    # a link below the floor is a warning that withdraws the two-card speed
+    # claim, not a failed forecast (wire_gate_row).
     cards_receipt = (
         model.pipeline.exchange.session.receipt()
         if getattr(model.pipeline, "exchange", None) is not None
         else {"cards": 1, "transport": "single", "card_exchange": "gather"}
     )
+    wire_check = wire_gate_row(cards_receipt)
+    if wire_check is not None:
+        cards_receipt = {**cards_receipt, "wire_check": wire_check}
+    run_warnings = [w for w in (wire_warning(wire_check),) if w is not None]
     gates = run_gates(
         cfg, transform_check, final_diag, target_mass, target_water,
         trackers, supplementary, cards=cards_receipt,
@@ -3256,6 +3431,13 @@ def _run_tracked(
             "synthesis_memo": bool(cfg.synthesis_memo),
             "legendre_band": int(cfg.legendre_band),
             "streaming": bool(cfg.streaming),
+            # The experimental switch is written only when asked for, so
+            # a run that does not name it keeps the receipt it had.
+            **({"retain_legendre_bands": {
+                "requested": True,
+                "retained": bool(getattr(transform, "retain_legendre_bands", False)),
+                "note": getattr(transform, "retain_legendre_note", None),
+            }} if getattr(cfg, "retain_legendre_bands", False) else {}),
         },
         # The band schedule grid space streamed through: the count, the
         # rows it cut them into, and whether the sizer chose it.  It is
@@ -3288,14 +3470,17 @@ def _run_tracked(
         # Absent only when the run was not started through a door.
         "sizer": None if door_plan is None else door_plan.receipt(),
         # The cards this rank shared the band schedule with, the transport
-        # it used, and what crossed the wire.  Gate WIRE-1 reads
-        # "achieved_gb_s" and refuses a run below the floor: every
-        # interconnect figure the design was priced on was taken on IDLE
-        # cards, and this is the same quantity taken while both cards
-        # compute.  A single-card run records the same block with a world
-        # of one and zero bytes, so a reader never has to ask whether the
-        # field was simply absent.
+        # it used, and what crossed the wire.  On a multi-card run
+        # "wire_check" is WIRE-1's row: the rate against the 2 GB/s floor
+        # the two-card speed figures were priced on, how it was measured,
+        # and whether those figures hold for this run.  A single-card run
+        # records the same block with a world of one and zero bytes, so a
+        # reader never has to ask whether the field was simply absent.
         "cards": cards_receipt,
+        # Named warnings ({"scope", "message"}, the run-plan's style):
+        # present only when there is one, so a receipt without a warning
+        # has the key set it had before.
+        **({"warnings": run_warnings} if run_warnings else {}),
         "transform_check": transform_check,
         "cold_start_diagnostics": cold_diag,
         "segment_start_diagnostics": initial_segment_diag,
@@ -3392,8 +3577,21 @@ def _run_tracked(
     return checked
 
 
+#: The warning's name in a receipt's ``warnings`` list (WIRE-1).
+WIRE_WARNING_SCOPE = "two_card_wire_below_floor"
+
+
 def wire_gate_row(cards) -> dict | None:
-    """Gate WIRE-1's row, or None on a single card.
+    """Check WIRE-1's row, or None on a single card.
+
+    WIRE-1 judges the two-card SPEED claim, not the forecast: a link below
+    the floor still returns the one-transport answer bit for bit (MEASURED
+    2026-11-25, two hosts on a home LAN at 0.29 to 0.78 GB/s, forecasts
+    byte-identical to the one-transport reference).  So the row rides in
+    the receipt's ``cards`` block as ``wire_check`` and is NOT one of the
+    run's gates: a link below the floor gives the receipt a named warning
+    (:func:`wire_warning`) and withdraws the two-card speed claim
+    (``two_card_speed_figures_hold``), and the run's status is the forecast's.
 
     Over TCP the rate is the run's own: bytes over the time the sender
     threads spent in ``sendall`` while both cards compute.  Over NCCL that
@@ -3416,12 +3614,39 @@ def wire_gate_row(cards) -> dict | None:
     else:
         value = float(wire.get("achieved_gb_s", 0.0))
         measured = "bytes over sender time while both cards compute"
+    met = bool(value >= floor)
     return {
+        "check": "WIRE-1",
         "value": value,
         "limit": floor,
         "direction": "floor",
         "measured": measured,
-        "passed": bool(value >= floor),
+        "floor_met": met,
+        # The two-card speed figures were priced on a link at the floor or
+        # above; below it this run makes no two-card speedup claim.
+        "two_card_speed_figures_hold": met,
+        "in_status": False,
+    }
+
+
+def wire_warning(row: dict | None) -> dict | None:
+    """The receipt warning for a link below WIRE-1's floor, or None.
+
+    The breakage WIRE-1 names is a run that reports a two-card speedup
+    priced on a link it did not get while its receipt says "pass".  The
+    forecast is not part of that breakage, so the remedy is a warning that
+    says what the link delivered and that no speedup is claimed, not a
+    failed run.
+    """
+    if row is None or row["floor_met"]:
+        return None
+    return {
+        "scope": WIRE_WARNING_SCOPE,
+        "message": (
+            f"the link between the cards delivered {row['value']:.2f} GB/s "
+            f"against the {row['limit']:.1f} GB/s the two-card speed figures "
+            "assume, so no two-card speedup is claimed for this run; the "
+            "forecast is unaffected"),
     }
 
 
@@ -3438,11 +3663,12 @@ def run_gates(
     """The receipt's gates, each with its value, limit and verdict: the
     transform controls, the mass and water drift against the epoch's
     targets, what the fixers and the physics repair absorbed per step,
-    and on a multi-card run the rate the wire actually achieved.  One
+    and on a multi-card run whether the cards' contractions agreed.  One
     function so a run and a cycle judge themselves alike.
 
-    Every row but one is a CEILING: the value must not exceed the limit.
-    Gate WIRE-1 is a FLOOR and carries ``direction`` to say so."""
+    Rows are CEILINGS (the value must not exceed the limit) unless they
+    carry ``direction = "floor"``.  The wire rate (WIRE-1) is not a gate:
+    see :func:`wire_gate_row`."""
     mass_drift = _relative(
         final_diag[mass_target_row(cfg)], target_mass
     )
@@ -3537,21 +3763,13 @@ def run_gates(
             row["passed"] = bool(float(row["value"]) >= float(row["limit"]))
         else:
             row["passed"] = bool(float(row["value"]) <= float(row["limit"]))
-    # Gate WIRE-1.  It exists on a MULTI-CARD run only, because a single
-    # card moves no bytes and a floor on zero would fail every run that
-    # never opened a socket.
-    #
-    # The breakage it prevents, named: every interconnect figure this
-    # design was priced on was taken on IDLE cards (3.09 GB/s MEASURED),
-    # and the whole two-card case rests on the wire keeping up with the
-    # compute.  MEASURED 2026-09-06 on the T255 ten-step probe, the rate
-    # ACHIEVED while both cards compute fell to 1.82 to 2.31 GB/s across
-    # four rank-legs -- a quarter below the priced rate, and three of the
-    # four below this floor.  Without this row a run reports a speedup
-    # priced on a link it did not get, and the receipt says "pass".
-    row = wire_gate_row(cards)
-    if row is not None:
-        gates["two_card_wire_achieved_gb_s"] = row
+    # WIRE-1 is not a gate here.  The breakage it names -- every
+    # interconnect figure this design was priced on was taken on IDLE cards
+    # (3.09 GB/s MEASURED), so a run on a slower link would report a speedup
+    # priced on a link it did not get while the receipt says "pass" -- is
+    # about the speed claim, not the forecast.  Its row rides in the cards
+    # block as ``wire_check`` and a link below the floor is a named receipt
+    # warning with the speed claim withdrawn (wire_gate_row, wire_warning).
     # A gather run reproduces one card only where its cards return the same
     # bits for every contraction the step presents.  Under
     # card_agreement="record" a disagreeing pair carries on and this row is

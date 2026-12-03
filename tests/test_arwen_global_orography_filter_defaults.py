@@ -15,6 +15,7 @@ default).
 """
 from __future__ import annotations
 
+from conftest import as_0_4_0_absorber
 import json
 import re
 from pathlib import Path
@@ -90,6 +91,16 @@ def _off(tmp_path, name, spelling=None):
 NEW_SINCE_0_2_5 = {
     "arwen_global_gdas_t255_l80_satmedmf_scinocca_24h",
     "arwen_global_gdas_t255_l80_ysu_scinocca_24h",
+    "arwen_global_adjoint_t42_l40",
+    # The experimental tempo_edmf days (after 0.4.0); neither states the key.
+    "arwen_global_gdas_t127_tempo_edmf_24h",
+    "arwen_global_gdas_t255_tempo_edmf_24h",
+    # The experimental 127-level days (0.5.0); none states the key.
+    "arwen_global_gdas_t255_l127_24h",
+    "arwen_global_gdas_t255_l127_tempo_edmf_24h",
+    "arwen_global_gdas_t383_l127_24h",
+    "arwen_global_gdas_t383_l127_tempo_edmf_24h",
+    "arwen_global_gdas_t574_l127_tempo_edmf_24h",
 }
 
 
@@ -123,7 +134,7 @@ def test_a_config_without_the_key_keeps_its_0_2_5_hash():
     for name, digest in BEFORE.items():
         if name in SETS_THE_FILTER:
             continue
-        assert analysis_back(load_config(config_root() / f"{name}.toml"),
+        assert analysis_back(as_0_4_0_absorber(load_config(config_root() / f"{name}.toml")),
                              name).config_hash == digest, name
 
 
@@ -134,7 +145,7 @@ def test_a_config_that_sets_the_key_moves_its_hash():
 
 def test_every_config_with_the_filter_off_is_back_to_its_0_2_5_hash(tmp_path):
     for name, digest in BEFORE.items():
-        assert _off(tmp_path, name).config_hash == digest, name
+        assert as_0_4_0_absorber(_off(tmp_path, name)).config_hash == digest, name
     for name in SETS_THE_FILTER:
         for spelling in ("0.0", "0"):
-            assert _off(tmp_path, name, spelling).config_hash == BEFORE[name], (name, spelling)
+            assert as_0_4_0_absorber(_off(tmp_path, name, spelling)).config_hash == BEFORE[name], (name, spelling)

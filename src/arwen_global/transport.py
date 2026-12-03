@@ -144,16 +144,26 @@ __device__ __forceinline__ T arwen_max(T a, T b) { return (a > b) ? a : b; }
 # face and once for its west, exactly as the specification forms the
 # whole face array and differences it.
 _PERIODIC_OPERATION = r"""
-    const long long cell = i % ncell;           // index into density/psi
+    // Index arithmetic only (no floating-point expression changes): a
+    // 32-bit unsigned remainder where the element index and the cell
+    // count fit, the 64-bit one otherwise; the four ring neighbours by
+    // wrap-around compares instead of four 64-bit remainders.
+    const bool fits32 = static_cast<unsigned long long>(i) <= 0xffffffffULL
+                        && ncell <= 0xffffffffLL;
+    const long long cell = fits32
+        ? static_cast<long long>(static_cast<unsigned int>(i) % static_cast<unsigned int>(ncell))
+        : i % ncell;                            // index into density/psi
     const long long tbase = i - cell;           // this tracer's block
-    const long long j = cell % n2;
+    const long long j = fits32
+        ? static_cast<long long>(static_cast<unsigned int>(cell) % static_cast<unsigned int>(n2))
+        : cell % n2;
     const long long row = cell - j;             // start of this ring
     // q at ring position p (periodic).
     #define ARWEN_Q(p) (mass[tbase + row + (p)] / density[row + (p)])
-    const long long jm2 = (j + n2 - 2) % n2;
-    const long long jm1 = (j + n2 - 1) % n2;
-    const long long jp1 = (j + 1) % n2;
-    const long long jp2 = (j + 2) % n2;
+    const long long jm1 = (j == 0) ? n2 - 1 : j - 1;
+    const long long jm2 = (jm1 == 0) ? n2 - 1 : jm1 - 1;
+    const long long jp1 = (j == n2 - 1) ? 0 : j + 1;
+    const long long jp2 = (jp1 == n2 - 1) ? 0 : jp1 + 1;
     const T q_m2 = ARWEN_Q(jm2);
     const T q_m1 = ARWEN_Q(jm1);
     const T q_0 = ARWEN_Q(j);

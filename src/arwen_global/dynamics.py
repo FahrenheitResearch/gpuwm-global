@@ -73,7 +73,7 @@ from .longrun_gates import (
 #: the physics call, never cut into bands.  The stochastic physics pattern
 #: state (arwen_global.stochastic.STATE_PREFIX) is carried the same way:
 #: spectral coefficients and a clock, not grid planes.
-PHYSICS_CARRIED_PREFIX = ("ocean_dyn_", "stochastic_")
+PHYSICS_CARRIED_PREFIX = ("ocean_dyn_", "ocean_coupled_", "stochastic_")
 
 
 class SynthesisMemo:
@@ -397,6 +397,36 @@ def sum_fixer_ledgers(*ledgers):
     }
 
 
+def _same(value):
+    return value
+
+
+def absorber_ramp(ring_p, ring_lid, base_pa, kind, *, log, maximum, clip, const=_same):
+    """The eddy absorber's ramp, 0 at its base and 1 at the lid, per ring.
+
+    ``kind`` is MoistHybridModel.sponge_absorber_ramp: "log_pressure" is the
+    fraction of the ln p span from the lid to the base (the lid ring-mean
+    pressure is positive, the hybrid lid A > 0), "pressure" the fraction of
+    the pressure span.  The clip guards base <= lid in both.  ONE copy for the
+    forecast and its adjoint: the forward passes its array module's log,
+    maximum and clip on plain floats; the adjoint (ad/ops/physics_half_ad.py,
+    ad/ops/tempo_edmf_step_ad.py) passes its recorded operations and its
+    dtype as ``const``, so the two cannot ramp different absorbers.
+    """
+    if kind == "log_pressure":
+        return clip(
+            log(ring_p / ring_lid)
+            / maximum(log(const(base_pa) / ring_lid), const(1.0e-6)),
+            const(0.0),
+            const(1.0),
+        )
+    return clip(
+        (ring_p - ring_lid) / maximum(const(base_pa) - ring_lid, const(1.0e-3)),
+        const(0.0),
+        const(1.0),
+    )
+
+
 @dataclass
 class MoistHybridModel:
     #: Drop the step's INPUT physics namespace once the first physics half
@@ -502,8 +532,11 @@ class MoistHybridModel:
     # (T533 hour-3 crash states, 2026-08-31): the pocket amplitude
     # e-folds in 4230 s (2.36e-4 1/s); the lid rate 1/900 s = 1.11e-3
     # 1/s beats it 4.7x (~2.4x after the ramp halves the depth average).
-    # sponge_base_pa=0 disables.
-    sponge_base_pa: float = 5000.0
+    # sponge_base_pa=0 disables.  The base is 5 hPa since 0.5.0, with the ln p
+    # ramp (sponge_absorber_ramp below): under the 1 hPa lid that puts 0.97 of
+    # the lid rate on the top level (1.2 hPa) and 0.6 at 2 hPa, the levels the
+    # T533 pocket occupied; 50 hPa goes with the old pressure ramp.
+    sponge_base_pa: float = 500.0
     sponge_lid_relaxation_time_s: float = 900.0
     # The kinetic energy the absorber removes is returned to the air as
     # heat (cp dT = -dK at the level), so the absorber conserves total
@@ -532,6 +565,28 @@ class MoistHybridModel:
     # not the default.
     sponge_mean_drag_base_pa: float = 500.0
     sponge_mean_drag_time_s: float = 432_000.0
+    # How the eddy absorber's rate ramps from sponge_base_pa to the lid.
+    # "log_pressure" (default since 0.5.0, a defect fix): cos^2 of the
+    # fraction of the LN P span, so the absorber acts in the scale heights
+    # next to the lid whatever the lid's pressure.  "pressure" (every run
+    # before 0.5.0, selectable by name): cos^2 of the fraction of the
+    # PRESSURE span, which puts nearly the whole lid rate on every ring a
+    # scale height or more above the base, because pressure falls tenfold
+    # long before the ramp is halfway.  THE DEFECT, MEASURED 2026-11-28 on
+    # the default T255 day from GDAS 2026-11-20 00Z against the GDAS analysis
+    # at +24 h: wind RMSE 11.97 / 13.03 / 11.49 m/s at 2 / 5 / 10 hPa against
+    # persistence's 6.18 / 5.93 / 4.89, and temperature RMSE 3.31 K at 50 hPa
+    # against 1.89: the stratosphere's planetary waves were relaxed into a
+    # zonal jet.  With the ln p ramp from 5 hPa: 7.85 / 3.44 m/s at 5 / 10
+    # hPa, 2.42 at 50, temperature 1.21 K at 50 hPa, and the troposphere's
+    # height closer to the analysis (12.87 / 7.66 / 6.72 gpm at 250 / 500 /
+    # 850 hPa against 14.27 / 8.71 / 7.39).  Bases of 50, 15 and 10 hPa were
+    # weaker at every level below 5 hPa.  A STATED LIMIT: within two scale
+    # heights of the 1 hPa lid the forecast keeps its planetary waves but
+    # misplaces them (temperature RMSE 5.35 K at 5 hPa against 3.04 for the
+    # pressure ramp's zonal field and 2.36 for persistence).  The zonal-mean
+    # drag keeps its own pressure ramp.
+    sponge_absorber_ramp: str = "log_pressure"
     initial_provenance: dict | None = None
     # The instant model time zero stands for (arwen_global.clock.ForecastClock),
     # set by runner.build_model_and_cold_state; None on a model built by hand.
@@ -1505,12 +1560,23 @@ class MoistHybridModel:
         with prof.section("rhs"):
             return self._rhs(state, prof)
 
-    def _rhs(self, state: MoistHybridState, prof) -> MoistHybridState:
+    def _rhs(self, state: MoistHybridState, prof, linear_out=None) -> MoistHybridState:
         with prof.section("grid_state"):
             sources = self.grid_sources(state)
-        return self._rhs_from_sources(state, sources, prof)
+        return self._rhs_from_sources(state, sources, prof, linear_out=linear_out)
 
-    def _rhs_from_sources(self, state, sources, prof) -> MoistHybridState:
+    def _rhs_with_linear(self, state: MoistHybridState):
+        """``(rhs(state), L(state))``: the explicit residual and the
+        semi-implicit operator it subtracted, evaluated once (imex_step's
+        ``paired_rhs``).  The residual is :meth:`rhs`'s, under the same
+        profile section."""
+        prof = profiler_of(self)
+        linear_out: list = []
+        with prof.section("rhs"):
+            explicit = self._rhs(state, prof, linear_out=linear_out)
+        return explicit, linear_out[0]
+
+    def _rhs_from_sources(self, state, sources, prof, linear_out=None) -> MoistHybridState:
         """The explicit right-hand side, one latitude band at a time.
 
         THREE PASSES OVER THE BANDS, and the count is the combine schedule,
@@ -1751,6 +1817,10 @@ class MoistHybridModel:
                 logps_spectral = self.transform.project(
                     logps_spectral - linear.log_surface_pressure
                 )
+            if linear_out is not None:
+                # The IMEX stage reads this operator instead of evaluating
+                # it again on the same state (imex_step, paired_rhs).
+                linear_out.append(linear)
         # The tendency carries no grid-tracer rows: the grid tracers are
         # advanced once per step by the flux-form transport
         # (_transport_grid_tracers), not by the explicit integrator.
@@ -1886,10 +1956,22 @@ class MoistHybridModel:
             return semilag_step(self, atmosphere, float(dt_s), mark=mark)
         tableau = IMEX_TABLEAUX.get(str(self.integrator).lower())
         if tableau is not None:
+            # Only the model's own rhs forms E = F - L with this scheme's
+            # operator; an rhs replaced on the instance or overridden in a
+            # subclass may split differently and keeps the separate
+            # operator evaluation.
+            paired_rhs = (
+                self._rhs_with_linear
+                if getattr(self.rhs, "__func__", None) is MoistHybridModel.rhs
+                and getattr(self._rhs, "__func__", None) is MoistHybridModel._rhs
+                and getattr(self._rhs_from_sources, "__func__", None)
+                is MoistHybridModel._rhs_from_sources
+                else None
+            )
             advanced, metrics = imex_step(
                 atmosphere, float(dt_s), self.rhs, self.semi_implicit,
                 self.transform, self.vertical, tableau, mark=mark,
-                profiler=profiler_of(self),
+                profiler=profiler_of(self), paired_rhs=paired_rhs,
             )
             if mark is not None:
                 # imex_step marked y_n plus the explicit sum alone as
@@ -3393,12 +3475,9 @@ class MoistHybridModel:
         # cos^2 ramp: full rate at the lid, smoothly zero at the base.
         # The clip guards the degenerate base <= lid configuration, where
         # in_sponge is empty anyway (p_full always exceeds the lid).
-        ramp = xp.clip(
-            (ring_p - ring_lid)
-            / xp.maximum(self.sponge_base_pa - ring_lid, 1.0e-3),
-            0.0,
-            1.0,
-        )
+        ramp = absorber_ramp(
+            ring_p, ring_lid, self.sponge_base_pa, self.sponge_absorber_ramp,
+            log=xp.log, maximum=xp.maximum, clip=xp.clip)
         rate = (
             xp.cos(0.5 * math.pi * ramp) ** 2
             / self.sponge_lid_relaxation_time_s

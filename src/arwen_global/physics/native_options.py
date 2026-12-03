@@ -20,7 +20,13 @@ AEROSOL_CLIMATOLOGIES = ("none", "tegen-wrf")
 
 
 # Option value -> the name the component order reports for the slot.
-CUMULUS_COMPONENTS = {"gf": "gf", "own": "arwen-massflux-v1", "ntiedtke": "ntiedtke"}
+# "gfs_sas" is the engine's SAS deep convection (gpuwm.core.sas, WRF
+# cu_physics = 94), reached only by an opt-in config.
+CUMULUS_COMPONENTS = {"gf": "gf", "own": "arwen-massflux-v1", "ntiedtke": "ntiedtke", "gfs_sas": "gfs-sas"}
+#: shallow_cumulus's values: "none" (default) or the engine's NSCV shallow
+#: convection (gpuwm.core.shcu_nscv, WRF shcu_physics = 4), run after the
+#: deep scheme's call.
+SHALLOW_CUMULUS_SCHEMES = frozenset({"none", "nscv"})
 
 #: New Tiedtke's multiplicative storm-intensity switches -> the closed
 #: range each admits.  1.0 is WRF's arithmetic for every one of them and
@@ -131,6 +137,28 @@ class NativePhysicsOptions:
     # aer_opt = 1, the Tegen et al. 1997 monthly six-type climatology with
     # RRTMG's ECMWF optics.  Joins the identity only when not "none".
     radiation_aerosol: str = "none"
+    # The cloud fraction the radiation reads (core.rrtmgp
+    # CLOUD_FRACTION_SCHEMES).  "xu-randall" (default): WRF's icloud = 1,
+    # cloud only where the microphysics holds condensate, what this package
+    # has always radiated.  "thompson2016": WRF's icloud = 3 (Thompson et
+    # al. 2016, core.cldfra3), a relative-humidity fraction with WRF's
+    # grid-length thresholds and the condensate it hands the radiation for
+    # partly cloudy layers, which the tempo_edmf suite sets.  Joins the
+    # identity only when not "xu-randall".
+    radiation_cloud_fraction: str = "xu-randall"
+    # The deep convection's own cloud handed to the radiation.  "none"
+    # (default): the radiation sees the microphysics' water only.  "samf": the
+    # convective cloud water and cover the engine's SAS diagnoses where it
+    # rained, as NOAA's SAMF does for its radiation (updraft suspended
+    # condensate etah qlk g/dp xmb dt2; cover 0.04 ln(1 + 675 eta xmb) capped
+    # at 0.6; ccpp-physics samfdeepcnv.f), and with shallow_cumulus = "nscv"
+    # the NSCV updraft's in the same form (samfshalcnv.f, cover capped at
+    # 0.2), added for the radiation only
+    # (core.cldfra3.add_convective_cloud); the model's water is untouched.
+    # Needs cumulus = "gfs_sas" and an engine whose GfsSas has
+    # convective_cloud.  The tempo_edmf suite sets it.  Joins the identity
+    # only when not "none".
+    radiation_convective_cloud: str = "none"
     surface_layer: str = "sfclay"
     sfclay_option: int = 1
     # Land thermal-roughness closure of the surface layer (sfclay.cu
@@ -658,6 +686,60 @@ class NativePhysicsOptions:
     nogwd_cstar: float = 1.0
     nogwd_heat_booking: bool = True
     nogwd_lat_profile: str = "ifs"
+    # A named physics suite (arwen_global.physics.physics_suites): None (the
+    # default) or a row's name, "tempo_edmf" today, which fills in the row's
+    # members; a member restated at another value is refused.  EXPERIMENTAL.
+    # Joins the identity only when set, so every config hash and checkpoint
+    # written without it keeps its bytes.
+    suite: str | None = None
+    # Shallow convection after the deep scheme: "none" (default) or "nscv",
+    # the engine's NSCV (gpuwm.core.shcu_nscv, WRF shcu_physics = 4).  Joins
+    # the identity only when not "none".
+    shallow_cumulus: str = "none"
+    # The engine SAS deep convection's two options, read only where
+    # cumulus = "gfs_sas" and in the identity only there: the pressure-
+    # gradient factor of its momentum transport (WRF sas_pgcon) and its own
+    # shallow branch (WRF shalconv; 0 leaves shallow convection to
+    # shallow_cumulus).
+    sas_pgcon: float = 0.55
+    sas_shalconv: int = 0
+    # The cloud optics the radiation reads under microphysics = "tempo"
+    # (core.rrtmgp.cloud_optics_scheme, chosen by the mp_physics the native
+    # config hands it): "morrison" (default) is what 0.4.0's TEMPO route
+    # radiates, mp_physics = 10; "thompson" is the Thompson family's optics
+    # (mp_physics = 8), TEMPO's own family, which the tempo_edmf suite sets.
+    # Read only under TEMPO, and in the identity only there and when not
+    # "morrison", so every 0.4.0 TEMPO checkpoint keeps its hash AND its
+    # arithmetic.
+    tempo_cloud_optics: str = "morrison"
+    # What the runtime does with water a TEMPO call creates.  TEMPO v3.2.5's
+    # rain-snow collection below freezing (tempo325/tempo_processes.cuh:654-659,
+    # main.F90:2604-2692, as upstream) caps the rain it takes at the rain
+    # there is, and the budget limiter scales the rain sink again
+    # (tempo_column.cuh:498-507), but the snow and graupel gains made of that
+    # rain are not scaled with it: a column carrying heavy rain under heavy
+    # snow gains frozen water that no species lost (MEASURED 26 Nov 2026,
+    # T127 GDAS 2026-11-20 00Z, one land column: 21, 42 and 101 kg/m2 in
+    # single 300 s calls, none with no snow or no rain in the column), the
+    # surface reservoir pays, and the run stops at "native physics water
+    # closure exceeds the explicit surface reservoir".  "none" (default) is
+    # 0.4.0's TEMPO route; "trim" removes the created water from that call's
+    # snow and graupel gains in the columns where it exceeds the kernel's own
+    # pricing gap (TEMPO_CREATED_WATER_TOLERANCE), which the tempo_edmf suite
+    # sets.  Read only under TEMPO, in the identity only when "trim".
+    tempo_water_closure: str = "none"
+    # Diagnostic subgrid cloud timescale (seconds) for TEMPO microphysics:
+    # 0.0 (default) leaves 0.4.0's TEMPO route untouched.  When positive,
+    # sub-saturated cloud condensate detrained by PBL/deep/shallow schemes
+    # that TEMPO's grid-scale saturation adjustment evaporates before RRTMGP
+    # runs is held as a water-conserving diagnostic subgrid cloud field with
+    # e-folding lifetime tempo_subgrid_cloud_s and handed to RRTMGP (with
+    # TEMPO's 1-moment gamma droplet effective radius).  Read only under
+    # TEMPO, and joins the normalized options and identity only when > 0.
+    # EXPERIMENTAL: the lifetime is a free parameter with no published basis
+    # found; the tempo_edmf suite does not set it (docs/arwen-global-
+    # tempo-edmf.md, "Clouds").
+    tempo_subgrid_cloud_s: float = 0.0
 
     @classmethod
     def from_mapping(cls, raw: dict[str, object]) -> "NativePhysicsOptions":
@@ -668,8 +750,11 @@ class NativePhysicsOptions:
             raise ValueError(
                 "unknown native adapter options: " + ", ".join(unknown)
             )
+        from .physics_suites import suite_members
+
+        merged = suite_members(raw)
         try:
-            value = cls(**raw)
+            value = cls(**merged)
         except TypeError as exc:
             raise ValueError(f"invalid native adapter options: {exc}") from exc
         value.validate()
@@ -695,6 +780,23 @@ class NativePhysicsOptions:
         # left out for the same reason: a TOML config cannot carry None.
         if payload["ntiedtke_trigger_entrainment_factor"] is None:
             del payload["ntiedtke_trigger_entrainment_factor"]
+        if payload["suite"] is None:
+            del payload["suite"]
+        if payload["shallow_cumulus"] == "none":
+            del payload["shallow_cumulus"]
+        if str(payload["cumulus"]).lower() != "gfs_sas":
+            del payload["sas_pgcon"]
+            del payload["sas_shalconv"]
+        if payload["tempo_cloud_optics"] == "morrison":
+            del payload["tempo_cloud_optics"]
+        if payload["tempo_water_closure"] == "none":
+            del payload["tempo_water_closure"]
+        if payload["radiation_cloud_fraction"] == "xu-randall":
+            del payload["radiation_cloud_fraction"]
+        if payload["radiation_convective_cloud"] == "none":
+            del payload["radiation_convective_cloud"]
+        if float(payload["tempo_subgrid_cloud_s"]) == 0.0:
+            del payload["tempo_subgrid_cloud_s"]
         return payload
 
     @property
@@ -802,6 +904,10 @@ class NativePhysicsOptions:
             del payload["radiation_cloud_inhomogeneity"]
         if self.radiation_aerosol == "none":
             del payload["radiation_aerosol"]
+        if self.radiation_cloud_fraction == "xu-randall":
+            del payload["radiation_cloud_fraction"]
+        if self.radiation_convective_cloud == "none":
+            del payload["radiation_convective_cloud"]
         # A config that follows its analysis states no clock; the analysis
         # (initial.analysis_grib, in the identity) is what dates the run.
         if self.start_time_utc is None:
@@ -811,6 +917,19 @@ class NativePhysicsOptions:
         # leaves the hash every checkpoint written under it carries.
         if not self.snow_ageing:
             del payload["snow_ageing"]
+        if self.suite is None:
+            del payload["suite"]
+        if self.shallow_cumulus == "none":
+            del payload["shallow_cumulus"]
+        if self.cumulus_scheme != "gfs_sas":
+            del payload["sas_pgcon"]
+            del payload["sas_shalconv"]
+        if self.microphysics != "tempo" or self.tempo_cloud_optics == "morrison":
+            del payload["tempo_cloud_optics"]
+        if self.microphysics != "tempo" or self.tempo_water_closure == "none":
+            del payload["tempo_water_closure"]
+        if self.microphysics != "tempo" or float(self.tempo_subgrid_cloud_s) == 0.0:
+            del payload["tempo_subgrid_cloud_s"]
         del payload["open_water_evaporation_ceiling_kg_m2_day"]
         del payload["open_water_evaporation_refusal"]
         del payload["open_water_exchange"]
@@ -915,7 +1034,7 @@ class NativePhysicsOptions:
         required = {
             "radiation": (self.radiation, "rrtmgp"),
             "surface_layer": (self.surface_layer, "sfclay"),
-            "land_surface": (self.land_surface, "noah"),
+            "land_surface": (self.land_surface, self.land_surface if self.land_surface in {"noah", "noahmp"} else "noah"),
             "pbl": (self.pbl, self.pbl if self.pbl in {"ysu", "satmedmf", "satmedmf_fp32", "satmedmf_fp64"} else "ysu"),
             "microphysics": (self.microphysics, self.microphysics if self.microphysics in {"morrison", "tempo"} else "morrison"),
         }
@@ -932,10 +1051,44 @@ class NativePhysicsOptions:
                 "(WRF-v4.6.1 New Tiedtke, arwen_global/core/kernels/ntiedtke.cu), "
                 "cumulus='own' (arwen-massflux-v1, arwen_global/physics/"
                 "arwen_massflux.py) or cumulus='none', "
-                f"got {self.cumulus!r}"
+                "or cumulus='gfs_sas' (the engine's SAS, gpuwm.core.sas, WRF "
+                f"cu_physics = 94), got {self.cumulus!r}"
             )
         if self.gf_ishallow not in {0, 1} or isinstance(self.gf_ishallow, bool):
             raise ValueError("gf_ishallow must be 0 or 1")
+        if self.suite is not None:
+            # Options built directly (not through from_mapping) are held to
+            # the same rule: the suite's members are its own.
+            from .physics_suites import resolve_suite, suite_members
+
+            if self.suite != resolve_suite(self.suite).name:
+                raise ValueError(
+                    f"suite must be spelled {resolve_suite(self.suite).name!r}, "
+                    f"got {self.suite!r}")
+            suite_members(asdict(self))
+        if str(self.shallow_cumulus).lower() not in SHALLOW_CUMULUS_SCHEMES:
+            raise ValueError(f"shallow_cumulus must be one of {sorted(SHALLOW_CUMULUS_SCHEMES)}, got {self.shallow_cumulus!r}")
+        if self.tempo_water_closure not in {"none", "trim"}:
+            raise ValueError(
+                "tempo_water_closure must be 'none' (0.4.0's TEMPO route) or "
+                "'trim' (water a TEMPO call creates is taken back out of its "
+                f"snow and graupel gains), got {self.tempo_water_closure!r}")
+        if (isinstance(self.tempo_subgrid_cloud_s, bool)
+                or not isinstance(self.tempo_subgrid_cloud_s, (int, float))
+                or not math.isfinite(float(self.tempo_subgrid_cloud_s))
+                or not 0.0 <= float(self.tempo_subgrid_cloud_s) <= 86400.0):
+            raise ValueError(
+                "tempo_subgrid_cloud_s must be a finite number in [0, 86400] seconds, "
+                f"got {self.tempo_subgrid_cloud_s!r}")
+        if self.tempo_cloud_optics not in {"morrison", "thompson"}:
+            raise ValueError(
+                "tempo_cloud_optics must be 'morrison' (mp_physics 10's cloud "
+                "optics, 0.4.0's TEMPO route) or 'thompson' (mp_physics 8's), "
+                f"got {self.tempo_cloud_optics!r}")
+        if self.sas_shalconv not in {0, 1} or isinstance(self.sas_shalconv, bool):
+            raise ValueError("sas_shalconv must be 0 or 1")
+        if isinstance(self.sas_pgcon, bool) or not math.isfinite(float(self.sas_pgcon)):
+            raise ValueError("sas_pgcon must be finite")
         if not isinstance(self.ntiedtke_tiedtke_closure, bool):
             raise ValueError("ntiedtke_tiedtke_closure must be true or false")
         if not isinstance(self.ntiedtke_momentum_transport, bool):
@@ -1000,10 +1153,11 @@ class NativePhysicsOptions:
             raise ValueError("gf_shallow_depth_min_m must be a whole number of metres, 0..5000")
         if self.nonorographic_gwd not in {"none", "scinocca"}:
             raise ValueError(f"nonorographic_gwd must be none or scinocca, got {self.nonorographic_gwd!r}")
-        if self.orographic_drag not in {"none", "kim-gwdo"}:
+        if self.orographic_drag not in {"none", "kim-gwdo", "gsl"}:
             raise ValueError(
                 "orographic_drag must be 'none' or 'kim-gwdo' (WRF gwd_opt = 1, "
-                "arwen_global/core/kernels/terrain_drag.cu), got "
+                "arwen_global/core/kernels/terrain_drag.cu), or 'gsl' (WRF "
+                "gwd_opt = 3, the engine's gpuwm.core.terrain_drag), got "
                 f"{self.orographic_drag!r}")
         if self.ozone not in {"cam-zonal-monthly", "rfmip-median"}:
             raise ValueError("ozone must be 'cam-zonal-monthly' or 'rfmip-median'")
@@ -1035,6 +1189,27 @@ class NativePhysicsOptions:
                 "radiation_aerosol must be one of "
                 f"{sorted(AEROSOL_CLIMATOLOGIES)}, got {self.radiation_aerosol!r}"
             )
+        if self.radiation_convective_cloud not in ("none", "samf"):
+            raise ValueError(
+                "radiation_convective_cloud must be 'none' or 'samf', got "
+                f"{self.radiation_convective_cloud!r}")
+        if self.radiation_convective_cloud == "samf" and str(self.cumulus).lower() != "gfs_sas":
+            raise ValueError(
+                "radiation_convective_cloud = 'samf' reads the convective cloud "
+                "the engine's SAS diagnoses; it needs cumulus = 'gfs_sas', got "
+                f"{self.cumulus!r}")
+        if self.radiation_cloud_fraction not in ("xu-randall", "thompson2016"):
+            raise ValueError(
+                "radiation_cloud_fraction must be 'xu-randall' (WRF icloud = 1) "
+                "or 'thompson2016' (WRF icloud = 3), got "
+                f"{self.radiation_cloud_fraction!r}")
+        if (self.radiation_cloud_fraction == "thompson2016"
+                and str(self.microphysics).lower() not in ("tempo", "morrison")):
+            raise ValueError(
+                "radiation_cloud_fraction = 'thompson2016' reads cloud water "
+                "and cloud ice (WRF refuses icloud = 3 without both, "
+                "module_radiation_driver.F:1504); microphysics "
+                f"{self.microphysics!r} is not one this package couples it to")
         if self.sfclay_option not in {1, 91}:
             raise ValueError("sfclay_option must be 1 or 91")
         if self.sfclay_iz0tlnd not in {0, 1, 2, 3} or isinstance(self.sfclay_iz0tlnd, bool):

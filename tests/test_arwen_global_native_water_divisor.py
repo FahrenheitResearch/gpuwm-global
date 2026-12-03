@@ -180,3 +180,105 @@ def test_cumulus_rain_is_the_rates_water_and_a_disagreement_is_refused(monkeypat
         _options(), array_module=np, modules=_fake_modules(cumulus=convection))
     with pytest.raises(FloatingPointError, match="cumulus rain"):
         suite.step(exchange)
+
+
+def _two_signed_column(exchange):
+    """``exchange`` with column (0, 0) holding a trace of vapour and nothing
+    else, and the vapour rates that leave it with vapour of both signs whose
+    column integral cancels: level k ends at (+/-) c / w_k, w_k the level's
+    dry mass, so the net column is the rounding of the update and the water
+    of either sign is K c.  The trace it starts from is at least eight times
+    smaller than any level's end value, so each float32 addition drops bits
+    (an update that rounds, as a real one does).  Every value stays above
+    the -1e-7 the suite's own negativity check admits."""
+    qv = np.array(exchange.qv, copy=True)
+    nlev = qv.shape[0]
+    rng = np.random.default_rng(20261126)
+    qv[:, 0, 0] = (1.0e-10 * (1.0 + rng.random(nlev))).astype(qv.dtype)
+    zeros = {}
+    for name in WATER_SPECIES:
+        if name == "qv":
+            continue
+        value = np.array(getattr(exchange, name), copy=True)
+        value[:, 0, 0] = 0.0
+        zeros[name] = value
+    exchange = replace(exchange, qv=qv, **zeros)
+    batch = NativeColumnBatch.from_exchange(exchange, np)
+    mass = (batch.dry_fraction.astype(np.float64)
+            * batch.arrays["dp"].astype(np.float64) / GRAVITY_M_S2)[:, 0, 0]
+    sign = np.where(np.arange(nlev) % 2 == 0, 1.0, -1.0)
+    assert nlev % 2 == 0, nlev
+    target = sign * (9.0e-8 * mass.min()) / mass
+    start = batch.arrays["qv"][:, 0, 0].astype(np.float64)
+    assert float(target.min()) > -1.0e-7
+    assert float(np.abs(target).min()) > 8.0 * float(start.max())
+    rate = np.zeros(batch.shape, dtype=np.float32)
+    rate[:, 0, 0] = ((target - start) / float(batch.dt_s)).astype(np.float32)
+    return exchange, rate
+
+
+def test_the_cumulus_rain_guard_bounds_the_rounding_by_the_water_of_either_sign(monkeypatch):
+    """THE BREAKAGE: from a start far from balance (a GDAS state with white
+    noise in theta at 10 % of each level's spectral rms per coefficient, T42
+    L40, 2026-11-26) columns held vapour below zero at some levels once New
+    Tiedtke's rates were applied, so their net water (1e-3 to 0.2 kg/m2) was
+    far less than the water the update rounds (0.5 to 7 kg/m2),
+    and the released guard, which bounded the rounding by the NET column,
+    refused the step for "a disagreement beyond the float32 rounding" that
+    was the rounding itself, to 3e-14 kg/m2.  The bound is the water of
+    either sign; a real disagreement is still refused."""
+    from arwen_global.physics.native_suite import ArwenCudaColumnSuite
+    from test_arwen_global_level5_native import _fake_modules, _options
+
+    exchange, rate = _two_signed_column(_exchange())
+
+    def convection(result, atmosphere):
+        result.rqvcuten[...] = rate
+
+    def suite():
+        return ArwenCudaColumnSuite(
+            _options(), array_module=np, modules=_fake_modules(cumulus=convection))
+
+    # The step is taken, and the column did end with vapour of both signs
+    # (the suite's own check admits the trace below zero and clips it).
+    seen = {}
+    absolute = NativeColumnBatch.absolute_water_kg_m2
+
+    def watched(self):
+        seen["net"] = float(self.atmospheric_water_kg_m2()[0, 0])
+        seen["absolute"] = float(absolute(self)[0, 0])
+        seen["negative_levels"] = int((self.arrays["qv"][:, 0, 0] < 0.0).sum())
+        return absolute(self)
+
+    monkeypatch.setattr(NativeColumnBatch, "absolute_water_kg_m2", watched)
+    result = suite().step(exchange)
+    assert result.diagnostics["cumulus_active"] is True
+    # The second look ran, so the net-column bound alone refused this column.
+    assert seen["negative_levels"] > 0
+    assert abs(seen["net"]) < 0.02 * seen["absolute"]
+
+    # With the bound taken on the net column again (0.4.0's rule), the same
+    # step is refused: this is the released behaviour the fix removes.
+    monkeypatch.setattr(NativeColumnBatch, "absolute_water_kg_m2",
+                        lambda self: np.abs(self.atmospheric_water_kg_m2()))
+    with pytest.raises(FloatingPointError, match="cumulus rain"):
+        suite().step(exchange)
+    monkeypatch.setattr(NativeColumnBatch, "absolute_water_kg_m2", absolute)
+
+    # A disagreement that is not rounding is refused in that column as in any.
+    integral = NativeColumnBatch.column_integral_kg_m2
+    monkeypatch.setattr(
+        NativeColumnBatch, "column_integral_kg_m2",
+        lambda self, increment: 1.001 * integral(self, increment))
+    with pytest.raises(FloatingPointError, match="cumulus rain"):
+        suite().step(exchange)
+
+
+def test_the_water_of_either_sign_is_the_net_water_while_no_species_is_negative():
+    batch = NativeColumnBatch.from_exchange(_moist_exchange(), np)
+    assert all(float(batch.arrays[name].min()) >= 0.0 for name in WATER_SPECIES)
+    np.testing.assert_array_equal(
+        batch.absolute_water_kg_m2(), batch.atmospheric_water_kg_m2())
+    batch.arrays["qv"][0, 0, 0] = -batch.arrays["qv"][0, 0, 0]
+    assert (batch.absolute_water_kg_m2()[0, 0]
+            > batch.atmospheric_water_kg_m2()[0, 0])

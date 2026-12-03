@@ -592,3 +592,27 @@ def test_moment_strength_off_default_is_refused(tmp_path):
     )
     with pytest.raises(ValueError, match="moment_strength has no effect"):
         load_config(path)
+
+
+def test_a_restart_keeps_integer_physics_planes_integers(tmp_path):
+    """The tempo_edmf suite could not continue from its own checkpoint (26 Nov 2026, T127 L40 from
+    step 288): the reader cast Noah-MP's ISNOW plane to the float type and the engine's glacier
+    driver, which takes it as int32 only, refused the first step.  Float planes still come back in
+    the run's float type."""
+    from arwen_global.state import PhysicsState
+
+    cfg, model, state = _t21_model(tmp_path)
+    nlat, nlon = model.transform.grid.shape
+    isnow = np.zeros((nlat, nlon), dtype=np.int32)
+    isnow[1, 2] = -3
+    state.physics_state = PhysicsState(arrays={"noahmp_isnowxy": isnow,
+                                               "noahmp_tgxy": np.full((nlat, nlon), 271.5, dtype=np.float32)},
+                                       metadata={})
+    path = write_checkpoint(tmp_path / "ck.npz", state, config_hash=cfg.config_hash, to_numpy=np.asarray)
+    metadata, arrays = read_checkpoint(path, expected_config_hash=cfg.config_hash,
+                                       semi_implicit_scheme=cfg.semi_implicit_scheme)
+    restored = state_from_checkpoint(metadata, arrays, model.transform.backend)
+    got = restored.physics_state.arrays
+    assert got["noahmp_isnowxy"].dtype == np.int32
+    np.testing.assert_array_equal(got["noahmp_isnowxy"], isnow)
+    assert got["noahmp_tgxy"].dtype == model.transform.backend.float_dtype

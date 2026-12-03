@@ -411,6 +411,24 @@ under that engine's NOTICE. The New Tiedtke cumulus and TEMPO launch
 settings of 0.4.0 change how the kernels already carried are launched, not
 their source.
 
+The tempo_edmf physics suite and its options (suite = "tempo_edmf",
+land_surface = "noahmp", cumulus = "gfs_sas", shallow_cumulus = "nscv",
+orographic_drag = "gsl"; arwen_global/physics/physics_suites.py and the
+couplings in arwen_global/physics/native_runtime.py). Project code
+(Apache-2.0). This package carries no source of the schemes they select:
+each option calls the gpuwm engine, under that engine's NOTICE.
+  - Noah-MP: gpuwm.core.noahmp_runtime, the engine's port of WRF's own
+    Noah-MP driver and land model (phys/module_sf_noahmpdrv.F,
+    phys/module_sf_noahmplsm.F, tables of WRF v4.6.1). WRF is public
+    domain. This is not the separately licensed Noah-MP v5.
+  - SAS deep convection: gpuwm.core.sas, the engine's port of WRF v4.6.1
+    module_cu_sas.F (cu_physics = 94). WRF is public domain.
+  - NSCV shallow convection: gpuwm.core.shcu_nscv, the engine's port of
+    WRF module_shcu_nscv.F (shcu_physics = 4). WRF is public domain.
+  - The GSL orographic drag: gpuwm.core.terrain_drag, the engine's port of
+    WRF module_bl_gwdo_gsl.F (gwd_opt = 3), NOAA-GSL code distributed with
+    WRF.
+
 --------------------------------------------------------------------------
 
 Stochastic physics (SPPT, SKEB): project code written from papers
@@ -481,3 +499,38 @@ Every data path in this software is Rust, and none of those binaries are
 inside this wheel. They are built from the engine's own workspace and
 delivered as release assets. Their sources, and the crates they vendor,
 carry their own licences in the trees that hold them.
+
+--------------------------------------------------------------------------
+
+The adjoint (arwen_global/ad, experimental)
+
+The tangent-linear and adjoint code under arwen_global/ad differentiates this
+distribution's own physics and dynamics. It brings in no third-party code.
+
+- The derivative kernels under arwen_global/ad/kernels/generated/ are
+  generated from this distribution's own core/kernels/morrison.cu, noah.cu
+  and ntiedtke.cu (with common.cuh and glibc_flt32.cuh). Each file's header
+  names the files it was generated from and their sha256; each carries the
+  terms of those files, so the notices for them in this file and in
+  arwen_global/core/kernels/LICENSE-third-party.txt apply to it unchanged.
+- The hand-written derivatives of the surface layer, YSU, the orographic and
+  non-orographic drag, RRTMGP and the semi-Lagrangian kernels
+  (arwen_global/ad/ops) are transcriptions of this distribution's own
+  sources named in arwen_global/ad/transcribed.py, and carry their terms.
+- The cloud-fraction derivative follows Xu and Randall (1996), as the
+  forward code it differentiates does.
+- The tempo_edmf derivatives (arwen_global/ad/ops/noahmp_ad.py,
+  noahmp_bridge.py, real_surface_ad.py, satmedmf_ad.py, gwdo_gsl_ad.py,
+  sas_nscv_ad.py, tempo_ad.py, tempo_edmf_step_ad.py and the headers and
+  kernels under arwen_global/ad/kernels/tempo_edmf/) differentiate the gpuwm
+  engine's own kernels for that suite. The Noah-MP, SAS, NSCV, GSL drag and
+  SA-TKE-EDMF derivatives are built at run time from the installed engine's
+  sources (WRF v4.6.1 lineage, public domain; NOAA-GSL code distributed with
+  WRF; ccpp-physics satmedmfvdifq, Apache-2.0), so they carry those terms
+  as the engine's NOTICE states them. The TEMPO v3.2.5 derivative kernels
+  (tempo325_*.cu, tempo325_*.cuh) are written from the engine's TEMPO
+  v3.2.5 sources, Apache-2.0, Copyright NOAA, UCAR/NCAR, CU/CIRES; they
+  carry that notice, and the adjoint refuses them when the installed
+  engine's TEMPO sources differ from the sha256 they were written from
+  (ad/ops/tempo_ad.py TEMPO_ENGINE_PINS). Noah-MP here is WRF's v4.x land
+  model as the engine ports it, not the separately licensed Noah-MP v5.

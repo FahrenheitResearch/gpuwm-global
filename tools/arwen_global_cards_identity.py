@@ -140,6 +140,7 @@ def main(argv=None) -> int:
                 "failed_gates": sorted(
                     name for name, gate in (receipt.get("gates") or {}).items()
                     if isinstance(gate, dict) and gate.get("passed") is False),
+                "warnings": [w.get("scope") for w in receipt.get("warnings") or ()],
             }
             if cards == 1:
                 reference = final
@@ -156,10 +157,10 @@ def main(argv=None) -> int:
             ranks.append(row)
         distinct = len(set(uuids)) == len(uuids)
         # The verdict is the identity and the placement.  A rank that ran
-        # to the end and failed only a gate (WIRE-1's 2 GB/s floor on a
-        # loopback or LAN link is the usual one) still wrote the checkpoint
-        # being compared, so its gates are reported, not folded in; a rank
-        # with no receipt or no final checkpoint fails the run.
+        # to the end and failed only a gate still wrote the checkpoint
+        # being compared, so its gates are reported, not folded in (a link
+        # below WIRE-1's 2 GB/s floor is a receipt warning, not a gate); a
+        # rank with no receipt or no final checkpoint fails the run.
         finished = all(r["status"] in ("pass", "fail") and r["checkpoint"]
                        for r in ranks)
         ok = finished and distinct and all(

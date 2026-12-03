@@ -135,7 +135,7 @@ def test_engine_dependency_is_bounded_at_both_ends(declaration):
     deps = declaration["project"]["dependencies"]
     engine = [row for row in deps if row.split(">")[0].strip() == "gpuwm"]
     assert len(engine) == 1, deps
-    assert ">=3.0.5" in engine[0] and "<3.1" in engine[0], engine[0]
+    assert ">=3.0.8" in engine[0] and "<3.1" in engine[0], engine[0]
 
 
 def test_the_companion_data_distribution_is_declared(declaration):
@@ -157,7 +157,7 @@ def test_the_companion_data_distribution_is_declared(declaration):
                  if re.split(r"[<>=!~\[]", row, maxsplit=1)[0].strip()
                  == "gpuwm-data"]
     assert len(companion) == 1, deps
-    assert ">=3.0.5" in companion[0] and "<3.1" in companion[0], companion[0]
+    assert ">=3.0.8" in companion[0] and "<3.1" in companion[0], companion[0]
 
     source = (SRC / "core" / "rrtmgp.py").read_text(encoding="utf-8")
     module_scope = [line for line in source.splitlines()
@@ -228,7 +228,7 @@ def _matches(relative: str, glob: str) -> bool:
 
 
 def test_the_configs_that_ship_are_the_ones_that_were_carved():
-    """63 experiments, and every one of them parses as TOML.
+    """71 experiments, and every one of them parses as TOML.
 
     Fifty-three came out of the engine's `configs/verify/` at the first cut;
     the fifty-fourth is the quickstart, which lived one directory up and was
@@ -249,10 +249,18 @@ def test_the_configs_that_ship_are_the_ones_that_were_carved():
     time extrapolation and the Newton trajectory solver.  The sixty-second
     and sixty-third are 0.4.0's opt-in 80-level T255 days, one with the
     SA-TKE-EDMF boundary layer and the Scinocca drag and its twin with YSU.
+    The sixty-fourth is 0.5.0's T42 L40 case for the adjoint's doors.  The
+    sixty-fifth and sixty-sixth are the T127 and T255 days of the
+    experimental tempo_edmf physics suite.  The sixty-seventh to sixty-ninth
+    are 0.5.0's experimental 127-level days: the T255 default, T255
+    tempo_edmf and T383 default days on NOAA's GFS 127-level grid.  The
+    seventieth and seventy-first are the T383 and T574 tempo_edmf days on
+    that grid: the T255 tempo_edmf day at those truncations, with the
+    departure-point extrapolation every day from T383 up takes.
     """
 
     configs = sorted((SRC / "configs").glob("*.toml"))
-    assert len(configs) == 63, [path.name for path in configs]
+    assert len(configs) == 71, [path.name for path in configs]
     families = {path.name.split("_")[0] for path in configs}
     assert families == {"arwen", "global"}, families
     for path in configs:
@@ -277,12 +285,22 @@ def test_every_kernel_source_ships(declaration):
     assert "semilag/kernels.cu" in sources
     carried = [name for name in sources if name.startswith("core/kernels/")]
     assert len(carried) == 13, carried
-    assert sources == sorted(["semilag/kernels.cu"] + carried)
+    generated = [name for name in sources if name.startswith("ad/kernels/generated/")]
+    # The adjoint's derivatives, generated from core/kernels and committed
+    # (arwen_global/ad/generated.py): 4 Morrison, 5 Noah, 21 New Tiedtke.
+    assert len(generated) == 30, generated
+    # The tempo_edmf suite's derivative kernels and headers, shipped as written (the TEMPO v3.2.5
+    # tangent-linear and adjoint, pinned to the engine's TEMPO sources in ad/ops/tempo_ad.py).
+    tempo_ad = [name for name in sources if name.startswith("ad/kernels/tempo_edmf/")]
+    assert tempo_ad == ["ad/kernels/tempo_edmf/tempo325_ad.cu", "ad/kernels/tempo_edmf/tempo325_tl.cu"], tempo_ad
+    assert sources == sorted(["semilag/kernels.cu"] + carried + generated + tempo_ad)
     headers = sorted(path.relative_to(SRC).as_posix()
                      for path in SRC.rglob("*.cuh"))
-    assert headers == ["core/kernels/common.cuh",
-                       "core/kernels/glibc_flt32.cuh",
-                       "core/kernels/rrtmgp_planck_common.cuh"]
+    tempo_headers = [h for h in headers if h.startswith("ad/kernels/tempo_edmf/")]
+    assert len(tempo_headers) == 7, tempo_headers
+    assert headers == sorted(["ad/ad_rev_gpu.cuh", "core/kernels/common.cuh",
+                              "core/kernels/glibc_flt32.cuh",
+                              "core/kernels/rrtmgp_planck_common.cuh"] + tempo_headers)
     # Declared, not merely present: a source the wheel writer never selects
     # is a source the reader does not get.
     globs = _globs(declaration)
@@ -379,7 +397,7 @@ def test_every_module_scope_import_is_a_declared_dependency(declaration):
     }
     found: set[str] = set()
     for path in sorted(SRC.rglob("*.py")):
-        if path.relative_to(SRC).parts[0] == "core":
+        if path.relative_to(SRC).parts[0] in ("core", "ad"):
             # THE CARRIED ENGINE PHYSICS IS A DIFFERENT CONTRACT, and the
             # test below is the one that holds it.  These modules drive CUDA
             # kernels: reaching cupy at line one is correct there, and it is
@@ -432,9 +450,9 @@ def test_the_carried_core_imports_only_declared_extras(declaration):
             if name.startswith("cupy"):
                 declared.add("cupy")
 
-    core = SRC / "core"
     found: set[str] = set()
-    for path in sorted(core.rglob("*.py")):
+    # The adjoint (src/arwen_global/ad) drives kernels too and is held here.
+    for path in sorted([*(SRC / "core").rglob("*.py"), *(SRC / "ad").rglob("*.py")]):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in tree.body:
             names: list[str] = []

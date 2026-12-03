@@ -53,7 +53,7 @@ from typing import Mapping
 import numpy as np
 
 #: The option values: off, and WRF's gwd_opt = 1.
-OROGRAPHIC_DRAG_SCHEMES = ("none", "kim-gwdo")
+OROGRAPHIC_DRAG_SCHEMES = ("none", "kim-gwdo", "gsl")
 #: The planes the scheme reads, in the launcher's order.
 from ..orographic_statics import SSO_FIELDS  # noqa: E402
 
@@ -180,6 +180,110 @@ def apply_orographic_drag(statistics: OrographicStatistics | None, batch,
            sina=zero, cosa=one, dx=float(dx_m), dt=float(batch.dt_s))
 
 
+#: THE STAND-IN, named so nobody reads it as data.  WRF's gwd_opt = 3 reads
+#: two sets of sub-grid statistics: a large-scale set (2.5 arc-minutes) and a
+#: small-scale set (30 arc-seconds) for its small-scale gravity-wave drag and
+#: its turbulent orographic form drag.  ``gpuwm-global statics --orographic``
+#: builds one set, the 10-arc-minute one the KIM drag reads
+#: (``orographic_statics.SSO_FIELDS``).  Until the statics build the GSL sets,
+#: the large-scale part reads that 10-arc-minute set and the small-scale part
+#: reads the same set with its variance scaled by this factor.  The factor has
+#: no source in the literature or in WRF: it is a stand-in, and the
+#: small-scale drag and form drag of the opt-in suite are only as good as it
+#: (docs/arwen-global-tempo-edmf.md, "Known limits").
+GSL_SMALL_SCALE_VARIANCE_STANDIN = 0.35
+
+
+def _derive_gsl_small_scale(ls_planes, xp):
+    """Small-scale (30-arcsec) GSL orographic statistics.
+
+    Uses VARSS..OL4SS where the statistics carry them (no statics build
+    writes them yet); otherwise the stand-in above: the 10-arcmin SSO fields,
+    the variance times :data:`GSL_SMALL_SCALE_VARIANCE_STANDIN`, the
+    convexity, asymmetry and length fields unchanged (ocean stays 0).
+    """
+    if "VARSS" in ls_planes:
+        return {
+            "var": ls_planes["VARSS"],
+            "con": ls_planes["CONSS"],
+            "oa": [ls_planes[f"OA{m}SS"] for m in range(1, 5)],
+            "ol": [ls_planes[f"OL{m}SS"] for m in range(1, 5)],
+        }
+    return {
+        "var": xp.ascontiguousarray(
+            xp.float32(GSL_SMALL_SCALE_VARIANCE_STANDIN) * ls_planes["VAR"],
+            dtype=xp.float32),
+        "con": ls_planes["CON"],
+        "oa": [ls_planes[f"OA{m}"] for m in range(1, 5)],
+        "ol": [ls_planes[f"OL{m}"] for m in range(1, 5)],
+    }
+
+
+def apply_gsl_orographic_drag(
+    statistics: OrographicStatistics | None,
+    batch,
+    pbl_out,
+    *,
+    launch,
+    dz,
+    dx_m: float,
+    metadata: dict,
+    xland,
+    br,
+    pblh,
+):
+    """Add the GSL orographic drag (gwd_opt=3) to PBL ``du``/``dv`` in place."""
+    if statistics is None:
+        raise ValueError(
+            "orographic_drag = \"gsl\" and the native suite was handed no "
+            "sub-grid orography statistics; attach OrographicStatistics before the first step"
+        )
+    stamp_identity(metadata, statistics)
+    from gpuwm.core.terrain_drag import gsl_kpblmax
+    xp = batch.xp
+    du, dv = pbl_out["du"], pbl_out["dv"]
+    for name, rate in (("du", du), ("dv", dv)):
+        if rate.dtype != xp.float32 or not rate.flags.c_contiguous:
+            raise TypeError(f"PBL {name} must be C-contiguous float32 for GSL drag")
+    shape = tuple(du.shape[1:])
+    planes = statistics.band(batch.band, xp, shape)
+    ls = {
+        "var": planes["VARLS"] if "VARLS" in planes else planes["VAR"],
+        "con": planes["CONLS"] if "CONLS" in planes else planes["CON"],
+        "oa": [planes[f"OA{m}LS"] if f"OA{m}LS" in planes else planes[f"OA{m}"] for m in range(1, 5)],
+        "ol": [planes[f"OL{m}LS"] if f"OL{m}LS" in planes else planes[f"OL{m}"] for m in range(1, 5)],
+    }
+    ss = _derive_gsl_small_scale(planes, xp)
+    zero = xp.zeros(shape, dtype=xp.float32)
+    one = xp.ones(shape, dtype=xp.float32)
+    # SA-TKE-EDMF's own PBL-top level when it ran (native_runtime
+    # _satmedmf_pbl), YSU's when its launcher returns one, else rebuilt from
+    # the PBL height as the cumulus inputs rebuild it.
+    kpbl = pbl_out.get("satmedmf_kpbl", pbl_out.get("kpbl"))
+    if kpbl is None:
+        height = xp.cumsum(dz, axis=0) - xp.float32(0.5) * dz
+        kpbl = xp.maximum(xp.sum(height < pblh[None], axis=0), 1)
+    kpbl = xp.ascontiguousarray(xp.asarray(kpbl, dtype=xp.int32))
+    # Compute domain-mean eta coordinate znu for gsl_kpblmax
+    p_half = batch.arrays["p_half"]
+    p_full = batch.arrays["p_full"]
+    p_sfc = float(xp.mean(p_half[0]))
+    p_top = float(xp.mean(p_half[-1]))
+    denom = max(p_sfc - p_top, 1.0)
+    znu = [(float(xp.mean(p_full[k])) - p_top) / denom for k in range(int(p_full.shape[0]))]
+    kpblmax = int(gsl_kpblmax(znu))
+    launch(
+        column_atmosphere(batch, dz), du, dv,
+        ls=ls, ss=ss,
+        sina=zero, cosa=one,
+        xland=xp.ascontiguousarray(xp.asarray(xland, dtype=xp.float32)),
+        br=xp.ascontiguousarray(xp.asarray(br, dtype=xp.float32)),
+        pblh=xp.ascontiguousarray(xp.asarray(pblh, dtype=xp.float32)),
+        kpbl=kpbl, kpblmax=kpblmax,
+        dx=float(dx_m), dt=float(batch.dt_s),
+    )
+
+
 def config_turns_the_drag_on(cfg) -> bool:
     """Whether ``cfg`` runs the native suite with the orographic drag on,
     read off the config's own options (no suite is built)."""
@@ -236,6 +340,12 @@ def attach_orographic_statistics(adapter, cfg, grid=None):
     options = getattr(adapter, "options", None)
     if options is None or not getattr(options, "orographic_drag_enabled", False):
         return None
+    # The scheme the options chose, named in every line below: under
+    # orographic_drag = "gsl" a line that said kim-gwdo named a drag that
+    # was not running.
+    drag = str(getattr(options, "orographic_drag", "kim-gwdo"))
+    label = {"kim-gwdo": "kim-gwdo (WRF gwd_opt = 1)",
+             "gsl": "gsl (WRF gwd_opt = 3)"}.get(drag, drag)
     world = getattr(cfg, "world", None)
     if world is not None and not world.is_earth and (
             world.changes_terrain or world.changes_coast):
@@ -244,13 +354,13 @@ def attach_orographic_statistics(adapter, cfg, grid=None):
         # world whose mountains or coast are its own, the drag would see
         # Earth's.
         raise ValueError(
-            f"orographic_drag = \"kim-gwdo\" is refused under world "
+            f"orographic_drag = \"{drag}\" is refused under world "
             f"{world.label!r}, which changes its terrain or its coast: the "
             "sub-grid orography statistics are built from Earth's terrain "
             "and no world has its own; turn the drag off for this world")
     if getattr(cfg.statics, "source", None) != "real":
         raise ValueError(
-            "orographic_drag = \"kim-gwdo\" needs [statics] source = \"real\": "
+            f"orographic_drag = \"{drag}\" needs [statics] source = \"real\": "
             "the sub-grid orography is built on the real planet's land mask, "
             "and a synthetic planet has neither terrain statistics nor that "
             "mask")
@@ -267,7 +377,7 @@ def attach_orographic_statistics(adapter, cfg, grid=None):
     fields, document = load_orographic_statistics(cfg.statics, grid)
     statistics = OrographicStatistics.from_cache(fields, document)
     summary = orographic_statistics_summary(fields, document)
-    print(f"gpuwm-global: orographic drag kim-gwdo (WRF gwd_opt = 1) on "
+    print(f"gpuwm-global: orographic drag {label} on "
           f"{summary['columns_with_statistics']} land columns, VAR up to "
           f"{summary['var_max_m']:.0f} m, dx {float(options.dx_m):.0f} m "
           f"(sub-grid statistics {document.get('dataset')}, cache "

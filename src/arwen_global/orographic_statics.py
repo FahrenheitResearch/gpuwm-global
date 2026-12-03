@@ -350,7 +350,8 @@ def unbuildable_sentence(npz_path: Path, error: BaseException) -> str:
     """The one line a run that cannot build the cache stops with."""
     reason = " ".join(f"{type(error).__name__}: {error}".split())
     return (
-        f"orographic_drag = \"kim-gwdo\" needs the sub-grid orography cache "
+        f"the orographic drag (orographic_drag = \"kim-gwdo\" or \"gsl\") "
+        f"needs the sub-grid orography cache "
         f"{npz_path}, and it could not be built here ({reason}); stage the "
         f"data with `gpuwm fetch-geog --datasets {SSO_DATASET} --source "
         f"{FETCH_SOURCE}` (add --root to name your WPS_GEOG tree) and build it "

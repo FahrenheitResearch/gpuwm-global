@@ -165,6 +165,7 @@ class BandedLegendreTable:
         self.band = int(band)
         self.blocks: list[tuple[int, int, object]] = []
         self._scratch = None
+        self._retained = None
 
     def append(self, m0: int, m1: int, block) -> None:
         expected = (
@@ -178,6 +179,7 @@ class BandedLegendreTable:
                 f"expected {expected} for layout {self.layout!r}"
             )
         self.blocks.append((m0, m1, block))
+        self._retained = None
 
     @property
     def nbytes(self) -> int:
@@ -186,7 +188,41 @@ class BandedLegendreTable:
 
     @property
     def scratch_nbytes(self) -> int:
+        """The expansion's bytes: the one scratch buffer, or every retained
+        dense band when :meth:`retain_expansions` holds them."""
+        if self._retained is not None:
+            return sum(int(dense.nbytes) for _, _, dense in self._retained)
         return 0 if self._scratch is None else int(self._scratch.nbytes)
+
+    @staticmethod
+    def retained_elements(truncation: int, nlat: int) -> int:
+        """Elements :meth:`retain_expansions` holds for a whole table: every
+        order's dense ``(T+1) x nlat`` block (``(T+1)**2 x nlat``)."""
+        t1 = int(truncation) + 1
+        return t1 * t1 * int(nlat)
+
+    def retain_expansions(self) -> None:
+        """Hold every band's dense expansion resident (EXPERIMENTAL, opt-in:
+        ``[memory] retain_legendre_bands``).
+
+        :meth:`expanded` then yields these buffers instead of rebuilding
+        each band in the scratch on every contraction.  The buffers hold the
+        values the scratch would hold, in the same shape and layout, so
+        every GEMM reads the operand it read before; the cost is the whole
+        dense table, ``(T+1)**2 x nlat`` elements, in place of one band's
+        scratch.  The buffers are never written after this call: every
+        reader of :meth:`expanded` only reads.
+        """
+        if self._retained is not None:
+            return
+        retained = []
+        packed = {id(block) for _, _, block in self.blocks}
+        for m0, m1, dense in self.expanded():
+            # The first band is handed over as its own packed block (no
+            # copy needed); every other band is a view of the scratch.
+            retained.append((m0, m1, dense if id(dense) in packed else dense.copy()))
+        self._retained = retained
+        self._scratch = None
 
     def output_size(self, *, transposed: bool) -> int:
         """Trailing size of ``values @ table`` for one order."""
@@ -200,14 +236,30 @@ class BandedLegendreTable:
         ``dense`` is ``(m1-m0, nlat, T+1)`` for ``'jn'`` and ``(m1-m0,
         T+1, nlat)`` for ``'nj'``, a view into one scratch buffer reused
         for every band (see :func:`expand_band`).
+
+        The band at ``m0 = 0`` has no zero prefix, so its packed block IS
+        its dense expansion; on the device it is handed to the GEMM as it
+        is (same values, shape and layout) instead of being copied into
+        the scratch first.  The scratch's zero-prefix bookkeeping is
+        unaffected: the next band is expanded from ``previous = 0`` and
+        writes every entry.
         """
-        if self._scratch is None:
-            self._scratch = self.xp.zeros(
-                scratch_shape(self.layout, self.band, self.truncation, self.nlat),
-                dtype=self.dtype,
-            )
+        if self._retained is not None:
+            yield from self._retained
+            return
         previous = 0
         for m0, m1, block in self.blocks:
+            if (m0 == 0 and self.xp is not np
+                    and getattr(block, "flags", None) is not None
+                    and block.flags.c_contiguous
+                    and block.dtype == self.dtype):
+                yield m0, m1, block
+                continue
+            if self._scratch is None:
+                self._scratch = self.xp.zeros(
+                    scratch_shape(self.layout, self.band, self.truncation, self.nlat),
+                    dtype=self.dtype,
+                )
             yield m0, m1, expand_band(self._scratch, self.layout, previous, m0, m1, block)
             previous = m0
 
@@ -724,6 +776,16 @@ class SphericalHarmonicTransform:
     # band and cuBLAS keys its kernel on the batch, so a partition that
     # split a band would move bits where whole bands do not.
     order_partition: tuple = ()
+    # EXPERIMENTAL, opt-in ([memory] retain_legendre_bands): hold every
+    # band's dense expansion resident instead of rebuilding it in the
+    # scratch on each contraction (BandedLegendreTable.retain_expansions).
+    # The GEMMs read the same values in the same shapes, so it is absent
+    # from the identity at every value, like ``streaming``; it costs about
+    # one dense table, (T+1)**2 x nlat elements, per resident table.
+    # cupy and resident tables only: under numpy each order is its own
+    # BLAS call on a view and there is no expansion to save, and a
+    # streaming transform holds no table to retain.
+    retain_legendre_bands: bool = False
 
     def __post_init__(self) -> None:
         if self.tensor_core_contractions:
@@ -739,6 +801,20 @@ class SphericalHarmonicTransform:
                     "'float32': CuPy's TF32 compute type acts on float32 "
                     "GEMMs only, so under float64 the flag would move the "
                     "identity hash while every contraction stays fp64"
+                )
+        if self.retain_legendre_bands:
+            if self.backend.name != "cupy":
+                raise ValueError(
+                    "retain_legendre_bands=True requires backend='cupy': "
+                    "under numpy every order is its own BLAS call and there "
+                    "is no band expansion for the flag to keep"
+                )
+            if self.streaming:
+                raise ValueError(
+                    "retain_legendre_bands=True cannot be combined with "
+                    "streaming=True: a streaming transform holds no table, "
+                    "and retaining every band would hold the whole dense "
+                    "table the streamed transform exists not to hold"
                 )
         if int(self.legendre_band) < 1:
             raise ValueError(f"legendre_band must be >= 1, got {self.legendre_band}")
@@ -758,6 +834,9 @@ class SphericalHarmonicTransform:
             self._analysis = StreamedLegendreTable(self, "analysis", self.legendre_band)
         else:
             self._basis, self._analysis = self._build_tables()
+            if self.retain_legendre_bands:
+                self._basis.retain_expansions()
+                self._analysis.retain_expansions()
         # The meridional-derivative table is built by the first gradient or
         # vector operation (see _derivative_basis).  An analysis-only
         # transform -- the verification harness at T767 on the native GFS
@@ -929,6 +1008,8 @@ class SphericalHarmonicTransform:
                         dtype=self.backend.float_dtype,
                     ),
                 )
+            if self.retain_legendre_bands:
+                table.retain_expansions()
             self._dbasis = table
         return self._dbasis
 
@@ -967,6 +1048,7 @@ class SphericalHarmonicTransform:
         streaming: bool = False,
         latitude_bands: int = 1,
         order_partition: tuple = (),
+        retain_legendre_bands: bool = False,
     ) -> "SphericalHarmonicTransform":
         """Build the transform for ``truncation``.
 
@@ -1020,6 +1102,7 @@ class SphericalHarmonicTransform:
             streaming=streaming,
             latitude_bands=latitude_bands,
             order_partition=tuple(order_partition or ()),
+            retain_legendre_bands=bool(retain_legendre_bands),
         )
 
     def streaming_working_bytes(self, order_chunk: int | None = None) -> dict[str, int]:

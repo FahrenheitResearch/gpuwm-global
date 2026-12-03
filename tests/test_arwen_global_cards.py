@@ -255,7 +255,7 @@ def test_the_pipeline_hands_a_card_whole_bands_and_refuses_a_split_one():
 # ---------------------------------------------------------------------
 
 
-def _two_rank_tcp(body, world: int = 2, attempts: int = 4):
+def _two_rank_tcp(body, world: int = 2, attempts: int = 4, close_together: bool = False):
     """Run ``body(rank, transport)`` on ``world`` threads over loopback.
 
     Retried on a connection failure: the helper picks a free port, closes
@@ -266,13 +266,13 @@ def _two_rank_tcp(body, world: int = 2, attempts: int = 4):
     last = None
     for _ in range(int(attempts)):
         try:
-            return _two_rank_tcp_once(body, world)
+            return _two_rank_tcp_once(body, world, close_together)
         except (ConnectionError, OSError) as exc:
             last = exc
     raise last
 
 
-def _two_rank_tcp_once(body, world: int = 2):
+def _two_rank_tcp_once(body, world: int = 2, close_together: bool = False):
     import socket as _socket
 
     ports = []
@@ -289,11 +289,27 @@ def _two_rank_tcp_once(body, world: int = 2):
     results: dict[int, object] = {}
     errors: dict[int, BaseException] = {}
 
+    # close_together: every rank's body finishes before any rank closes. A rank that closes while its
+    # peer's last frame is still crossing makes the peer read a dead connection (seen under load).
+    # A rank whose body fails breaks the barrier, so the others close at once. Off by default: some
+    # tests need one rank to close first.
+    done = threading.Barrier(world) if close_together else None
+
     def run(rank):
         try:
             transport = cards.TcpCards(rank, world, addresses, chunk_bytes=1 << 16)
             try:
-                results[rank] = body(rank, transport)
+                try:
+                    results[rank] = body(rank, transport)
+                except BaseException:
+                    if done is not None:
+                        done.abort()
+                    raise
+                if done is not None:
+                    try:
+                        done.wait(timeout=60.0)
+                    except threading.BrokenBarrierError:
+                        pass
             finally:
                 transport.close()
         except BaseException as exc:  # noqa: BLE001
@@ -359,7 +375,7 @@ def test_wire1_the_ledger_is_read_after_the_sender_threads_catch_up():
         return (raw, transport.ledger.receipt()["posted_bytes"])
 
     for _ in range(6):
-        out = _two_rank_tcp(body)
+        out = _two_rank_tcp(body, close_together=True)
         for rank in (0, 1):
             straight, after = out[rank]
             # The ledger drains itself, so the FIRST read is already the
@@ -593,46 +609,127 @@ def _wire_block(achieved_gb_s, world=2):
     }}
 
 
-def test_wire1_fails_the_receipt_when_the_link_falls_below_the_floor(tmp_path):
-    """The breakage: every interconnect figure this design was priced on
-    was taken on IDLE cards, and MEASURED 2026-09-06 three of four
-    rank-legs of the T255 two-card probe achieved 1.82 to 1.98 GB/s while
-    both cards computed.  Without this row the receipt reports "pass" on
-    a link the run did not get."""
+def test_wire1_a_slow_link_does_not_fail_a_correct_two_card_run(tmp_path):
+    """A two-card run across two hosts on an ordinary LAN (MEASURED
+    2026-11-25: 0.29 to 0.78 GB/s, forecasts byte-identical to the
+    one-transport reference) used to end "fail" and exit 1 on WIRE-1 alone.
+    The breakage WIRE-1 names is a speedup claimed on a link the run did
+    not get, which is about the speed claim, not the forecast: the run's
+    status is the forecast's, and the wire is not one of its gates."""
     from arwen_global.runner import run_gates
 
-    rows = run_gates(**_gate_fixture(tmp_path), cards=_wire_block(1.8174))
-    gate = rows["two_card_wire_achieved_gb_s"]
-    assert gate["direction"] == "floor"
-    assert gate["value"] == pytest.approx(1.8174)
-    assert gate["limit"] == pytest.approx(2.0)
-    assert gate["passed"] is False
-    assert not all(row["passed"] for row in rows.values())
-
-
-def test_wire1_passes_above_the_floor_and_every_other_row_is_a_ceiling(tmp_path):
-    from arwen_global.runner import run_gates
-
-    rows = run_gates(**_gate_fixture(tmp_path), cards=_wire_block(2.3124))
-    assert rows["two_card_wire_achieved_gb_s"]["passed"] is True
-    assert all(row["passed"] for row in rows.values())
-    # Two rows are floors: the wire's, and the semi-Lagrangian core's
-    # trajectory fold determinant (the smallest det(I -+ (dt/2) J) met).
-    floors = {n for n, r in rows.items() if r["direction"] == "floor"}
-    assert floors == {"two_card_wire_achieved_gb_s",
-                      "semilag_trajectory_fold_determinant"}
-    ceilings = [n for n, r in rows.items() if r["direction"] == "ceiling"]
-    assert len(ceilings) == len(rows) - 2
-
-
-def test_a_single_card_run_has_no_wire_gate_to_fail(tmp_path):
-    """A card that opened no socket moves no bytes, and a floor on zero
-    would fail every single-card run in the tree."""
-    from arwen_global.runner import run_gates
-
-    rows = run_gates(**_gate_fixture(tmp_path), cards={"cards": 1, "transport": "single"})
+    rows = run_gates(**_gate_fixture(tmp_path), cards=_wire_block(0.29))
     assert "two_card_wire_achieved_gb_s" not in rows
     assert all(row["passed"] for row in rows.values())
+
+
+def test_wire1_below_the_floor_is_a_named_warning_and_no_speedup_claim():
+    """The row keeps its value, floor and how it was measured; below the
+    floor the receipt carries a named warning saying what the link gave
+    against what the speed figures assume, and withdraws the speed claim."""
+    from arwen_global.runner import WIRE_WARNING_SCOPE, wire_gate_row, wire_warning
+
+    row = wire_gate_row(_wire_block(0.2913))
+    assert row["check"] == "WIRE-1"
+    assert row["direction"] == "floor"
+    assert row["value"] == pytest.approx(0.2913)
+    assert row["limit"] == pytest.approx(2.0)
+    assert row["measured"] == "bytes over sender time while both cards compute"
+    assert row["floor_met"] is False
+    assert row["in_status"] is False
+    # No two-card speedup is claimed for this run.
+    assert row["two_card_speed_figures_hold"] is False
+    assert "passed" not in row
+    warning = wire_warning(row)
+    assert warning["scope"] == WIRE_WARNING_SCOPE == "two_card_wire_below_floor"
+    assert warning["message"] == (
+        "the link between the cards delivered 0.29 GB/s against the 2.0 GB/s "
+        "the two-card speed figures assume, so no two-card speedup is claimed "
+        "for this run; the forecast is unaffected")
+
+
+def test_wire1_above_the_floor_carries_no_warning_and_every_floor_is_named(tmp_path):
+    from arwen_global.runner import run_gates, wire_gate_row, wire_warning
+
+    row = wire_gate_row(_wire_block(2.3124))
+    assert row["floor_met"] is True and row["two_card_speed_figures_hold"] is True
+    assert wire_warning(row) is None
+    rows = run_gates(**_gate_fixture(tmp_path), cards=_wire_block(2.3124))
+    assert all(row["passed"] for row in rows.values())
+    # One gate row is a floor: the semi-Lagrangian core's trajectory fold
+    # determinant (the smallest det(I -+ (dt/2) J) met).
+    floors = {n for n, r in rows.items() if r["direction"] == "floor"}
+    assert floors == {"semilag_trajectory_fold_determinant"}
+    ceilings = [n for n, r in rows.items() if r["direction"] == "ceiling"]
+    assert len(ceilings) == len(rows) - 1
+
+
+def test_a_single_card_run_has_no_wire_row_and_no_warning(tmp_path):
+    """A card that opened no socket moves no bytes, and a floor on zero
+    would warn on every single-card run in the tree."""
+    from arwen_global.runner import run_gates, wire_gate_row, wire_warning
+
+    single = {"cards": 1, "transport": "single"}
+    rows = run_gates(**_gate_fixture(tmp_path), cards=single)
+    assert "two_card_wire_achieved_gb_s" not in rows
+    assert all(row["passed"] for row in rows.values())
+    assert wire_gate_row(single) is None and wire_warning(None) is None
+
+
+def test_wire1_a_whole_two_card_run_below_the_floor_passes_and_says_so(
+        tmp_path, monkeypatch, capsys):
+    """The door, end to end: two ranks over loopback TCP, a floor no link
+    meets, so every rank is below it.  Each run exits 0 with status pass,
+    its receipt carries the WIRE-1 row and the named warning, the door
+    prints the warning in one line, and nothing printed claims a speedup."""
+    import json as _json
+    from arwen_global import cli as arwen_cli
+    from arwen_global.runner import RECEIPT_NAME
+
+    monkeypatch.setattr(cards, "WIRE_FLOOR_BYTES_S", 1.0e30)
+    # T21 (32 rows): the moist smoke grid's 6 rows cannot give two cards
+    # whole bands and is refused at the door before a step.
+    config = tmp_path / "two-card-wire.toml"
+    config.write_text("".join(line + chr(10) for line in (
+        "[arwen_global]",
+        'schema = "gpuwm.arwen-global-run/v1"',
+        'name = "two-card-wire"',
+        'backend = "numpy"',
+        'acknowledgement = "research-only-arwen-global-v1"',
+        "[grid]", "truncation = 21",
+        "[time]", "dt_s = 600.0", "duration_s = 1200.0",
+        "[vertical]", "nlev = 8", 'coordinate = "pressure_blend"',
+    )), encoding="utf-8")
+    addresses = ",".join(_free_addresses(2))
+
+    def body(rank):
+        return arwen_cli.main([
+            "run", str(config), "--outdir", str(tmp_path / f"rank{rank}"),
+            "--cards", "2", "--card-rank", str(rank),
+            "--card-addresses", addresses, "--card-transport", "tcp"])
+
+    codes = _on_threads(2, body)
+    printed = capsys.readouterr().out
+    assert codes == {0: 0, 1: 0}
+    for rank in (0, 1):
+        receipt = _json.loads(
+            (tmp_path / f"rank{rank}" / RECEIPT_NAME).read_text(encoding="utf-8"))
+        assert receipt["status"] == "pass"
+        assert "two_card_wire_achieved_gb_s" not in receipt["gates"]
+        row = receipt["cards"]["wire_check"]
+        assert row["floor_met"] is False and row["two_card_speed_figures_hold"] is False
+        assert row["limit"] == pytest.approx(1.0e21)
+        assert [w["scope"] for w in receipt["warnings"]] == ["two_card_wire_below_floor"]
+        assert "so no two-card speedup is claimed for this run" in (
+            receipt["warnings"][0]["message"])
+    lines = [line for line in printed.splitlines()
+             if "warning (two_card_wire_below_floor)" in line]
+    assert len(lines) == 2
+    assert all("no two-card speedup is claimed" in line for line in lines)
+    claims = [line for line in printed.lower().splitlines()
+              if ("speedup" in line or "faster" in line)
+              and "no two-card speedup is claimed" not in line]
+    assert claims == []
 
 
 # ---------------------------------------------------------------------
@@ -1207,17 +1304,22 @@ class _FakeNccl:
 
 
 class _FakeComm:
+    # A real communicator knows its rank on whichever thread calls it (the
+    # bring-up builds it and runs its first collective on worker threads).
     def __init__(self, fake, rank):
         self.fake, self.rank = fake, rank
 
     def broadcast(self, send, recv, n, dtype, root, stream):
         assert dtype == 1 and send == recv
+        self.fake.tls.rank = self.rank
         self.fake.tls.ops.append(("bcast", root, recv, n))
 
     def send(self, ptr, n, dtype, peer, stream):
+        self.fake.tls.rank = self.rank
         self.fake.tls.ops.append(("send", peer, ptr, n))
 
     def recv(self, ptr, n, dtype, peer, stream):
+        self.fake.tls.rank = self.rank
         self.fake.tls.ops.append(("recv", peer, ptr, n))
 
     def destroy(self):
@@ -1233,7 +1335,16 @@ def _on_fake_nccl(world, body, *, fake=None, device=lambda r: True, prefer="auto
             rank, world, addresses, prefer=prefer, device=device(rank),
             nccl=fake, device_xp=np)
         try:
-            return body(rank, transport)
+            result = body(rank, transport)
+            # As CardSession.close does: every rank reaches the same point
+            # before any socket goes down.  Without it the first rank to
+            # finish closed while a slower rank's sender thread had not yet
+            # recorded its last frame, and that rank's receipt reported a
+            # dead peer for a run that completed (seen once in a parallel
+            # CPU tier on a loaded node, 26 Nov 2026).
+            if world > 1:
+                transport.barrier("test-close")
+            return result
         finally:
             transport.close()
 
@@ -1355,6 +1466,219 @@ def test_mg2_an_explicit_nccl_refuses_on_every_rank_when_one_cannot():
         _on_fake_nccl(2, body, device=lambda r: r == 0, prefer="nccl")
 
 
+# -- auto across two hosts: NCCL failing inside its bring-up -----------------
+#
+# 2026-11-27, two hosts, every option default: rank 0 died 4 s in with
+# NCCL_ERROR_SYSTEM_ERROR and wrote no receipt, and rank 1 sat inside the
+# same NCCL bring-up until it was killed.  The fakes below fail one rank the
+# way NCCL did and BLOCK the other the way NCCL does (nothing in NCCL times
+# out), so a fix that only catches the exception still hangs here.
+
+_SYSTEM_ERROR = "NCCL_ERROR_SYSTEM_ERROR: unhandled system error"
+
+
+class _InitFailsOnOneBlocksTheOther(_FakeNccl):
+    def __init__(self, world):
+        super().__init__(world)
+        self.release = threading.Event()
+
+    def NcclCommunicator(self, ndev, uid, rank):
+        if rank == 0:
+            raise RuntimeError(_SYSTEM_ERROR)
+        self.release.wait()  # waits for rank 0's bootstrap, which never comes
+        raise RuntimeError("released at the end of the test")
+
+
+class _FirstCollectiveFailsOnOne(_FakeNccl):
+    """Both ranks build the communicator; rank 0's first group fails while
+    connecting, and rank 1's waits for rank 0 until its communicator is
+    aborted."""
+
+    def NcclCommunicator(self, ndev, uid, rank):
+        return _AbortsTheGroup(self, rank)
+
+    def groupEnd(self):
+        if self.tls.rank == 0:
+            raise RuntimeError(_SYSTEM_ERROR)
+        self.barrier.wait()  # rank 0 never arrives; abort breaks it
+
+
+class _AbortsTheGroup(_FakeComm):
+    aborted = False
+
+    def abort(self):
+        self.aborted = True
+        self.fake.barrier.abort()
+
+
+def _ranks_within(world, run, limit_s):
+    """Run every rank on a thread; ``(results, errors, seconds)`` once all
+    returned, or fail naming the ranks still running after ``limit_s``."""
+    import time as _time
+
+    results, errors = {}, {}
+
+    def wrap(rank):
+        try:
+            results[rank] = run(rank)
+        except BaseException as exc:  # noqa: BLE001
+            errors[rank] = exc
+
+    started = _time.monotonic()
+    threads = [threading.Thread(target=wrap, args=(r,), daemon=True)
+               for r in range(world)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(max(0.0, limit_s - (_time.monotonic() - started)))
+    hung = [r for r, t in enumerate(threads) if t.is_alive()]
+    assert not hung, (
+        f"card ranks {hung} were still inside the transport bring-up after "
+        f"{limit_s:.0f} s (finished: {sorted(results)}, raised: "
+        f"{ {r: repr(e) for r, e in errors.items()} })")
+    return results, errors, _time.monotonic() - started
+
+
+def _bring_up(fake, *, prefer="auto", deadline_s=None):
+    addresses = _free_addresses(2)
+
+    extra = {} if deadline_s is None else {"bringup_deadline_s": deadline_s}
+
+    def run(rank):
+        transport = cards.open_transport(
+            rank, 2, addresses, prefer=prefer, device=True, nccl=fake,
+            device_xp=np, **extra)
+        try:
+            pieces = transport.all_gather("after", bytes([rank]))
+            receipt = transport.receipt()
+            transport.barrier("test-close")
+            return transport.name, pieces, receipt
+        finally:
+            transport.close()
+
+    return run
+
+
+def test_auto_a_communicator_that_fails_on_one_rank_falls_back_on_both_in_seconds():
+    """Rank 0's communicator fails at once and rank 1's is still waiting for
+    it inside NCCL: rank 1 must hear of rank 0's failure over the mesh and
+    BOTH ranks must carry on over TCP, within seconds, naming the error."""
+    fake = _InitFailsOnOneBlocksTheOther(2)
+    try:
+        results, errors, seconds = _ranks_within(2, _bring_up(fake), 30.0)
+    finally:
+        fake.release.set()
+    assert not errors, errors
+    assert seconds < 20.0
+    for rank in (0, 1):
+        name, pieces, receipt = results[rank]
+        assert name == "tcp" and pieces == [b"\x00", b"\x01"]
+        assert receipt["transport_requested"] == "auto"
+        reason = receipt["transport_reason"]
+        assert "did not build on card ranks [0, 1]" in reason
+        assert _SYSTEM_ERROR in reason and "TCP mesh carries every exchange" in reason
+        assert receipt["nccl_bringup"]["stage"] == "communicator"
+        assert receipt["nccl_bringup"]["fell_back"] is True
+
+
+def test_auto_a_first_collective_that_fails_on_one_rank_falls_back_on_both():
+    """The communicator builds on both ranks and the first collective (the
+    link probe, where NCCL first connects its data sockets) fails on rank 0
+    while rank 1 waits in it.  This used to raise out of rank 0 and leave
+    rank 1 in the collective forever."""
+    fake = _FirstCollectiveFailsOnOne(2)
+    results, errors, seconds = _ranks_within(2, _bring_up(fake), 30.0)
+    assert not errors, errors
+    assert seconds < 20.0
+    for rank in (0, 1):
+        name, pieces, receipt = results[rank]
+        assert name == "tcp" and pieces == [b"\x00", b"\x01"]
+        reason = receipt["transport_reason"]
+        assert "first collective failed on card ranks [0, 1]" in reason
+        assert _SYSTEM_ERROR in reason
+        assert receipt["nccl_bringup"]["stage"] == "first-collective"
+
+
+def test_an_explicit_nccl_whose_first_collective_fails_refuses_on_every_rank():
+    fake = _FirstCollectiveFailsOnOne(2)
+    results, errors, _seconds = _ranks_within(
+        2, _bring_up(fake, prefer="nccl"), 30.0)
+    assert not results and sorted(errors) == [0, 1]
+    for exc in errors.values():
+        assert isinstance(exc, RuntimeError)
+        assert "card_transport='nccl' was asked for" in str(exc)
+        assert "first collective failed" in str(exc)
+
+
+def test_a_bring_up_stuck_on_every_rank_gives_nccl_up_at_the_deadline():
+    class _Stuck(_FakeNccl):
+        release = threading.Event()
+
+        def NcclCommunicator(self, ndev, uid, rank):
+            self.release.wait()
+            raise RuntimeError("released")
+
+    fake = _Stuck(2)
+    try:
+        results, errors, seconds = _ranks_within(
+            2, _bring_up(fake, deadline_s=1.0), 30.0)
+    finally:
+        fake.release.set()
+    assert not errors, errors
+    for rank in (0, 1):
+        assert results[rank][0] == "tcp"
+        assert "did not finish within 1 s" in results[rank][2]["transport_reason"]
+
+
+def test_nccl_is_pointed_at_the_interface_that_routes_to_the_peers():
+    """NCCL left alone takes any interface not named docker* or lo*, a
+    container bridge included; the card addresses name the network meant."""
+    routes = {"10.9.0.2": ("enp130s0", "10.9.0.1"), "10.9.0.3": ("enp130s0", "10.9.0.1")}
+    route = lambda ip, port: routes[ip]  # noqa: E731
+    addresses = ["10.9.0.1:29611", "10.9.0.2:29611", "10.9.0.3:29611"]
+    value, source = cards.nccl_socket_interface(0, addresses, route=route, environ={})
+    assert value == "=enp130s0"
+    assert "rank 1 at 10.9.0.2" in source and "rank 2 at 10.9.0.3" in source
+    # the operator's own choice is never overridden
+    value, source = cards.nccl_socket_interface(
+        0, addresses, route=route, environ={"NCCL_SOCKET_IFNAME": "eth7"})
+    assert value is None and source == "set by the operator"
+    # one host: nothing is set, so a one-host run is what it always was
+    value, source = cards.nccl_socket_interface(
+        1, ["127.0.0.1:1", "localhost:2"], route=route, environ={})
+    assert value is None and "on this host" in source
+    own = lambda ip, port: ("enp130s0", ip)  # noqa: E731 - the peer IS this host
+    value, source = cards.nccl_socket_interface(
+        0, ["10.9.0.1:1", "10.9.0.1:2"], route=own, environ={})
+    assert value is None and "on this host" in source
+
+
+def test_auto_sets_the_derived_interface_before_nccl_and_the_receipt_says_so(monkeypatch):
+    # setenv first so the teardown removes what open_transport sets
+    monkeypatch.setenv("NCCL_SOCKET_IFNAME", "placeholder")
+    monkeypatch.delenv("NCCL_SOCKET_IFNAME")
+    seen = {}
+
+    class _Records(_FakeNccl):
+        def get_unique_id(self):
+            seen["at_uid"] = cards.os.environ.get("NCCL_SOCKET_IFNAME")
+            return super().get_unique_id()
+
+    monkeypatch.setattr(
+        cards, "nccl_socket_interface",
+        lambda rank, addresses, route=None: ("=enp130s0", "the interface routing to rank 1"))
+    fake = _Records(2)
+    results, errors, _seconds = _ranks_within(2, _bring_up(fake), 30.0)
+    assert not errors, errors
+    assert seen["at_uid"] == "=enp130s0"
+    for rank in (0, 1):
+        name, _pieces, receipt = results[rank]
+        assert name == "nccl"
+        assert receipt["nccl_socket_ifname"] == "=enp130s0"
+        assert receipt["nccl_socket_ifname_source"] == "the interface routing to rank 1"
+        assert receipt["nccl_bringup"] is None
+
+
 def test_mg4_more_ranks_than_the_host_has_cards_is_refused_by_name(monkeypatch):
     """Rank 1 of two on a one-card host used to be pointed at a device that
     does not exist (or, before placement, at the one card rank 0 holds)."""
@@ -1456,8 +1780,46 @@ def test_wire1_reads_the_device_link_probe_on_nccl_and_the_run_rate_on_tcp():
     wire = {"achieved_gb_s": 0.03, "wire_floor_gb_s": 2.4}
     nccl = wire_gate_row({"cards": 2, "transport": "nccl",
                           "link_probe_gb_s": 21.5, "wire": wire})
-    assert nccl["value"] == 21.5 and nccl["passed"]
+    assert nccl["value"] == 21.5 and nccl["floor_met"]
     assert "probe" in nccl["measured"]
     tcp = wire_gate_row({"cards": 2, "transport": "tcp", "wire": wire})
-    assert tcp["value"] == 0.03 and not tcp["passed"]
+    assert tcp["value"] == 0.03 and not tcp["floor_met"]
+    assert not tcp["two_card_speed_figures_hold"]
     assert wire_gate_row({"cards": 1, "wire": wire}) is None
+
+
+def test_a_peer_that_finished_and_closed_is_not_a_dead_rank():
+    """A rank that closes its end between two frames has finished, not died.
+
+    Its peer's next read meets EOF with the whole 10-byte header outstanding.
+    That used to be recorded as a dead rank, so the last rank to finish a clean
+    two-card run could fail at its own receipt (seen in the quick tier on a
+    loaded node).  EOF inside a frame is still a dead rank, and a frame asked
+    for after a clean close fails by name instead of waiting.
+    """
+    import socket as _socket
+
+    a_sock, b_sock = _socket.socketpair()
+    a = cards._Peer(0, a_sock, cards.WireLedger(), 1 << 16)
+    b = cards._Peer(1, b_sock, cards.WireLedger(), 1 << 16)
+    try:
+        a.post("t", b"\x07" * 5)
+        a.close()
+        assert b.take("t", 10.0) == b"\x07" * 5
+        b._receiver.join(10.0)
+        assert b.peer_closed and b.error is None
+        b.drain(5.0)
+        with pytest.raises(RuntimeError, match="closed its connection cleanly before delivering 'u'"):
+            b.take("u", 5.0)
+    finally:
+        b.close()
+
+    c_sock, d_sock = _socket.socketpair()
+    d = cards._Peer(1, d_sock, cards.WireLedger(), 1 << 16)
+    try:
+        c_sock.sendall(b"\x00\x01\x00")  # three bytes of a ten-byte header, then the rank dies
+        c_sock.close()
+        d._receiver.join(10.0)
+        assert isinstance(d.error, ConnectionError) and not d.peer_closed
+    finally:
+        d.close()

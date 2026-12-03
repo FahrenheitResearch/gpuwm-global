@@ -31,6 +31,8 @@ EXPECTED = {
     "physics-manifest", "pins", "render", "run", "run-plan", "score", "sources",
     "statics", "surface-series", "transform-check",
     "translate-regional-frame", "world",
+    # 0.5.0: the adjoint (docs/adjoint.md)
+    "adjoint-test", "sensitivity",
 }
 
 

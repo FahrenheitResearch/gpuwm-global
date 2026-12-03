@@ -34,7 +34,7 @@ import hashlib
 import math
 from pathlib import Path
 
-OCEAN_MODES = ("hold", "anomaly", "climatology", "slab", "series", "dynamic")
+OCEAN_MODES = ("hold", "anomaly", "climatology", "slab", "series", "dynamic", "coupled_ocean")
 #: The modes with a prognostic ocean and its thermodynamic sea ice: the slab,
 #: and the dynamic ocean (arwen_global.ocean_dyn), which carries the slab
 #: for every ocean column its grid does not cover and so reads everything
@@ -71,7 +71,17 @@ RESPONSE_DEFAULT_RELAXATION_DAYS = 10.0
 RESPONSE_DEFAULT_MAX_DEPARTURE_K = 5.0
 RESPONSE_DEFAULT_REFERENCE_DAYS = 30.0
 _DYNAMIC_KEYS = {"dynamic_grid", "dynamic_initial", "dynamic_sss_restoring_m_per_day",
-                 "dynamic_sst_restoring_days", "dynamic_gm_kappa_m2_s"}
+                 "dynamic_sst_restoring_days", "dynamic_gm_kappa_m2_s",
+                 "dynamic_grid_kind", "dynamic_sea_ice", "dynamic_mixing_stage2",
+                 "dynamic_visc_biharmonic"}
+DYNAMIC_GRID_KINDS = ("regular_1deg", "tripolar_025")
+DYNAMIC_SEA_ICE_MODES = ("none", "mevp_5cat")
+_COUPLED_KEYS = {"coupled_case", "coupled_interval_s", "coupled_dt_ocn_s", "coupled_ocean_rivers"}
+#: Where the coupled ocean's river water comes from (experimental; "routed" is the default):
+#: "routed", the atmosphere's land outflow routed to the nearest ocean columns; "table", the
+#: river table of the gpuwm-ocean case (``gpuwm-ocean init --runoff dai2017``), with the routed
+#: outflow dropped so the water is not counted twice.
+COUPLED_OCEAN_RIVERS = ("routed", "table")
 DYNAMIC_SSS_RESTORING_M_PER_DAY = 50.0 / 300.0
 DYNAMIC_GM_KAPPA_M2_S = 800.0
 SLAB_TARGETS = ("climatology", "anomaly")
@@ -196,6 +206,48 @@ class OceanOptions:
     dynamic_sss_restoring_m_per_day: float | None = DYNAMIC_SSS_RESTORING_M_PER_DAY
     dynamic_sst_restoring_days: float | None = None
     dynamic_gm_kappa_m2_s: float = DYNAMIC_GM_KAPPA_M2_S
+    dynamic_grid_kind: str = "regular_1deg"
+    dynamic_sea_ice: str = "none"
+    dynamic_mixing_stage2: bool = False
+    dynamic_visc_biharmonic: float = 0.0
+    #: The coupled ocean (``mode = "coupled_ocean"`` only; experimental, off by
+    #: default): the gpuwm-ocean package's ocean and sea ice, driven by this
+    #: atmosphere through that package's coupling interface (ocean_coupled/).
+    #: ``coupled_init_sha256`` is the case's start.npz.
+    coupled_case: str | None = None
+    coupled_grid_sha256: str | None = None
+    coupled_init_sha256: str | None = None
+    coupled_interval_s: float = 1800.0
+    coupled_dt_ocn_s: float = 900.0
+    coupled_ocean_package: str | None = None
+    #: ``coupled_ocean_rivers`` (COUPLED_OCEAN_RIVERS); the case's runoff.npz by content
+    #: SHA-256 under "table".  Joins the identity only when "table".
+    coupled_ocean_rivers: str = "routed"
+    coupled_river_table_sha256: str | None = None
+
+    @property
+    def coupled_ocean(self) -> bool:
+        return self.mode == "coupled_ocean"
+
+    def coupled_receipt(self) -> dict:
+        if not self.coupled_ocean:
+            return {}
+        return {
+            "coupled_grid_sha256": self.coupled_grid_sha256,
+            "coupled_start_sha256": self.coupled_init_sha256,
+            "coupled_interval_s": self.coupled_interval_s,
+            "coupled_dt_ocn_s": self.coupled_dt_ocn_s,
+            "coupled_ocean_package": self.coupled_ocean_package,
+            **self.coupled_rivers_identity(),
+        }
+
+    def coupled_rivers_identity(self) -> dict:
+        """The river choice as the identity carries it: {} for the default "routed", so every
+        coupled hash written before the key stays as it was."""
+        if not self.coupled_ocean or self.coupled_ocean_rivers == "routed":
+            return {}
+        return {"coupled_ocean_rivers": self.coupled_ocean_rivers,
+                "coupled_river_table_sha256": self.coupled_river_table_sha256}
 
     @property
     def ice_mode(self) -> str:
@@ -219,7 +271,7 @@ class OceanOptions:
     def dynamic_receipt(self) -> dict:
         if not self.dynamic:
             return {}
-        return {
+        out = {
             "dynamic_grid_sha256": self.dynamic_grid_sha256,
             "dynamic_initial_sha256": self.dynamic_initial_sha256,
             "dynamic_sss_restoring_m_per_day": ("none" if self.dynamic_sss_restoring_m_per_day
@@ -228,6 +280,15 @@ class OceanOptions:
                                            else self.dynamic_sst_restoring_days),
             "dynamic_gm_kappa_m2_s": self.dynamic_gm_kappa_m2_s,
         }
+        if self.dynamic_grid_kind != "regular_1deg":
+            out["dynamic_grid_kind"] = self.dynamic_grid_kind
+        if self.dynamic_sea_ice != "none":
+            out["dynamic_sea_ice"] = self.dynamic_sea_ice
+        if self.dynamic_mixing_stage2:
+            out["dynamic_mixing_stage2"] = True
+        if self.dynamic_visc_biharmonic > 0.0:
+            out["dynamic_visc_biharmonic"] = self.dynamic_visc_biharmonic
+        return out
 
     @property
     def needs_climatology(self) -> bool:
@@ -298,6 +359,7 @@ class OceanOptions:
         # The slab, the calibration and the mixed-layer response join only
         # when set, so every config hash written before them stays as it was.
         payload.update(self.slab_receipt())
+        payload.update(self.coupled_receipt())
         payload.update(self.response_receipt())
         return payload
 
@@ -338,6 +400,10 @@ class OceanOptions:
             if self.dynamic:
                 out["dynamic_grid"] = self.dynamic_grid
                 out["dynamic_initial"] = self.dynamic_initial
+        if self.coupled_ocean:
+            out.update(self.coupled_receipt())
+            out["coupled_case"] = self.coupled_case
+            out["coupled_ocean_rivers"] = self.coupled_ocean_rivers
         out.update(self.response_receipt())
         return out
 
@@ -517,8 +583,9 @@ def parse_ocean(ocean_table: dict | None, ice_table: dict | None, *, source_dir:
     response_table = {key: ocean_table.pop(key) for key in sorted(set(ocean_table)
                                                                   & _RESPONSE_KEYS)}
     dynamic_keys = sorted(set(ocean_table) & _DYNAMIC_KEYS)
+    coupled_keys = sorted(set(ocean_table) & _COUPLED_KEYS)
     unknown = sorted(set(ocean_table) - _OCEAN_KEYS - _SLAB_KEYS - _CALIBRATION_KEYS
-                     - _DYNAMIC_KEYS)
+                     - _DYNAMIC_KEYS - _COUPLED_KEYS)
     if unknown:
         raise ValueError(f"unknown keys in [ocean]: {', '.join(unknown)}")
     mode = _choice(ocean_table.get("mode", "anomaly"), OCEAN_MODES, "ocean.mode")
@@ -532,6 +599,17 @@ def parse_ocean(ocean_table: dict | None, ice_table: dict | None, *, source_dir:
             f"{', '.join('ocean.' + key for key in dynamic_keys)} "
             f"{'is' if len(dynamic_keys) == 1 else 'are'} read only under [ocean] mode = "
             f"\"dynamic\"; this run's mode is {mode!r}")
+    if coupled_keys and mode != "coupled_ocean":
+        raise ValueError(
+            f"{', '.join('ocean.' + key for key in coupled_keys)} "
+            f"{'is' if len(coupled_keys) == 1 else 'are'} read only under [ocean] mode = "
+            f"\"coupled_ocean\"; this run's mode is {mode!r}")
+    if mode == "coupled_ocean" and "record_interval_hours" in ice_table:
+        # a key the run would not read: the coupled ice comes back at every coupling window
+        raise ValueError(
+            "sea_ice.record_interval_hours is not read under [ocean] mode = \"coupled_ocean\": "
+            "the coupled ocean's sea ice comes back to the atmosphere at every coupling window "
+            "(ocean.coupled_interval_s); remove the key")
     calibrate = ocean_table.get("qflux_calibration", False)
     if not isinstance(calibrate, bool):
         raise ValueError("ocean.qflux_calibration must be true or false")
@@ -587,6 +665,8 @@ def parse_ocean(ocean_table: dict | None, ice_table: dict | None, *, source_dir:
         options = _with_slab(options, ocean_table, source_dir)
         if mode == "dynamic":
             options = _with_dynamic(options, ocean_table, source_dir)
+    elif mode == "coupled_ocean":
+        options = _with_coupled(options, ocean_table, source_dir)
     elif calibrate:
         spinup = ocean_table.get("qflux_calibration_spinup_days", 2.0)
         if isinstance(spinup, bool) or not math.isfinite(float(spinup)) \
@@ -699,12 +779,129 @@ def _with_dynamic(options: OceanOptions, table: dict, source_dir: Path) -> Ocean
     if isinstance(gm, bool) or not math.isfinite(float(gm)) or float(gm) < 0.0:
         raise ValueError("ocean.dynamic_gm_kappa_m2_s must be a finite number >= 0")
     if sst is not None:
-        raise ValueError("ocean.dynamic_sst_restoring_days needs a target SST series, which "
-                         "stage 1 does not read; leave it \"none\"")
+        raise ValueError("ocean.dynamic_sst_restoring_days: a coupled run never restores its SST "
+                         "(its SST answers the atmosphere's own fluxes, and a restored SST is not a "
+                         "forecast); leave it \"none\". SST restoring is the ocean-only run's "
+                         "(`gpuwm-global ocean run --sst-restore-days`)")
+    grid_kind = _choice(table.get("dynamic_grid_kind", "regular_1deg"), DYNAMIC_GRID_KINDS,
+                        "ocean.dynamic_grid_kind")
+    sea_ice_dyn = _choice(table.get("dynamic_sea_ice", "none"), DYNAMIC_SEA_ICE_MODES,
+                          "ocean.dynamic_sea_ice")
+    if sea_ice_dyn != "none":
+        raise ValueError(
+            "ocean.dynamic_sea_ice = \"mevp_5cat\" is refused in a coupled run: the atmosphere keeps its "
+            "own thermodynamic ice and fluxes while the ocean would see the mEVP ice, forced by a fixed "
+            "stand-in air (-10 C, 220 W m-2), so the two would not share one ice or one energy budget. "
+            "It runs ocean-only (`gpuwm-global ocean run --preset gfsv17 --sea-ice mevp_5cat`)")
+    mix2 = table.get("dynamic_mixing_stage2", False)
+    if not isinstance(mix2, bool):
+        raise ValueError("ocean.dynamic_mixing_stage2 must be true or false")
+    bih = table.get("dynamic_visc_biharmonic", 0.0)
+    if isinstance(bih, bool) or not math.isfinite(float(bih)) or float(bih) < 0.0:
+        raise ValueError("ocean.dynamic_visc_biharmonic must be a finite number >= 0")
     return replace(options, dynamic_grid=grid, dynamic_grid_sha256=grid_sha,
                    dynamic_initial=init, dynamic_initial_sha256=init_sha,
                    dynamic_sss_restoring_m_per_day=sss, dynamic_sst_restoring_days=sst,
-                   dynamic_gm_kappa_m2_s=float(gm))
+                   dynamic_gm_kappa_m2_s=float(gm), dynamic_grid_kind=grid_kind,
+                   dynamic_sea_ice=sea_ice_dyn, dynamic_mixing_stage2=mix2,
+                   dynamic_visc_biharmonic=float(bih))
+
+
+def _coupled_case(raw: Path, label: str) -> tuple[Path, str, str, str]:
+    """A gpuwm-ocean real-Earth case folder (``gpuwm-ocean init``) and the SHA-256 of its
+    grid.bin and start.npz; refused by name when the ocean package is absent or too old."""
+    from .ocean_coupled.package import OceanPackageMissing, ocean_package
+
+    try:
+        _coupling, version = ocean_package()
+    except OceanPackageMissing as exc:
+        raise ValueError(str(exc)) from None
+    cdir = raw.expanduser().resolve()
+    missing = [name for name in ("grid.bin", "start.npz") if not (cdir / name).is_file()]
+    if missing:
+        raise FileNotFoundError(
+            f"{label} {cdir} is not a gpuwm-ocean case (no {', '.join(missing)}); build one "
+            "with `gpuwm-ocean fetch` and `gpuwm-ocean init --date YYYY-MM-DD --res 1 --out DIR`")
+    return cdir, _sha256(cdir / "grid.bin"), _sha256(cdir / "start.npz"), str(version)
+
+
+def _coupled_rivers(cdir: Path, value, label: str) -> tuple[str, str | None]:
+    """The river choice, checked, and the SHA-256 of the case's river table under "table"."""
+    rivers = _choice(value, COUPLED_OCEAN_RIVERS, label)
+    if rivers == "routed":
+        return rivers, None
+    table = cdir / "runoff.npz"
+    if not table.is_file():
+        raise FileNotFoundError(
+            f'{label} = "table" takes the rivers from the case\'s river table, and the coupled '
+            f"ocean case {cdir} has none (no runoff.npz); build the case with its rivers placed "
+            "(`gpuwm-ocean init --date YYYY-MM-DD --res 1 --runoff dai2017 --out DIR`), or leave "
+            '"routed" (the default: the atmosphere\'s land outflow)')
+    return rivers, _sha256(table)
+
+
+def _coupled_steps(interval_s: float, dt_ocn_s: float) -> None:
+    ratio = interval_s / dt_ocn_s
+    if ratio < 1.0 or abs(ratio - round(ratio)) > 1.0e-9:
+        raise ValueError(
+            f"ocean.coupled_interval_s = {interval_s:g} s is not a whole number of ocean steps "
+            f"of ocean.coupled_dt_ocn_s = {dt_ocn_s:g} s")
+
+
+def _with_coupled(options: OceanOptions, table: dict, source_dir: Path) -> OceanOptions:
+    """``[ocean] mode = "coupled_ocean"`` (experimental, off by default): the case folder,
+    the coupling window and the ocean step, with the case pinned by SHA-256."""
+    if "coupled_case" not in table:
+        raise ValueError(
+            '[ocean] mode = "coupled_ocean" needs coupled_case = "<case_dir>", a gpuwm-ocean '
+            "real-Earth case (`gpuwm-ocean init --date YYYY-MM-DD --res 1 --out DIR`)")
+    raw = Path(str(table["coupled_case"])).expanduser()
+    cdir, grid_sha, start_sha, version = _coupled_case(
+        raw if raw.is_absolute() else source_dir / raw, "ocean.coupled_case")
+    interval_s = _positive(table.get("coupled_interval_s", 1800.0), "ocean.coupled_interval_s")
+    dt_ocn_s = _positive(table.get("coupled_dt_ocn_s", 900.0), "ocean.coupled_dt_ocn_s")
+    _coupled_steps(interval_s, dt_ocn_s)
+    rivers, rivers_sha = _coupled_rivers(cdir, table.get("coupled_ocean_rivers", "routed"),
+                                         "ocean.coupled_ocean_rivers")
+    return replace(options, coupled_case=str(cdir), coupled_grid_sha256=grid_sha,
+                   coupled_init_sha256=start_sha, coupled_interval_s=interval_s,
+                   coupled_dt_ocn_s=dt_ocn_s, coupled_ocean_package=version,
+                   coupled_ocean_rivers=rivers, coupled_river_table_sha256=rivers_sha)
+
+
+def with_coupled_ocean(ocean: OceanOptions, case_dir: Path | str, *, interval_s: float = 1800.0,
+                       dt_ocn_s: float = 900.0, rivers: str | None = None) -> OceanOptions:
+    """``ocean`` with the coupled ocean switched on (experimental): the ``--coupled-ocean
+    CASE_DIR`` switch of ``gpuwm-global run``, and the Python way to the same run::
+
+        cfg = dataclasses.replace(cfg, ocean=with_coupled_ocean(cfg.ocean, "case1"))
+
+    ``case_dir`` is a gpuwm-ocean real-Earth case; refused by name when gpuwm-ocean
+    (``pip install "gpuwm-global[ocean]"``) is absent or too old.  ``rivers`` is
+    ``coupled_ocean_rivers`` (``--coupled-ocean-rivers``): "routed" (the default) or "table";
+    None keeps what ``ocean`` already says."""
+    cdir, grid_sha, start_sha, version = _coupled_case(Path(case_dir), "--coupled-ocean")
+    interval_s = _positive(interval_s, "coupled interval")
+    dt_ocn_s = _positive(dt_ocn_s, "coupled ocean step")
+    _coupled_steps(interval_s, dt_ocn_s)
+    rivers, rivers_sha = _coupled_rivers(cdir, rivers or ocean.coupled_ocean_rivers,
+                                         "coupled_ocean_rivers")
+    return replace(ocean, declared=True, implicit=False, mode="coupled_ocean",
+                   coupled_case=str(cdir), coupled_grid_sha256=grid_sha,
+                   coupled_init_sha256=start_sha, coupled_interval_s=interval_s,
+                   coupled_dt_ocn_s=dt_ocn_s, coupled_ocean_package=version,
+                   coupled_ocean_rivers=rivers, coupled_river_table_sha256=rivers_sha)
+
+
+def with_coupled_ocean_rivers(ocean: OceanOptions, rivers: str) -> OceanOptions:
+    """``ocean`` (already coupled) with ``coupled_ocean_rivers`` set: the
+    ``--coupled-ocean-rivers`` switch of ``gpuwm-global run``."""
+    if not ocean.coupled_ocean:
+        raise ValueError(
+            "--coupled-ocean-rivers chooses the coupled ocean's river water and is read only with "
+            '--coupled-ocean CASE_DIR or [ocean] mode = "coupled_ocean"')
+    choice, sha = _coupled_rivers(Path(str(ocean.coupled_case)), rivers, "--coupled-ocean-rivers")
+    return replace(ocean, coupled_ocean_rivers=choice, coupled_river_table_sha256=sha)
 
 
 def long_run_refusal(cfg) -> str | None:
@@ -785,7 +982,7 @@ def _with_climatology(options: OceanOptions, table: dict, source_dir: Path) -> O
 
 
 __all__ = [
-    "GREENNESS_MODES", "LONG_RUN_THRESHOLD_S", "LandOptions", "OCEAN_MODES", "long_dated_run",
+    "COUPLED_OCEAN_RIVERS", "GREENNESS_MODES", "LONG_RUN_THRESHOLD_S", "LandOptions", "OCEAN_MODES", "long_dated_run",
     "OceanOptions", "OutputOptions", "RESPONSE_MODES", "RULE_MODES", "SEA_ICE_MODES",
     "SLAB_TARGETS",
     "SeaIceOptions", "THERMODYNAMIC_NEW_ICE_THICKNESS_M",

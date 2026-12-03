@@ -604,6 +604,9 @@ class _Peer:
         self.chunk = int(chunk)
         self.frames: dict[str, bytes] = {}
         self.error: BaseException | None = None
+        #: The peer closed its end between two frames: a rank that finished,
+        #: not a dead one.  A frame asked for after this can never come.
+        self.peer_closed = False
         self._condition = threading.Condition()
         self._outbox: queue.Queue = queue.Queue()
         self._closing = False
@@ -700,7 +703,15 @@ class _Peer:
     def _recv_loop(self) -> None:
         try:
             while True:
-                header = self._recv_exact(_HEADER.size)
+                first = self.sock.recv(_HEADER.size)
+                if not first:
+                    # EOF on a frame boundary: the peer finished and closed.
+                    # Only EOF inside a frame is a dead rank (_recv_exact).
+                    with self._condition:
+                        self.peer_closed = True
+                        self._condition.notify_all()
+                    return
+                header = first + self._recv_exact(_HEADER.size - len(first))
                 tag_len, payload_len = _HEADER.unpack(header)
                 tag = self._recv_exact(tag_len).decode("utf-8")
                 payload = self._recv_exact(payload_len)
@@ -722,6 +733,12 @@ class _Peer:
                         f"card rank {self.rank} failed before delivering "
                         f"{tag!r}: {self.error!r}"
                     ) from self.error
+                if self.peer_closed:
+                    raise RuntimeError(
+                        f"card rank {self.rank} closed its connection cleanly "
+                        f"before delivering {tag!r}: every rank must post the "
+                        "same tags in the same order"
+                    )
                 remaining = deadline - time.perf_counter()
                 if remaining <= 0.0:
                     raise TimeoutError(
@@ -732,6 +749,22 @@ class _Peer:
                     )
                 self._condition.wait(min(remaining, 1.0))
             return self.frames.pop(tag)
+
+    def peek(self, tag: str):
+        """``(payload or None, trouble or None)`` without waiting or taking.
+
+        The NCCL bring-up watches its peers' outcomes while its own NCCL
+        call may still be blocked in C: a payload already here stays for the
+        :meth:`take` that follows, and ``trouble`` says the peer is gone.
+        """
+        with self._condition:
+            payload = self.frames.get(tag)
+            trouble = None
+            if self.error is not None:
+                trouble = repr(self.error)
+            elif self.peer_closed and payload is None:
+                trouble = "closed its connection"
+            return payload, trouble
 
     def close(self) -> None:
         # DRAIN BEFORE SHUTTING DOWN.  A post is asynchronous, so a rank
@@ -899,6 +932,10 @@ class TcpCards(CardTransport):
         self.ledger.record_exposure(total, time.perf_counter() - started)
         return got
 
+    def peek(self, tag: str) -> dict:
+        """``{peer: (payload or None, trouble or None)}``, waiting for nothing."""
+        return {rank: peer.peek(tag) for rank, peer in sorted(self._peers.items())}
+
     def close(self) -> None:
         for peer in self._peers.values():
             peer.close()
@@ -920,6 +957,7 @@ class TcpCards(CardTransport):
         row = super().receipt()
         row["chunk_bytes"] = int(self.chunk_bytes)
         row["addresses"] = [f"{h}:{p}" for h, p in self.addresses]
+        row.update(_nccl_receipt_fields(self))
         return row
 
 
@@ -1299,18 +1337,278 @@ class NcclCards(CardTransport):
         except Exception:  # noqa: BLE001
             row["nccl_version"] = None
         row["nccl_ib_disable"] = os.environ.get("NCCL_IB_DISABLE")
-        row["nccl_socket_ifname"] = os.environ.get("NCCL_SOCKET_IFNAME")
+        row.update(_nccl_receipt_fields(self.mesh))
         return row
 
+    def _discard(self) -> None:
+        """Drop the communicator and keep the mesh: the bring-up fell back.
 
-def _build_nccl(mesh: "TcpCards", want: bool, nccl=None, *, timeout_s: float = DEFAULT_TIMEOUT_S):
+        ``abort`` rather than ``destroy``: a peer whose half of the bring-up
+        failed never joins a destroy, and an abort is also what unblocks a
+        bring-up call still waiting on that peer in another thread.
+        """
+        self._watch_stop.set()
+        self.ledger.drain_hook = self.mesh.drain
+        _abort_quietly(self._comm)
+
+
+#: How long one NCCL bring-up stage (the communicator, then the first
+#: collective) may take on a rank before every rank gives NCCL up.  A
+#: healthy bring-up across two hosts takes seconds; a rank whose PEER failed
+#: does not wait this long, because the peer's outcome reaches it over the
+#: TCP mesh while its own NCCL call is still blocked (see _bring_up_stage).
+NCCL_BRINGUP_TIMEOUT_S = 120.0
+
+#: How often a rank whose NCCL call is still running looks at its peers'
+#: outcomes and at the mesh's sockets.
+_BRINGUP_POLL_S = 0.05
+
+
+def _abort_quietly(comm) -> None:
+    for name in ("abort", "destroy"):
+        call = getattr(comm, name, None)
+        if call is None:
+            continue
+        try:
+            call()
+        except Exception:  # noqa: BLE001 - the fallback is the report
+            pass
+        return
+
+
+def _worker_context(device_xp):
+    """A context factory for a bring-up worker thread: this rank's device,
+    and a stream of its own so nothing left on it can hold the run's."""
+    import contextlib
+
+    cuda = getattr(device_xp, "cuda", None)
+    if cuda is None or not hasattr(cuda, "Device"):
+        return contextlib.nullcontext
+    try:
+        device_id = int(cuda.Device().id)
+    except Exception:  # noqa: BLE001 - a stand-in without a device id
+        return contextlib.nullcontext
+
+    @contextlib.contextmanager
+    def context():
+        with cuda.Device(device_id):
+            stream_type = getattr(cuda, "Stream", None)
+            if stream_type is None:
+                yield
+                return
+            with stream_type(non_blocking=True):
+                yield
+
+    return context
+
+
+def _bring_up_stage(mesh: "TcpCards", stage: str, work, *, abandon=None,
+                    deadline_s: float | None = None, context=None):
+    """Run one NCCL bring-up call on a worker thread; every rank agrees on it.
+
+    NCCL's bring-up calls block in C until every rank has joined them, and
+    nothing in NCCL times out: on 2026-11-27 a two-host default run lost
+    rank 0 to ``NCCL_ERROR_SYSTEM_ERROR`` in 4 s while rank 1 sat inside
+    the same bring-up until it was killed.  So the call runs on a worker
+    and the rank's own thread watches two things at once: the worker, and
+    its peers' outcomes for this stage over the TCP mesh, which keeps
+    working while NCCL is stuck.  A peer that failed (or whose socket died)
+    is seen within ``_BRINGUP_POLL_S`` of its post; this rank then calls
+    ``abandon`` (the communicator's abort, which releases its blocked call)
+    and posts its own failure.  Every rank posts exactly one outcome and
+    reads every outcome, so every rank takes the same branch.
+
+    Returns ``(value, failures)``: the worker's value on this rank and
+    ``{rank: why}`` for every rank whose stage failed (empty when all
+    succeeded).  A peer whose socket died raises by name, from the mesh.
+    """
+    if deadline_s is None:
+        deadline_s = NCCL_BRINGUP_TIMEOUT_S
+    tag = f"nccl-bringup-{stage}"
+    lock = threading.Lock()
+    box: dict = {}
+
+    def run():
+        try:
+            with (context or _worker_context(None))():
+                value = work()
+        except BaseException as exc:  # noqa: BLE001 - the vote carries it
+            with lock:
+                box["error"] = f"{type(exc).__name__}: {exc}"
+            return
+        with lock:
+            box["value"] = value
+            late = box.get("abandoned", False)
+        if late and abandon is not None:
+            abandon(value)
+
+    worker = threading.Thread(
+        target=run, name=f"nccl-{stage}-{mesh.rank}", daemon=True)
+    worker.start()
+    started = time.monotonic()
+    why = None
+    while True:
+        worker.join(_BRINGUP_POLL_S)
+        if not worker.is_alive():
+            break
+        troubled = {}
+        for rank, (payload, trouble) in mesh.peek(tag).items():
+            if payload is not None and bytes(payload[:1]) != b"1":
+                troubled[rank] = bytes(payload[1:]).decode("utf-8", "replace")
+            elif trouble is not None:
+                troubled[rank] = trouble
+        if troubled:
+            why = (f"abandoned after {time.monotonic() - started:.1f} s because "
+                   f"card ranks {sorted(troubled)} failed this stage")
+            break
+        if time.monotonic() - started > deadline_s:
+            why = f"did not finish within {deadline_s:.0f} s"
+            break
+    with lock:
+        finished = "value" in box or "error" in box
+        if finished:
+            value, mine = box.get("value"), box.get("error")
+        else:
+            box["abandoned"] = True
+            value, mine = None, why
+    if not finished and abandon is not None:
+        # This rank's call is still blocked on a peer that will never join:
+        # release it.  (A worker that finishes later aborts its own value.)
+        abandon(None)
+    payload = b"1" if mine is None else b"0" + mine.encode("utf-8")[:1024]
+    outcomes = mesh.all_gather(tag, payload, timeout_s=deadline_s + 60.0)
+    failures = {
+        r: bytes(p[1:]).decode("utf-8", "replace")
+        for r, p in enumerate(outcomes) if bytes(p[:1]) != b"1"
+    }
+    return value, failures
+
+
+def _route_interface(ip: str, port: int):
+    """The name of this host's interface that routes to ``ip``, or None.
+
+    A UDP ``connect`` asks the kernel's routing table and sends nothing;
+    the socket's own address is then matched to an interface.
+    """
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect((ip, int(port) or 9))
+        source = probe.getsockname()[0]
+    finally:
+        probe.close()
+    return _interface_with_address(source), source
+
+
+def _interface_with_address(address: str):
+    """The interface holding the IPv4 ``address`` (Linux), or None."""
+    try:
+        import fcntl
+
+        names = [name for _index, name in socket.if_nameindex()]
+    except (ImportError, OSError, AttributeError):
+        return None
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        for name in names:
+            try:
+                raw = fcntl.ioctl(probe.fileno(), 0x8915,  # SIOCGIFADDR
+                                  struct.pack("256s", name.encode()[:15]))
+            except OSError:
+                continue
+            if socket.inet_ntoa(raw[20:24]) == address:
+                return name
+    finally:
+        probe.close()
+    # A secondary address is not what SIOCGIFADDR reports; ask iproute2.
+    try:
+        import subprocess
+
+        text = subprocess.run(
+            ["ip", "-o", "-4", "addr", "show"], capture_output=True,
+            text=True, timeout=5.0, check=False).stdout
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) >= 4 and fields[3].split("/")[0] == address:
+            return fields[1]
+    return None
+
+
+def nccl_socket_interface(rank: int, addresses, *, route=None, environ=None):
+    """The NCCL_SOCKET_IFNAME this rank should run with, and where it came from.
+
+    Returns ``(value or None, source)``.  ``value`` is None when nothing is
+    to be set: the operator set the variable already (``source`` says so and
+    it is never overridden), every peer is on this host (NCCL's own choice
+    there is what a one-host run always used), or no interface could be
+    found (``source`` says why, and NCCL chooses as it always did).
+
+    WHY.  Left to itself, NCCL takes the first interfaces it finds whose
+    names do not start with ``docker`` or ``lo``.  A host running
+    containers also has ``br-*`` bridges and ``veth*`` pairs, and on
+    2026-11-27 a two-host default run died at its first NCCL step with
+    ``NCCL_ERROR_SYSTEM_ERROR`` on such a pair while the TCP mesh between
+    the same two addresses ran clean.  The ``--card-addresses`` name the
+    network the operator meant, so the interface that routes to the peers'
+    addresses is the one NCCL is given, matched exactly (``=name``).
+    """
+    environ = os.environ if environ is None else environ
+    if environ.get("NCCL_SOCKET_IFNAME"):
+        return None, "set by the operator"
+    route = route or _route_interface
+    names = []
+    remote = []
+    for peer, address in enumerate(addresses):
+        if peer == int(rank):
+            continue
+        host, port = TcpCards._split(address)
+        host = host.strip("[]")
+        if host.lower() in _LOOPBACK_HOSTS or host.startswith("127."):
+            continue
+        try:
+            ip = socket.gethostbyname(host)
+        except OSError as exc:
+            return None, f"peer address {host!r} did not resolve ({exc!r}); NCCL chooses"
+        if ip.startswith("127."):
+            continue
+        try:
+            name, source_ip = route(ip, port)
+        except OSError as exc:
+            return None, f"no route to card rank {peer} at {ip} ({exc!r}); NCCL chooses"
+        if source_ip == ip or (source_ip or "").startswith("127."):
+            continue  # the peer is this host
+        if not name:
+            return None, (f"the interface holding {source_ip} (the route to card "
+                          f"rank {peer} at {ip}) was not found; NCCL chooses")
+        remote.append(f"rank {peer} at {ip}")
+        if name not in names:
+            names.append(name)
+    if not names:
+        return None, "every peer is on this host; NCCL chooses"
+    return "=" + ",".join(names), (
+        "the interface routing to " + ", ".join(remote))
+
+
+def _nccl_receipt_fields(transport) -> dict:
+    return {
+        "nccl_socket_ifname": os.environ.get("NCCL_SOCKET_IFNAME"),
+        "nccl_socket_ifname_source": getattr(transport, "nccl_ifname_source", None),
+        "nccl_bringup": getattr(transport, "nccl_bringup", None),
+    }
+
+
+def _build_nccl(mesh: "TcpCards", want: bool, nccl=None, *, timeout_s: float = DEFAULT_TIMEOUT_S,
+                device_xp=None, deadline_s: float | None = None):
     """Vote over the mesh, then build the communicator, or say why not.
 
     Every rank must take the same branch or the first collective hangs, so
-    the decision is taken from votes every rank sees: rank 0's NCCL unique
-    id crosses the mesh only when every rank voted yes, and the
-    communicator is kept only when every rank reports it built.  Returns
-    ``(communicator or None, nccl module, reason)``.
+    the decision is taken from outcomes every rank sees: rank 0's NCCL
+    unique id crosses the mesh only when every rank voted yes, and the
+    communicator is kept only when every rank reports it built
+    (:func:`_bring_up_stage`, which also keeps a rank whose peer failed
+    from waiting inside NCCL).  Returns ``(communicator or None, nccl
+    module, reason, failed stage or None)``.
     """
     import json
 
@@ -1320,7 +1618,7 @@ def _build_nccl(mesh: "TcpCards", want: bool, nccl=None, *, timeout_s: float = D
     if missing:
         return None, None, (
             f"card ranks {missing} cannot open NCCL (no cupy.cuda.nccl, or "
-            "a NumPy backend)")
+            "a NumPy backend)"), None
     if nccl is None:
         from cupy.cuda import nccl  # type: ignore
     uid = b""
@@ -1339,29 +1637,27 @@ def _build_nccl(mesh: "TcpCards", want: bool, nccl=None, *, timeout_s: float = D
     pieces = mesh.all_gather("nccl-uid", uid, timeout_s=timeout_s)
     if not pieces[0]:
         return None, None, "rank 0 could not draw an NCCL unique id: " + (
-            first_error if mesh.rank == 0 else "see rank 0")
+            first_error if mesh.rank == 0 else "see rank 0"), "unique-id"
     head, body = bytes(pieces[0][:1]), bytes(pieces[0][1:])
     unique_id = body if head == b"B" else tuple(json.loads(body.decode("utf-8")))
-    comm = None
-    error = ""
-    try:
-        comm = nccl.NcclCommunicator(mesh.world, unique_id, mesh.rank)
-    except Exception as exc:  # noqa: BLE001
-        error = repr(exc)
-    ready = mesh.all_gather(
-        "nccl-ready", b"1" if comm is not None else error.encode("utf-8")[:512] or b"0",
-        timeout_s=timeout_s)
-    failed = [r for r, v in enumerate(ready) if bytes(v) != b"1"]
-    if failed:
+    comm, failures = _bring_up_stage(
+        mesh, "communicator",
+        lambda: nccl.NcclCommunicator(mesh.world, unique_id, mesh.rank),
+        abandon=_abort_quietly_value, deadline_s=deadline_s,
+        context=_worker_context(device_xp))
+    if failures:
         if comm is not None:
-            try:
-                comm.destroy()
-            except Exception:  # noqa: BLE001
-                pass
+            _abort_quietly(comm)
         return None, None, (
-            f"the NCCL communicator did not build on card ranks {failed}: "
-            + "; ".join(bytes(ready[r]).decode("utf-8", "replace") for r in failed))
-    return comm, nccl, "every rank opened NCCL"
+            f"the NCCL communicator did not build on card ranks {sorted(failures)}: "
+            + "; ".join(f"rank {r}: {failures[r]}" for r in sorted(failures))), \
+            "communicator"
+    return comm, nccl, "every rank opened NCCL", None
+
+
+def _abort_quietly_value(comm) -> None:
+    if comm is not None:
+        _abort_quietly(comm)
 
 
 def launch_environment(interface: str | None = None) -> dict[str, str]:
@@ -1372,6 +1668,9 @@ def launch_environment(interface: str | None = None) -> dict[str, str]:
     failing.  Setting it on a run that never loads NCCL costs nothing and
     means the receipt of every two-card run carries the same field, so a
     reader never has to guess which transport a rate belongs to.
+    ``NCCL_SOCKET_IFNAME`` is set only when named here; otherwise
+    :func:`open_transport` derives it from the card addresses
+    (:func:`nccl_socket_interface`).
     """
     env = {"NCCL_IB_DISABLE": "1"}
     if interface:
@@ -1390,6 +1689,8 @@ def open_transport(
     device: bool = False,
     nccl=None,
     device_xp=None,
+    bringup_deadline_s: float | None = None,
+    route=None,
 ) -> CardTransport:
     """The transport for this rank: single card, NCCL on the TCP mesh, or TCP.
 
@@ -1400,14 +1701,22 @@ def open_transport(
     keeps the mesh alone otherwise.  ``auto`` NEVER refuses: it used to
     raise as soon as ``cupy.cuda.nccl`` imported, which is the normal state
     of a rented CUDA box image, so every default multi-card run there died
-    at the door (MG-3).  Only an explicit ``nccl`` that cannot be honoured
-    is an error, because an operator who named a transport and got another
-    would read its rate as the wrong link.  The receipt names the
-    transport that ran, the one asked for, and why.
+    at the door (MG-3).  Nor does a failure INSIDE NCCL stop it: the
+    communicator and the first collective (the link probe) are each agreed
+    over the mesh (:func:`_bring_up_stage`), so when either fails on any
+    rank every rank drops NCCL together and the mesh carries the run.
+    Across hosts NCCL is pointed at the interface that routes to the
+    peers' card addresses unless the operator set ``NCCL_SOCKET_IFNAME``
+    (:func:`nccl_socket_interface`).  Only an explicit ``nccl`` that cannot
+    be honoured is an error, on every rank at once, because an operator
+    who named a transport and got another would read its rate as the
+    wrong link.  The receipt names the transport that ran, the one asked
+    for, why, the interface NCCL was given and where it came from, and
+    the stage and per-rank error of any NCCL bring-up that fell back.
 
     ``device`` is whether this rank's arrays live on a CUDA device (the
     CuPy backend); ``nccl`` and ``device_xp`` replace ``cupy.cuda.nccl`` and
-    ``cupy`` for a test.
+    ``cupy`` for a test, and ``route`` the routing-table lookup.
     """
     if int(world) <= 1:
         return SingleCard(ledger=ledger)
@@ -1434,12 +1743,48 @@ def open_transport(
         mesh.reason = "card_transport='tcp' was asked for"
         return mesh
     want = bool(device) and (nccl is not None or NcclCards.available())
+    if device_xp is None and want and nccl is None:
+        try:
+            import cupy as device_xp  # type: ignore
+        except Exception:  # noqa: BLE001 - the vote says no below
+            want = False
+    if want:
+        # Before any NCCL call in this process: NCCL reads it once.
+        interface, mesh.nccl_ifname_source = nccl_socket_interface(
+            rank, addresses, route=route)
+        if interface is not None:
+            os.environ["NCCL_SOCKET_IFNAME"] = interface
+    stage = None
     try:
-        comm, module, reason = _build_nccl(mesh, want, nccl)
+        comm, module, reason, stage = _build_nccl(
+            mesh, want, nccl, device_xp=device_xp, deadline_s=bringup_deadline_s)
+        transport = None
+        if comm is not None:
+            transport = NcclCards(mesh, comm, module, device_xp=device_xp, probe=False)
+            # The first collective is where NCCL first connects its data
+            # sockets, and so where a wrong interface fails.
+            rate, failures = _bring_up_stage(
+                mesh, "first-collective", transport._probe_link,
+                abandon=lambda _value: _abort_quietly(comm),
+                deadline_s=bringup_deadline_s,
+                context=_worker_context(device_xp))
+            if failures:
+                transport._discard()
+                transport = None
+                stage = "first-collective"
+                reason = (
+                    f"every rank opened NCCL, then its first collective failed on "
+                    f"card ranks {sorted(failures)}: "
+                    + "; ".join(f"rank {r}: {failures[r]}" for r in sorted(failures)))
+            else:
+                transport.link_probe_gb_s = rate
     except BaseException:
         mesh.close()
         raise
-    if comm is None:
+    if transport is None:
+        if stage is not None:
+            mesh.nccl_bringup = {"stage": stage, "fell_back": choice == "auto",
+                                 "reason": reason}
         if choice == "nccl":
             mesh.close()
             raise RuntimeError(
@@ -1447,7 +1792,6 @@ def open_transport(
                 "'auto' to run the TCP mesh instead")
         mesh.reason = f"auto: {reason}, so the TCP mesh carries every exchange"
         return mesh
-    transport = NcclCards(mesh, comm, module, device_xp=device_xp)
     transport.requested = choice
     transport.reason = (
         f"{choice}: {reason}; device exchanges on NCCL, host payloads on the "
@@ -2466,6 +2810,7 @@ __all__ = [
     "encode_record",
     "launch_environment",
     "local_rank_of",
+    "nccl_socket_interface",
     "open_transport",
     "order_band_owners",
     "order_exchange_for",

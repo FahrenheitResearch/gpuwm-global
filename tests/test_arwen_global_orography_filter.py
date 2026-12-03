@@ -154,16 +154,94 @@ def _load(tmp_path, extra: str = "", name: str = "analysis.toml"):
 
 
 def test_the_key_is_off_by_default_and_off_keeps_the_hash(tmp_path):
+    """Opt-in in 0.5.0: an analysis start that states nothing cuts as before."""
     absent = _load(tmp_path, name="absent.toml")
     assert absent.truncation == 3
     assert absent.orography_filter_half_degree == 0.0
     assert KEY not in absent.config_identity
+    off = _load(tmp_path, f"{KEY} = 0.0\n", name="off.toml")
+    assert absent.config_hash == off.config_hash
+
+
+def test_stated_zero_is_off_and_leaves_the_identity(tmp_path):
+    first = None
     for spelling in ("0.0", "0", "-0.0"):
         off = _load(tmp_path, f"{KEY} = {spelling}\n", name=f"off{spelling}.toml")
         assert off.orography_filter_half_degree == 0.0
         assert KEY not in off.config_identity
-        assert off.config_identity == absent.config_identity
-        assert off.config_hash == absent.config_hash
+        first = first or off
+        assert off.config_hash == first.config_hash
+
+
+def test_the_default_leaves_a_tenth_at_the_truncation():
+    from arwen_global.spectral.orography_filter import default_orography_half_degree
+
+    for truncation in (1, 3, 21, 42, 63, 127, 255, 383, 533, 1023):
+        n0 = default_orography_half_degree(truncation)
+        assert 0.0 < n0 < truncation
+        assert orography_filter_factor(truncation, n0)[-1] == pytest.approx(0.1, rel=1.0e-12)
+    assert default_orography_half_degree(255) == pytest.approx(188.75, abs=0.01)
+    with pytest.raises(ValueError, match="truncation"):
+        default_orography_half_degree(0)
+
+
+def test_no_shipped_day_below_t533_filters_its_terrain():
+    """The filter is opt-in in 0.5.0: the T255 days (the quick start's, the 40-
+    and 127-level tempo_edmf days) and the T127 day cut the GDAS terrain at the
+    truncation as before."""
+    from arwen_global.configs_dir import config_root
+
+    for name in ("arwen_global_gdas_t255_native_sl_si_24h",
+                 "arwen_global_gdas_t255_tempo_edmf_24h",
+                 "arwen_global_gdas_t255_l127_tempo_edmf_24h",
+                 "arwen_global_gdas_t127_native_sl_si_24h"):
+        cfg = load_config(config_root() / f"{name}.toml")
+        assert cfg.orography_filter_half_degree == 0.0, name
+
+
+def _mesa_frame(nlat=181, nlon=360):
+    """The synthetic analysis on a 1 degree grid with a sharp-edged 3000 m
+    plateau (5 x 10 degrees at the equator) for terrain: a step far finer than
+    a T21 model resolves, the shape of the Andes against the Pacific."""
+    frame = _synthetic_frame(nlat=nlat, nlon=nlon)
+    lat = np.asarray(frame.latitude)[:, None] * np.ones((1, nlon))
+    lon = np.asarray(frame.longitude)[None, :] * np.ones((nlat, 1))
+    mesa = np.where((np.abs(lat) <= 5.0) & (np.abs(lon - 180.0) <= 2.5), 3000.0, 0.0)
+    frame.fields["terrain_height"].values[...] = mesa
+    frame.fields["surface_pressure"].values[...] = 101000.0 * np.exp(-mesa / 8000.0)
+    return frame, mesa
+
+
+def test_the_default_half_degree_takes_the_ringing_off_a_sharp_mountain(tmp_path):
+    """The analysis start's own terrain step at T21 on the 1 degree mesa:
+    far from the plateau (more than 30 degrees of great circle) the terrain
+    of a run that states default_orography_half_degree(21) is within a tenth
+    of the sharp cut's."""
+    from arwen_global.spectral.orography_filter import default_orography_half_degree
+
+    text = _analysis_text().replace("truncation = 3", "truncation = 21", 1)
+    assert "truncation = 21" in text
+    stated_off = text.replace("[initial]\n", f"[initial]\n{KEY} = 0.0\n", 1)
+    stated_default = text.replace(
+        "[initial]\n", f"[initial]\n{KEY} = {default_orography_half_degree(21)!r}\n", 1)
+    (tmp_path / "default.toml").write_text(stated_default, encoding="utf-8")
+    (tmp_path / "off.toml").write_text(stated_off, encoding="utf-8")
+    default_cfg = load_config(tmp_path / "default.toml")
+    off_cfg = load_config(tmp_path / "off.toml")
+    transform = build_transform(default_cfg)
+    frame, _mesa = _mesa_frame()
+    _s, phi_default, _p = analysis_initial_state(default_cfg, transform, frame=frame)
+    _s, phi_off, _p = analysis_initial_state(off_cfg, transform, frame=frame)
+    b = transform.backend
+    h_default = b.to_numpy(phi_default) / GRAVITY_M_S2
+    h_off = b.to_numpy(phi_off) / GRAVITY_M_S2
+    lat = np.deg2rad(np.asarray(transform.grid.latitude_deg))[:, None]
+    lon = np.deg2rad(np.asarray(transform.grid.longitude_deg))[None, :]
+    far = np.cos(lat) * np.cos(lon - np.pi) < math.cos(math.radians(30.0))
+    off_ring = float(np.max(np.abs(h_off[far])))
+    default_ring = float(np.max(np.abs(h_default[far])))
+    assert off_ring > 20.0
+    assert default_ring < 0.1 * off_ring
 
 
 def test_the_shipped_smoke_config_hash_does_not_see_the_field():
@@ -174,16 +252,16 @@ def test_the_shipped_smoke_config_hash_does_not_see_the_field():
 
 @pytest.mark.parametrize("value, parsed", [("2.0", 2.0), ("3", 3.0), ("0.5", 0.5)])
 def test_a_valid_half_degree_parses_and_joins_the_hash(tmp_path, value, parsed):
-    absent = _load(tmp_path, name="absent.toml")
+    off = _load(tmp_path, f"{KEY} = 0.0\n", name="off.toml")
     on = _load(tmp_path, f"{KEY} = {value}\n", name="on.toml")
     assert on.orography_filter_half_degree == parsed
     assert isinstance(on.orography_filter_half_degree, float)
     assert on.config_identity[KEY] == parsed
-    assert on.config_hash != absent.config_hash
+    assert on.config_hash != off.config_hash
     # Everything but the key is the unfiltered config's identity.
     rest = dict(on.config_identity)
     del rest[KEY]
-    assert rest == absent.config_identity
+    assert rest == off.config_identity
 
 
 def test_two_half_degrees_hash_apart(tmp_path):
@@ -228,8 +306,8 @@ def _unfiltered_phi_model(frame, transform):
         transform.inverse(transform.forward(phi_src)))
 
 
-def test_off_is_the_shipped_terrain_step_bit_for_bit(tmp_path):
-    cfg = _load(tmp_path)
+def test_off_is_the_unfiltered_terrain_step_bit_for_bit(tmp_path):
+    cfg = _load(tmp_path, f"{KEY} = 0.0\n")
     transform = build_transform(cfg)
     frame = _synthetic_frame(terrain_zonal_wavenumber=2)
     _state, phi_model, provenance = analysis_initial_state(cfg, transform, frame=frame)
@@ -241,7 +319,7 @@ def test_off_is_the_shipped_terrain_step_bit_for_bit(tmp_path):
 
 
 def test_on_filters_the_terrain_the_surface_pressure_moves_onto(tmp_path):
-    off_cfg = _load(tmp_path, name="off.toml")
+    off_cfg = _load(tmp_path, f"{KEY} = 0.0\n", name="off.toml")
     on_cfg = _load(tmp_path, f"{KEY} = 1.0\n", name="on.toml")
     transform = build_transform(on_cfg)
     frame = _synthetic_frame(terrain_zonal_wavenumber=2)

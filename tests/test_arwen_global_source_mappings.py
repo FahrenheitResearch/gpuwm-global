@@ -74,12 +74,28 @@ def _carried_names() -> tuple[str, ...]:
     return tuple(AUTHORITY_MAPPINGS)
 
 
+#: Mappings that are this package's own, not carried from the engine's
+#: table: `gdas-mesosphere` is the `gdas-global` row with GDAS's 0.01 to
+#: 0.7 hPa levels added, read by the 127-level days (docs/arwen-global-l127.md).
+PACKAGE_OWN_MAPPINGS = ("rw-wps-gdas-mesosphere-global-analysis-grib2.mapping.json",)
+
+
 def test_every_carried_mapping_is_in_the_package_and_in_the_recut() -> None:
     names = _carried_names()
     assert len(names) == 6
     on_disk = sorted(path.name for path in
                      PACKAGE_AUTHORITIES_DIR.glob("*.mapping.json"))
-    assert on_disk == sorted(names)
+    assert on_disk == sorted((*names, *PACKAGE_OWN_MAPPINGS))
+    assert not set(names) & set(PACKAGE_OWN_MAPPINGS)
+
+
+@pytest.mark.parametrize("name", PACKAGE_OWN_MAPPINGS)
+def test_a_package_own_mapping_is_valid_json_the_decoder_can_read(name) -> None:
+    document = json.loads(
+        (PACKAGE_AUTHORITIES_DIR / name).read_text(encoding="utf-8"))
+    assert document["schema"] == "rw-wps.mapping.v1"
+    assert document["format"] == "grib2"
+    assert "composition" not in document
 
 
 @pytest.mark.parametrize("name", _carried_names())

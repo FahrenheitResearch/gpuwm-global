@@ -142,6 +142,12 @@ DEFAULT_DIFFUSION_CLOSURE = "hyperdiffusion"
 DEFAULT_SPONGE_MEAN_DRAG_BASE_PA = 500.0
 
 
+#: [sponge] absorber_ramp values (dynamics.MoistHybridModel._top_sponge).
+SPONGE_ABSORBER_RAMPS = ("pressure", "log_pressure")
+#: [sponge] base_pa when the table names none, by absorber ramp.
+DEFAULT_SPONGE_BASE_PA = {"log_pressure": 500.0, "pressure": 5000.0}
+
+
 def default_sponge_mean_drag_base_pa(physics_mode: str) -> float:
     """The top drag's default base for a physics mode: on for the native
     forecast suite, off for the idealized cases (physics "none" and
@@ -321,6 +327,43 @@ VERTICAL_COORDINATES = {
     "jet_refined": HybridCoordinate.jet_refined,
     "ifs_class": HybridCoordinate.ifs_class,
 }
+#: [vertical] coordinate names that select a published level set
+#: (vertical.VERTICAL_LEVEL_TABLES): the A/B coefficients are read from
+#: the table as written, so nlev and p_top_pa come with them.
+from .vertical import VERTICAL_LEVEL_TABLES as _VERTICAL_LEVEL_TABLES  # noqa: E402
+
+VERTICAL_TABLE_COORDINATES = tuple(_VERTICAL_LEVEL_TABLES)
+
+#: The level count an analytic [vertical] layout is always admitted at.  It
+#: is the RRTMGP solver's 128-layer column (core.rrtmgp.MAX_RADIATION_LAYERS)
+#: less the 14 log-spaced cap layers a 100 Pa lid takes above the model;
+#: past it the admission is the radiation column itself.
+VERTICAL_ALWAYS_ADMITTED_NLEV = 114
+
+
+def _admit_radiation_column(nlev: int, p_top_pa: float, where: str) -> None:
+    """Refuse a level count the RRTMGP column cannot hold.
+
+    THE BREAKAGE: RRTMGP's CUDA solver holds at most 128 layers including
+    the air it adds above the model lid (core.rrtmgp
+    ``rrtmgp_above_model_layer_counts``: log-spaced cap layers under a top
+    below 2 hPa, none under a top at or above the 1.005 Pa coefficient
+    floor).  A run past that dies at its first radiation step; this says so
+    at parse time with the count that fits.  Counts up to
+    :data:`VERTICAL_ALWAYS_ADMITTED_NLEV` keep the old fixed cap and never
+    import the radiation module.
+    """
+    if nlev <= VERTICAL_ALWAYS_ADMITTED_NLEV:
+        return
+    from .core.rrtmgp import MAX_RADIATION_LAYERS, rrtmgp_above_model_layer_counts
+
+    cap = max(rrtmgp_above_model_layer_counts(float(p_top_pa)))
+    if nlev + cap > MAX_RADIATION_LAYERS:
+        raise ValueError(
+            f"{where}: {nlev} levels under a {p_top_pa:g} Pa top need "
+            f"{nlev + cap} RRTMGP layers ({cap} above the lid), past the "
+            f"solver's {MAX_RADIATION_LAYERS}; at most "
+            f"{MAX_RADIATION_LAYERS - cap} levels fit under this top")
 #: The level count a [vertical] table gets when it names a coordinate and
 #: no nlev: the count each layout was designed and graded at.
 VERTICAL_DEFAULT_NLEV = {
@@ -421,6 +464,14 @@ class ArwenGlobalConfig:
     # so it is dropped from config_identity and every archive written
     # under pressure_blend keeps its hash.
     vertical_coordinate: str = "surface_stretched"
+    # [sponge] absorber_ramp: how the eddy absorber's rate grows from its base
+    # to the lid (dynamics.MoistHybridModel.sponge_absorber_ramp).
+    # "log_pressure" (default since 0.5.0, a defect fix) ramps in ln p;
+    # "pressure", the ramp linear in pressure every archive before 0.5.0 was
+    # written under, stays selectable by name.  Joins the identity only when
+    # not "pressure", so a config naming "pressure" keeps its 0.4.0 hash and
+    # every config that names nothing moves to a new one.
+    sponge_absorber_ramp: str = "log_pressure"
     # [semi_implicit] scheme: "vertical_modes" (default: every vertical
     # gravity-wave mode implicit through the reference-state operator,
     # audit 2026-09-01 DN-1) or "external" (the barotropic proxy of the
@@ -547,6 +598,19 @@ class ArwenGlobalConfig:
     # slow: a streamed synthesis costs 37.7x a resident-table call at T383
     # and a streamed analysis 15,144x (MEASURED 2026-09-06).
     streaming: bool = False
+    # retain_legendre_bands: EXPERIMENTAL, off by default.  Hold every
+    # Legendre band's dense expansion on the card instead of rebuilding
+    # each band in one scratch buffer on every contraction
+    # (spectral.transform.BandedLegendreTable.retain_expansions).  The GEMMs
+    # read the same values in the same shapes, so it is absent from both
+    # identities at every value (the streaming precedent) and the fold
+    # check compared the forecast with it on and off byte for byte.  It
+    # costs about one dense table, (T+1)**2 x nlat elements, per resident
+    # table, three tables in a forecast: 2.55 GiB at T533 float32 by that
+    # arithmetic
+    # (sizing.legendre_runtime_bytes prices it, so the door plans it).
+    # cupy, one card and resident tables only (refused by name otherwise).
+    retain_legendre_bands: bool = False
     # device_allocator: which allocator the run spends its device bytes
     # through -- "default" (the shipped default) leaves CuPy's own memory
     # pool as the process found it, which MEASURED 2026-09-06 held the
@@ -724,13 +788,38 @@ class ArwenGlobalConfig:
     # degree 0 kept (spectral.orography_filter).  0, the default, is off
     # and leaves the identity, so every config hash written before the
     # key existed stays byte-identical; a filtered run carries it.
+    # spectral.orography_filter.default_orography_half_degree(truncation)
+    # is the value that takes the sharp cut's ringing off (0.5.0).
     orography_filter_half_degree: float = 0.0
+    # [initial] terrain_sampling (EXPERIMENTAL, analysis mode only): how the
+    # 0.25 degree analysis terrain reaches the transform.  "bilinear", the
+    # default, samples it at the Gaussian points (out of the identity);
+    # "area_mean" takes the cos-latitude mean of the source points in each
+    # Gaussian cell, which leaves out the sub-grid power a point sample
+    # aliases into the resolved spectrum (arwen_global.terrain_area_mean).
+    terrain_sampling: str = "bilinear"
+    # [initial] orography_filter_drag_variance (EXPERIMENTAL, analysis mode
+    # with an orographic drag): the terrain the model does not resolve,
+    # (cell area mean of the source terrain minus the model terrain)^2, is
+    # added in quadrature to the drag's sub-grid standard deviation VAR on
+    # the columns that carry statistics.  False, the default, is out of the
+    # identity.
+    orography_filter_drag_variance: bool = False
     # [stochastic] SPPT and SKEB for ensemble members (arwen_global.stochastic),
     # appended at the END with a default.  Off (the default) leaves the
     # identity, so every config hash written before the table existed stays
     # byte-identical; an enabled member carries its canonical settings,
     # member number and seed.
     stochastic: object = None
+    # [diffusion] top_base_pa / top_order / top_e_folding_time_s_at_truncation:
+    # the scale-selective top diffusion (spectral.diffusion.ExponentialHyperdiffusion,
+    # top_level_weights), appended at the END with defaults.  Base 0 (the
+    # default) is off and leaves the identity, so every config hash written
+    # before the keys existed stays byte-identical; a config that turns it on
+    # carries all three.
+    diffusion_top_base_pa: float = 0.0
+    diffusion_top_order: int = 0
+    diffusion_top_efold_s: float = 0.0
 
     @property
     def config_identity(self) -> dict[str, object]:
@@ -801,6 +890,11 @@ class ArwenGlobalConfig:
         if payload["diffusion_background_order"] == 0:
             del payload["diffusion_background_order"]
             del payload["diffusion_background_efold_s"]
+        # The top diffusion joins only when on.
+        if payload["diffusion_top_base_pa"] == 0.0:
+            del payload["diffusion_top_base_pa"]
+            del payload["diffusion_top_order"]
+            del payload["diffusion_top_efold_s"]
         # Same hash-stability contract: only a config that SETS the physics
         # repair gate override carries it in its identity, so every
         # pre-existing config hash (and every written checkpoint and
@@ -821,10 +915,18 @@ class ArwenGlobalConfig:
         # The orography filter joins only when on.
         if payload["orography_filter_half_degree"] == 0.0:
             del payload["orography_filter_half_degree"]
+        if payload["terrain_sampling"] == "bilinear":
+            del payload["terrain_sampling"]
+        if not payload["orography_filter_drag_variance"]:
+            del payload["orography_filter_drag_variance"]
         # The absorber's heat booking (on) leaves the identity as it was;
         # only a config that turns it off carries it.
         if payload["sponge_heat_booking"]:
             del payload["sponge_heat_booking"]
+        # The absorber's ramp joins only when it is not the pressure ramp
+        # every archive was written under.
+        if payload["sponge_absorber_ramp"] == "pressure":
+            del payload["sponge_absorber_ramp"]
         # The zonal-mean top drag at its default (on since 2026-11-06, the
         # same convention as the heat booking): only a config that moves it,
         # or turns it off with base 0, carries it.
@@ -848,6 +950,7 @@ class ArwenGlobalConfig:
         # this table existed stays byte-identical.
         del payload["synthesis_memo"]
         del payload["streaming"]
+        del payload["retain_legendre_bands"]
         del payload["device_allocator"]
         # The band count is a streaming granularity: the Legendre
         # contraction runs at K = N = nlat whatever it is, so it leaves
@@ -1175,17 +1278,43 @@ def load_config(path: str | Path) -> ArwenGlobalConfig:
         # pressure_blend stays selectable so archives hashed under it stay
         # readable; its nlev default is unchanged for the same reason.
         coordinate_name = str(vertical.get("coordinate", "surface_stretched")).lower()
-        if coordinate_name not in VERTICAL_COORDINATES:
-            raise ValueError(
-                "vertical.coordinate must be one of "
-                + ", ".join(repr(name) for name in VERTICAL_COORDINATES)
-            )
-        default_nlev = VERTICAL_DEFAULT_NLEV[coordinate_name]
-        nlev = _integer(vertical.get("nlev", default_nlev), "vertical.nlev")
-        p_top = _finite(vertical.get("p_top_pa", 100.0), "vertical.p_top_pa")
-        if not 2 <= nlev <= 114:
-            raise ValueError("vertical.nlev must lie in 2..114")
-        coordinate = VERTICAL_COORDINATES[coordinate_name](nlev, p_top)
+        if coordinate_name in VERTICAL_TABLE_COORDINATES:
+            # A published level set: its coefficients, level count and top
+            # are the table's.  A config may restate nlev / p_top_pa only
+            # at the table's own values, so it cannot claim a grid the run
+            # never builds.
+            coordinate = HybridCoordinate.from_table(coordinate_name)
+            if "nlev" in vertical and _integer(
+                    vertical["nlev"], "vertical.nlev") != coordinate.nlev:
+                raise ValueError(
+                    f"vertical.coordinate = {coordinate_name!r} is the published "
+                    f"{coordinate.nlev}-level set; vertical.nlev = "
+                    f"{vertical['nlev']} contradicts it (drop nlev or set it to "
+                    f"{coordinate.nlev})")
+            if "p_top_pa" in vertical and _finite(
+                    vertical["p_top_pa"], "vertical.p_top_pa") != float(
+                        coordinate.a_half_pa[0]):
+                raise ValueError(
+                    f"vertical.coordinate = {coordinate_name!r} has its top at "
+                    f"{float(coordinate.a_half_pa[0]):g} Pa; vertical.p_top_pa = "
+                    f"{vertical['p_top_pa']} contradicts it (drop p_top_pa)")
+            _admit_radiation_column(
+                coordinate.nlev, float(coordinate.a_half_pa[0]),
+                f"vertical.coordinate = {coordinate_name!r}")
+        else:
+            if coordinate_name not in VERTICAL_COORDINATES:
+                raise ValueError(
+                    "vertical.coordinate must be one of "
+                    + ", ".join(repr(name) for name in
+                                (*VERTICAL_COORDINATES, *VERTICAL_TABLE_COORDINATES))
+                )
+            default_nlev = VERTICAL_DEFAULT_NLEV[coordinate_name]
+            nlev = _integer(vertical.get("nlev", default_nlev), "vertical.nlev")
+            p_top = _finite(vertical.get("p_top_pa", 100.0), "vertical.p_top_pa")
+            if nlev < 2:
+                raise ValueError("vertical.nlev must be at least 2")
+            _admit_radiation_column(nlev, p_top, "vertical.nlev")
+            coordinate = VERTICAL_COORDINATES[coordinate_name](nlev, p_top)
 
     initial = _table(raw, "initial")
     initial_mode = str(initial.get("mode", "analytic")).lower()
@@ -1211,7 +1340,8 @@ def load_config(path: str | Path) -> ArwenGlobalConfig:
         _unknown(initial, {
             "mode", "analysis_grib", "analysis_mapping", "surface_water_kg_m2",
             "analysis_fill_grib", "analysis_fill_mapping", "analysis_snow_density",
-            "orography_filter_half_degree",
+            "orography_filter_half_degree", "terrain_sampling",
+            "orography_filter_drag_variance",
         }, "initial")
         analysis_snow_density = str(initial.get("analysis_snow_density", "analysis")).strip()
         if analysis_snow_density not in {"analysis", "wrf-floor"}:
@@ -1277,17 +1407,31 @@ def load_config(path: str | Path) -> ArwenGlobalConfig:
     if terrain < 0.0 or surface_water < 0.0:
         raise ValueError("terrain amplitude and surface water must be nonnegative")
     # The orography filter (experimental; only an analysis start reads it,
-    # the analytic modes refuse the key above).  0 is off; otherwise the
-    # half degree is a total wavenumber the truncation resolves.
-    orography_filter = _finite(
-        initial.get("orography_filter_half_degree", 0.0),
-        "initial.orography_filter_half_degree")
-    if orography_filter != 0.0 and not 0.0 < orography_filter <= truncation:
+    # the analytic modes refuse the key above).  0, or no line, is off; a
+    # stated value is a total wavenumber the truncation resolves.
+    # spectral.orography_filter.default_orography_half_degree gives the
+    # value that takes the ringing of the sharp cut off (a tenth of the
+    # amplitude left at the truncation); it is not applied unless stated.
+    if "orography_filter_half_degree" in initial:
+        orography_filter = _finite(
+            initial["orography_filter_half_degree"],
+            "initial.orography_filter_half_degree")
+        if orography_filter != 0.0 and not 0.0 < orography_filter <= truncation:
+            raise ValueError(
+                "initial.orography_filter_half_degree must be 0 (off) or lie in "
+                f"0 < n0 <= truncation ({truncation}); got {orography_filter!r}"
+            )
+        orography_filter = 0.0 if orography_filter == 0.0 else orography_filter
+    else:
+        orography_filter = 0.0
+    terrain_sampling = str(initial.get("terrain_sampling", "bilinear")).strip().lower()
+    if terrain_sampling not in {"bilinear", "area_mean"}:
         raise ValueError(
-            "initial.orography_filter_half_degree must be 0 (off) or lie in "
-            f"0 < n0 <= truncation ({truncation}); got {orography_filter!r}"
-        )
-    orography_filter = 0.0 if orography_filter == 0.0 else orography_filter
+            "initial.terrain_sampling must be 'bilinear' or 'area_mean'; got "
+            f"{terrain_sampling!r}")
+    drag_variance = initial.get("orography_filter_drag_variance", False)
+    if not isinstance(drag_variance, bool):
+        raise ValueError("initial.orography_filter_drag_variance must be true or false")
 
     physics = _table(raw, "physics")
     _unknown(physics, {"mode", "native_adapter_name", "native_adapter_options", "split"}, "physics")
@@ -1392,7 +1536,13 @@ def load_config(path: str | Path) -> ArwenGlobalConfig:
 
     sponge = _table(raw, "sponge")
     _unknown(sponge, {"base_pa", "lid_relaxation_time_s", "heat_booking",
-                      "mean_drag_base_pa", "mean_drag_time_s"}, "sponge")
+                      "mean_drag_base_pa", "mean_drag_time_s", "absorber_ramp"},
+             "sponge")
+    sponge_absorber_ramp = str(sponge.get("absorber_ramp", "log_pressure")).strip().lower()
+    if sponge_absorber_ramp not in SPONGE_ABSORBER_RAMPS:
+        raise ValueError(
+            "sponge.absorber_ramp must be one of "
+            + ", ".join(repr(name) for name in SPONGE_ABSORBER_RAMPS))
     sponge_mean_drag_base = _finite(
         sponge.get("mean_drag_base_pa",
                    default_sponge_mean_drag_base_pa(physics_mode)),
@@ -1407,7 +1557,13 @@ def load_config(path: str | Path) -> ArwenGlobalConfig:
             "drag factor amplify the zonal-mean wind")
     sponge_heat_booking = _boolean(
         sponge.get("heat_booking", True), "sponge.heat_booking")
-    sponge_base = _finite(sponge.get("base_pa", 5000.0), "sponge.base_pa")
+    # The base goes with the ramp: 5 hPa under the ln p ramp (the 0.5.0 default,
+    # MEASURED 2026-11-28 against bases of 50, 15, 10 and 5 hPa on the T255 day,
+    # dynamics.MoistHybridModel.sponge_absorber_ramp), 50 hPa under the pressure
+    # ramp, so a config naming "pressure" alone runs and hashes as in 0.4.0.
+    sponge_base = _finite(
+        sponge.get("base_pa", DEFAULT_SPONGE_BASE_PA[sponge_absorber_ramp]),
+        "sponge.base_pa")
     sponge_lid_tau = _finite(
         sponge.get("lid_relaxation_time_s", 900.0),
         "sponge.lid_relaxation_time_s",
@@ -1440,6 +1596,7 @@ def load_config(path: str | Path) -> ArwenGlobalConfig:
         "eddy_prandtl", "tail_degrees",
         "background_order", "background_e_folding_time_s_at_truncation",
         "background_fields",
+        "top_base_pa", "top_order", "top_e_folding_time_s_at_truncation",
     }, "diffusion")
     diff_enabled = _boolean(diffusion.get("enabled", True), "diffusion.enabled")
     diff_closure = str(diffusion.get("closure", DEFAULT_DIFFUSION_CLOSURE)).lower()
@@ -1540,6 +1697,32 @@ def load_config(path: str | Path) -> ArwenGlobalConfig:
         )
     if min(div_strength, p_strength, water_strength, moment_strength) < 0.0:
         raise ValueError("diffusion strengths must be nonnegative")
+    # The top diffusion: all three keys or none, under the hyperdiffusion.
+    top_keys = ("top_base_pa", "top_order", "top_e_folding_time_s_at_truncation")
+    present = [key for key in top_keys if key in diffusion]
+    if present and len(present) != len(top_keys):
+        raise ValueError(
+            "diffusion.top_base_pa, top_order and top_e_folding_time_s_at_truncation "
+            "go together: the top diffusion needs its base, its order and its "
+            "e-folding time at the truncation at the lid"
+        )
+    diff_top_base = _finite(diffusion.get("top_base_pa", 0.0), "diffusion.top_base_pa")
+    diff_top_order = _integer(diffusion.get("top_order", 0), "diffusion.top_order")
+    diff_top_efold = _finite(
+        diffusion.get("top_e_folding_time_s_at_truncation", 0.0),
+        "diffusion.top_e_folding_time_s_at_truncation",
+    )
+    if present:
+        if diff_closure != DEFAULT_DIFFUSION_CLOSURE:
+            raise ValueError(
+                "diffusion.top_base_pa belongs to the hyperdiffusion; the spectral "
+                "eddy viscosity sets its own drain at every degree"
+            )
+        if diff_top_base <= 0.0 or diff_top_order < 1 or diff_top_efold <= 0.0:
+            raise ValueError(
+                "diffusion.top_base_pa and top_e_folding_time_s_at_truncation must be "
+                "positive and top_order >= 1 (leave the three keys out for no top diffusion)"
+            )
 
     implicit = _table(raw, "semi_implicit")
     _unknown(implicit, {
@@ -1746,6 +1929,7 @@ def load_config(path: str | Path) -> ArwenGlobalConfig:
     memory = _table(raw, "memory")
     _unknown(memory, {
         "spectral_chunk", "synthesis_memo", "legendre_band", "streaming",
+        "retain_legendre_bands",
         "device_allocator", "latitude_bands", "host_spill",
         "cards", "card_exchange", "card_axis", "card_halo_rows",
         "card_transport", "card_agreement",
@@ -1767,6 +1951,20 @@ def load_config(path: str | Path) -> ArwenGlobalConfig:
     if legendre_band < 1:
         raise ValueError("memory.legendre_band must be >= 1")
     streaming = _boolean(memory.get("streaming", False), "memory.streaming")
+    retain_legendre_bands = _boolean(
+        memory.get("retain_legendre_bands", False), "memory.retain_legendre_bands")
+    if retain_legendre_bands and backend != "cupy":
+        raise ValueError(
+            "memory.retain_legendre_bands=true requires backend='cupy': under "
+            "numpy every order is its own BLAS call and there is no band "
+            "expansion for the switch to keep"
+        )
+    if retain_legendre_bands and streaming:
+        raise ValueError(
+            "memory.retain_legendre_bands=true cannot be combined with "
+            "memory.streaming=true: a streaming transform holds no table to "
+            "retain"
+        )
     device_allocator = str(
         memory.get("device_allocator", DEFAULT_DEVICE_ALLOCATOR)
     ).strip().lower()
@@ -1790,6 +1988,12 @@ def load_config(path: str | Path) -> ArwenGlobalConfig:
         raise ValueError(
             "memory.cards must be >= 1: a run with no card has nothing to "
             "run on, and one card is the shipped default"
+        )
+    if retain_legendre_bands and cards > 1:
+        raise ValueError(
+            "memory.retain_legendre_bands=true is one-card only: the per-rank "
+            "plan of a multi-card run does not price the retained bands, so a "
+            "rank could be admitted without the memory they take"
         )
     card_exchange = str(memory.get("card_exchange", DEFAULT_CARD_EXCHANGE)).strip().lower()
     if card_exchange == "partial":
@@ -1897,6 +2101,7 @@ def load_config(path: str | Path) -> ArwenGlobalConfig:
         sponge_heat_booking=sponge_heat_booking,
         sponge_mean_drag_base_pa=sponge_mean_drag_base,
         sponge_mean_drag_time_s=sponge_mean_drag_tau,
+        sponge_absorber_ramp=sponge_absorber_ramp,
         diffusion_enabled=diff_enabled,
         diffusion_order=diff_order, diffusion_efold_s=diff_efold,
         diffusion_preserve_degree=diff_preserve,
@@ -1938,6 +2143,7 @@ def load_config(path: str | Path) -> ArwenGlobalConfig:
         synthesis_memo=synthesis_memo,
         legendre_band=legendre_band,
         streaming=streaming,
+        retain_legendre_bands=retain_legendre_bands,
         device_allocator=device_allocator,
         latitude_bands=latitude_bands,
         host_spill=host_spill,
@@ -1956,12 +2162,17 @@ def load_config(path: str | Path) -> ArwenGlobalConfig:
         diffusion_background_order=diff_bg_order,
         diffusion_background_efold_s=diff_bg_efold,
         diffusion_background_fields=diff_bg_fields,
+        diffusion_top_base_pa=diff_top_base,
+        diffusion_top_order=diff_top_order,
+        diffusion_top_efold_s=diff_top_efold,
         **transforms,
         ocean=ocean,
         land=land,
         output=output_options,
         world=world,
         orography_filter_half_degree=orography_filter,
+        terrain_sampling=terrain_sampling,
+        orography_filter_drag_variance=drag_variance,
         stochastic=_stochastic_options(raw),
     )
 

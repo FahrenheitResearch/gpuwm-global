@@ -8,6 +8,7 @@ proxy must stay bit-identical to its era.
 from __future__ import annotations
 
 from arwen_global.configs_dir import config_root as _shipped_configs
+from conftest import as_0_4_0_absorber
 import dataclasses
 
 import numpy as np
@@ -231,7 +232,8 @@ def test_scheme_door_identity_and_refusals(tmp_path):
     assert "semi_implicit_scheme" in cfg.config_identity
     external = dataclasses.replace(cfg, semi_implicit_scheme="external")
     assert "semi_implicit_scheme" not in external.config_identity
-    assert external.config_hash == (
+    # Pinned before 0.5.0's top absorber (a defect fix): read with the old one.
+    assert as_0_4_0_absorber(external).config_hash == (
         "7cebe340c371837416aa3aa5fd488da8cc4d630823d5e81c131098b0ea61cdc5"
     )
     assert cfg.config_hash != external.config_hash

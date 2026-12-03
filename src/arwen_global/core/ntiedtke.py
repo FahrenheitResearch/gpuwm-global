@@ -258,6 +258,7 @@ class NtStages:
             from arwen_global.core.kernels import load_module
             fn = load_module("ntiedtke").get_function(kernel_name)
             fns[kernel_name] = fn
+        fn = _observe_launch("ntiedtke", kernel_name, fn)
         fn(self.geometry.grid, self.geometry.block, tuple(args) + self._tail())
         return self
 
@@ -1669,3 +1670,7 @@ def _nt_model_dt(cfg) -> float:
     from arwen_global.core.physics import _model_clock_dt
 
     return _model_clock_dt(cfg)
+
+
+# The launch-observer slot (empty by default); see arwen_global.core.launch_observer.
+from .launch_observer import observe as _observe_launch  # noqa: E402

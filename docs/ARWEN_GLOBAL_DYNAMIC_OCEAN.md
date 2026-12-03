@@ -17,7 +17,7 @@ This page states what was measured.  Where a gate failed it says so.
 |---|---|
 | grid | 360 x 209 x 50: 1 deg in longitude; 1/3 deg in latitude within 10 deg of the equator, a geometric ramp to 1 deg at 30 deg, 1 deg poleward; 78S to 65N |
 | levels | 22 of 10 m to 220 m, tanh-stretched to 5500 m; partial bottom cells |
-| sea floor | ETOPO 2022 60 s (bed for depth, surface elevation so ice shelves are land); one connected ocean flood-filled from the equatorial Pacific; Caspian and Black Sea left to the slab; hand-opened straits: Gibraltar, Bab-el-Mandeb, Hormuz, Lombok, Ombai, Timor, Makassar, Florida, Gulf of California |
+| sea floor | ETOPO 2022 60 s (bed for depth, surface elevation so ice shelves are land); one connected ocean flood-filled from the equatorial Pacific; Caspian and Black Sea left to the slab; hand-opened straits: Gibraltar, Bab-el-Mandeb, Hormuz, Lombok, Ombai, Timor, Makassar, Florida, Gulf of California; below 2,000 m no cell is one cell wide in either direction (such a cell ends one level up: 4,854 cells in 3,858 columns, 0.4 % of the volume) |
 | step | 3600 s (the coupling interval), 36 barotropic substeps |
 | north of 65N, closed seas | the slab ocean and its thermodynamic ice, exactly as `mode = "slab"`; a 60-65N sponge toward WOA23 stands in for the Nordic Seas |
 | fresh water | virtual salt flux (P - E on open water, brine from ice growth), global mean removed; SSS restoring to WOA23 at 50 m / 300 days; rivers: the land's runoff goes, mass for mass, to the nearest ocean column at once (no delay, no river network) |
@@ -51,9 +51,54 @@ gpuwm-global ocean init-from-state --grid ocean-grid-v1.npz --base-init ocean-in
 `build-init` reads NOAA GODAS pentads (`https://ftp.cpc.ncep.noaa.gov/godas/pentad/YYYY/godas.P.YYYYMMDD.grb`,
 no login) and the WOA23 1991-2020 monthly and annual temperature and salinity
 (NCEI).  GODAS's depth-mean velocity is dropped: kept, it drained the Amazon
-shelf in two days on this grid's sea floor.  The ocean-only `run` spins the
+shelf in two days on this grid's sea floor.
+
+The start's temperature and salinity take each source's own water only:
+GODAS where it has water at a cell's depth; else GODAS's water at that depth
+carried through the model's own water (never across land), unless it would
+lie lighter under the cell above; else the cell above plus WOA23 annual's
+change with depth (below GODAS's deepest level, 4,478 m, and in basins
+closed at that depth).  WOA23's temperature is in-situ and is taken to
+potential temperature (UNESCO 1983); the sponge rows' WOA23 targets too.
+Until 0.5.0 each GODAS level was creep-filled across land and WOA23's
+in-situ temperature took over below 4,478 m (Fixed in 0.5.0, below).  The ocean-only `run` spins the
 model's own barotropic flow up under the GODAS pentad fluxes; its state is
 the coupled run's start.
+
+The 2-D fields (the ocean-only run's GODAS forcing, the start's sea level,
+the WOA23 surface-salinity targets) are taken from the source's sea only as
+well: a cell takes its source sea points' mean where they carry half its
+interpolation weight, and the model's other sea cells take it through the
+model's own water (on both grids; `init.sea_to_points`).  Until 0.5.0 they
+were creep-filled over the source's land, so a sea GODAS holds as land took
+the values beyond its coast.  Each field takes its own sea points (GODAS's stress has fewer than
+its heat flux).  Scope: on the 1 degree ocean-only run this costs 60S-60N
+SST rmse 0.839 -> 0.843 K at day 15 (from GODAS 2026-10-20), all of it in
+the 1,281 map cells that moved (1.258 -> 1.324 K), mostly the western Java
+Sea (+0.66 -> +1.37 K against OISST), because GODAS's own Java Sea flux
+carries GODAS's relaxation of its too-cold Java Sea; that run is not
+restored by default (its SST is a forecast), and `--sst-restore-days 5`
+(GODAS's own rate on the 10 m top level) removes it (the western Java Sea
+-0.32 K at day 15), labelled "restored to observed SST at 5 days: not a
+forecast score".
+
+### A restored run's SST is not a forecast score
+
+With `--sst-restore-days D` (on by default on a tripolar grid, below) the
+ocean-only run pulls its top level toward GODAS's SST, an analysis of the
+observed SST, so its SST error against OISST is not a forecast score.  The
+run says so wherever it reports SST: each row of `rows.jsonl` carries
+`sst_note` ("restored to observed SST at D days: not a forecast score"),
+the log says it at the start and each day, and the SST map's title carries
+it.  What such a run is judged by: the currents, temperature and salinity
+below the top level, the ice, and the heat the restoring supplies: each
+day's row carries its area mean (`sst_restoring_flux_mean_w_m2`, W m-2 into
+the sea) and its largest magnitude and where
+(`sst_restoring_flux_max_abs_w_m2`, `sst_restoring_flux_max_where`), and
+`--maps` draws its day mean (`RESTOREFLUX` in `maps-dayNNN.nc`).  A large
+restoring flux marks where the forcing's own flux is wrong.  A coupled run
+never restores: `[ocean] dynamic_sst_restoring_days` is refused by name on
+either grid kind.
 
 ## Measured
 
@@ -178,6 +223,75 @@ with the dynamic ocean.
 - A free coupled ocean inherits the atmosphere's surface-flux bias (8-14
   W m-2 less into open water in long runs, measured with the slab).
 
+## Fixed in 0.5.0
+
+- **The start's deep water, and one-cell-wide deep channels.**  From a
+  GODAS start the stage-1 ocean ran 2.5 to 4 m/s near the floor of deep
+  basins within two days: 3.95 m/s at 5,326 m in the Celebes Sea (ocean
+  alone, 2026-10-29, hour 30), 3.02 m/s at 4,979 m in the Banda Sea
+  (coupled T127, day 2), 1.86 m/s at 5,326 m in the Cayman Trench (day 4),
+  and 3,227 cells below 3,000 m over 0.5 m/s on day 3.  Two causes, each
+  measured and fixed (on by default; rebuild the grid and the start):
+  1. *The start* stacked two sources at a fixed depth.  Each GODAS level
+     was creep-filled across land, and below 4,478 m WOA23's `t_an`, which
+     is in-situ temperature, was taken as potential (0.47 K too warm at
+     4,633 m).  In basins whose GODAS deep water is the open ocean's (GODAS
+     has no sills there: the Celebes Sea 0.76 C at 3,483 m against WOA23's
+     3.29 C potential) the trench columns held 0.76-2.09 C over 3.2-4.3 C at
+     4,461 m; 20,205 cells below 2,000 m sat on water lighter than
+     themselves.  The start now takes each source's own water only (rule
+     above); 15 such cells remain, all from GODAS itself.  A uniform
+     stratification at rest over the grid was checked first and is not the
+     cause: on levels, the pressure gradient is 6e-32 m/s2 and 3e-4 m/s after
+     two days; at each partial cell's own depth, 9.8e-7 m/s2 at worst and
+     0.065 m/s after two days.
+  2. *The grid* kept deep channels one cell wide (cell means of ETOPO 60 s,
+     no smoothing).  On a C grid such a channel's single face meets no face
+     of the other direction, so it carries no Coriolis force and any
+     along-channel pressure gradient accelerates it: in the Hjort Trench
+     (58S 157.5E) the Antarctic Circumpolar Current's deep pressure gradient
+     (2.4e-5 m/s2 against 1.8e-5 from the free surface) ran 0.6 m/s at
+     4,289 m in a day and 1.5 m/s by day 15, with the start fixed.  Below
+     2,000 m every cell now keeps a wet neighbour at its level both east-west
+     and north-south.  Neither advection, KPP, GM nor the viscosity changed
+     that current by more than 0.04 m/s (each switched off for a day).
+
+  3. *Bottom slivers.*  With the start and grid fixed, the fastest deep
+     current left was 0.49-0.55 m/s from day 3 to day 15 at 3,278 m in
+     Drake Passage (55.5S 304.5E, ocean alone from 2026-10-19 and coupled
+     from 2026-10-29), westward along the foot of the North Scotia Ridge
+     under an eastward Antarctic Circumpolar Current.  It sat on one bottom
+     U face 66 m thick (the partial cell of a 330 m level next to a full
+     cell), with the face above at 0.16 m/s and its neighbours under
+     0.25 m/s; below 2,000 m every face over 0.3 m/s was a face thinner
+     than half its level (they are 6 % of the deep faces).  Neither the
+     pressure gradient (-2.10e-5 m/s2 on the sliver, -2.03e-5 above it),
+     momentum advection (off: 0.57 m/s), the start, nor a gap in the floor
+     (the grid's depths there are ETOPO's cell means within 50 m; the
+     channel is seven cells wide at that level) was the cause.  Such a sliver
+     is inside the bottom boundary layer, but the interior viscosity
+     (1e-4 m2/s) couples it to the water above in years; on a step of the
+     floor no face of the other direction meets it, so it runs along the
+     step until its own drag stops it.  Deep current meters 50 m above the
+     floor in Drake Passage (cDrake, 2007-2011) give record means of at
+     most about 0.15 m/s, with eddy events to 0.6-0.7 m/s lasting weeks
+     (Chereskin et al. 2009, GRL 36, L23602; Chereskin, Donohue and Watts
+     2012, Oceanography 25(3)).  A bottom face thinner than half its level
+     now moves with the face above it (viscosity at the interface between
+     them coupling the pair at 1/dt; `bottom_sliver_frac`, 0 restores the
+     old behaviour).  Ocean alone, 15 days from 2026-10-19: the fastest
+     current below 3,000 m 0.54 -> 0.27 m/s, deep faces over 0.3 m/s 4 -> 0,
+     the slivers' 99th-percentile speed 0.10 -> 0.065 m/s (full faces
+     0.060); books closed to 4e-16.  The 0.85 m/s day-3 transient of the
+     coupled run on the Adelie slope (63.5S 143.5E, 3,948 m) sat on a sliver
+     of the same kind (98 m of a 340 m level, a step to the south).
+
+  A grid or start built by 0.4.0 or earlier is refused by name when it is
+  loaded (a real grid whose provenance names no `channels_shoaled_below_m`,
+  a GODAS start whose provenance, or whose base start's, names no
+  `temperature_salinity`); the message gives the `ocean build-grid` and
+  `ocean build-init` commands that rebuild them.
+
 ## Fixed in 0.2.4
 
 - **The stress the ocean receives is the stress the atmosphere loses.** The
@@ -246,3 +360,204 @@ not solved:
   shipped it (radiation every 2100 s, no drag) fit the 16 GB RTX 5070 Ti at
   a card peak of 14,990 of 16,303 MiB.  0.2.3's and 0.2.4's T383 days were
   not measured with the dynamic ocean.
+
+## The GFSv17-class configuration (opt-in, experimental, off by default)
+
+A 1/4 degree x 75 level tripolar grid (1440 x 1080 x 75, Murray 1996
+conformal bipolar cap north of 65N, poles on land at 65N 80E and 65N 260E,
+78S to 90N, a 2 m top level), a 5-category, 4-layer sea ice with C-grid mEVP
+dynamics (120 subcycles, a CUDA kernel on the card), stage-2 mixing
+(Langmuir enhancement after Van Roekel et al. 2012, internal-tide mixing
+after St. Laurent et al. 2002, LMD94 double diffusion) and biharmonic
+Smagorinsky viscosity (Griffies and Hallberg 2000).  Each piece is written
+from the papers it names; none is transcribed from MOM6, CICE, Icepack or
+CVMix.  With none of it asked for, every run is the stage-1 one byte for
+byte (below).
+
+### Running it (ocean-only)
+
+```
+gpuwm-global ocean build-grid --kind tripolar_025 --etopo-bed ETOPO_2022_v1_60s_N90W180_bed.nc --etopo-surface ETOPO_2022_v1_60s_N90W180_surface.nc --out ocean-grid-tripolar025.npz
+gpuwm-global ocean build-init --grid ocean-grid-tripolar025.npz --valid 2026102900 --godas-dir godas --woa-dir woa23 --out ocean-init-tripolar025-2026102900.npz
+gpuwm-global ocean run --grid ocean-grid-tripolar025.npz --init ocean-init-tripolar025-2026102900.npz --godas-dir godas --start 2026102900 --days 5 --preset gfsv17 --sea-ice mevp_5cat --ice-start oisst-avhrr-v02r01.20261029.nc --maps --out gfsv17-run
+```
+
+- `build-grid --kind tripolar_025` takes 18 to 38 s and 9 GB of host
+  memory; the grid has 1,005,984 wet columns and 57,033,241 wet cells
+  (57,160,259 before 0.5.0 shoaled its one-cell-wide deep channels).
+- `build-init` on this grid: temperature and salinity from GODAS's water
+  where it has rows (74.5S to 64.5N), by the stage-1 start's rule; WOA23's
+  month beyond them (the Arctic), WOA23 annual below it; sea level from
+  GODAS carried on from its edge rows; the velocity at rest.  About 2 min
+  and 14 GB of host memory on a shared 24-core host (6.5 to 7.7 min and
+  18 GB with the fill over whole levels, on the same host and day, for the
+  same bytes).
+- `run --preset gfsv17`: 900 s step, the barotropic substeps from the grid
+  at that step (58), stage-2 mixing, biharmonic C4 = 0.06 with a 1e9 m4 s-1
+  floor, Laplacian floor 50 m2 s-1, no GM, no sponge.  The forcing is
+  GODAS's (THFLX, the stress rotated onto the grid's axes, SLTFL) and is 0
+  north of 64.5N and south of 74.5S, where GODAS has no rows.  It is read
+  from GODAS's sea only: the cells GODAS holds as land (its shelves and
+  shallow seas, 18,616 wet cells of this grid inside its rows: the Sunda
+  Shelf and Java Sea, the Bering and Okhotsk shelves, the Gulf of
+  Carpentaria, Hudson Bay, the Bohai, the Persian Gulf, the Baltic) take
+  it through the model's own water, as the start does.
+- On a tripolar grid the top level is restored toward the pentads' own SST
+  by default at GODAS's own rate (its 10 m top level over 5 days, a 2 m/day
+  piston: 1 day on the 2 m level, about 95 W m-2 K-1).  THFLX is NCEP R2's
+  flux plus that relaxation; without it the flux is fixed and all of it
+  enters the 2 m level, and where the wind is weak KPP's stable boundary
+  layer stays inside that level, so it heated at about the flux over 2 m
+  of water (32.39 to 38.10 C in 9 days at 0.4N 169E before 0.5.0).
+  `--sst-restore-days D` sets another time, `0` turns it off.  Where
+  GODAS has no SST (north of 64.5N, south of 74.5S, and the White Sea,
+  whose water meets GODAS's only beyond its rows) a cell is not restored.
+- `--sea-ice mevp_5cat --ice-start OISST_FILE`: the ice starts from that
+  OISST day's concentration, 1.5 m thick north of the equator and 1.0 m
+  south, no snow.  In this ocean-only run its air is the sea-ice module's
+  stand-in (-10 C, 220 W m-2 longwave, no shortwave: GODAS carries no air
+  temperature or longwave) and its stress GODAS's; the run's `run.json`
+  says so.  Its thermodynamics is therefore not a forecast here.
+- `--maps`: SST, surface and deep (below 500 m) current speed, sea level,
+  ice concentration and thickness, drawn by gpuwm's Rust renderer through
+  its CF door on a 1/4 degree latitude-longitude grid, at day 0 and at each
+  checkpoint.
+- Rows (`rows.jsonl`, once a model day) add the fastest current at any
+  depth and below 500 m with where it is, the ice extent, area and mean
+  thickness by hemisphere and the ice books, and the step time and the
+  card memory pool's peak.
+
+The card: the drop that brought this configuration measured 38.9 GiB on a
+96 GB card for the coupled ocean and ice step at this shape, and a 15-day
+run with the ice held a 41.21 GiB pool on a larger card.  Without the ice
+it runs on a 32 GB sm_120 card: 10 days from GODAS 2026-10-20 (`ocean run
+--preset gfsv17 --maps`, 2026-11-29) held a pool of 29.93 GiB at a median
+2.01 s a 900 s step (233 to 263 s a model day with the daily maps).  On a
+card a tripolar step parks KPP's diffusivities and non-local profile, the
+new thicknesses and the implicit vertical transport in pinned host memory
+through the stages that do not read them, the ocean-only driver gives the
+old state up to the step (`step(consume=True)`), and the row blocks of the
+column work are written into the whole arrays as they finish; the same
+bytes (tests), a peak of 31.2 against 36.6 float64 3-D arrays.
+`ARWEN_OCEAN_SPILL_MIX=0` keeps the parked arrays on the card.
+
+### In a coupled run
+
+`[ocean] mode = "dynamic"` takes `dynamic_grid_kind = "tripolar_025"` (the
+grid file must be a tripolar one; a mismatch is refused),
+`dynamic_mixing_stage2 = true` and `dynamic_visc_biharmonic = C4`.  On a
+tripolar grid the ocean takes the GFSv17-class configuration (900 s, its
+mixing and viscosity; `dynamic_visc_biharmonic` still sets C4) and couples
+every 900 s, so the atmosphere's step must divide 900 s.
+`dynamic_sea_ice = "mevp_5cat"` is refused in a coupled run: the atmosphere
+keeps its own thermodynamic ice and fluxes while the ocean would see the
+mEVP ice forced by the stand-in air, so the two would not share one ice or
+one energy budget.
+
+### The barotropic substeps on a card
+
+On a card, a tripolar grid's split-explicit barotropic substeps run as four
+fused FP64 kernels (`ocean_dyn/barotropic_cuda.py`: the free surface, U, V
+and the north-fold projection of V) in place of the array loop in
+`OceanModel.step`.  They give the loop's bits: the same substep order, each
+multiply, add, subtract and divide as its round-to-nearest intrinsic in the
+loop's order (gpuwm's fast numerics drops `--fmad=false` at its compile
+boundary, so the option alone does not hold the bits), the fold's sign flip
+and the masked faces' signed zeros.  The 1 degree grid, numpy, and any
+layout the kernels do not take (a non-float64 array, a mask that is not
+boolean) run the loop.  `ARWEN_OCEAN_BAROTROPIC_CUDA=0` runs the loop, the
+referee the kernels are held to
+(`tests/test_arwen_global_ocean_barotropic_cuda.py`).
+
+Measured on 2026-11-29 on a 32 GB sm_120 card, on the grid and start above
+(1440 x 1080, 57 substeps of a 900 s step, the start's sea level, two
+chained steps): U, V and their substep sums are the loop's bytes in fast and
+in strict numerics.  The 57 substeps take 8.0 to 8.1 ms (median of 20)
+against 45 to 66 ms for the loop, whose time is mostly the host launching
+its small array operations.  The whole step at this shape ran out of that
+card (32,606,813,696 bytes held when it asked for 933,120,000 more), so its
+time is not measured here.
+
+### Measured at the fold (2026-11-27)
+
+On a 32 GB sm_120 card shared with another lease, and its host's CPU, 2026-11-27. Every number was read in
+a run's own output.
+
+- **Off is byte-identical.** The stage-1 1 degree ocean-only run from the real GODAS start of 2026-11-01,
+  2 days on the card, the 0.5.0 candidate and this code in separate processes: 30 state arrays at 2
+  checkpoints, 0 differ; the daily rows and `run.json` equal. The same start, 6 steps on the CPU at the
+  final code: 15 arrays, 0 differ. The drop's own regression gate: 0 arrays differ on the CPU and the card,
+  the parameter and option identities unchanged.
+- **The grid at its shape** (`build-grid --kind tripolar_025`, bed and surface): 18 s, 9 GB of host memory;
+  1,005,984 wet columns, 57,160,259 wet cells, the largest cosine between grid lines 1.96e-6, both
+  coordinate poles on land.
+- **The start** (`build-init` on that grid, valid 2026-10-29 00Z): 95 s, 13.6 GB of host memory; no NaN;
+  sea level continuous across GODAS's edge rows and across the north fold (9 mm).
+- **The drop's gates 1b, 2 and 3 on the card** (idealized grids): pass; cross-pole heat and salt closed to
+  2e-15; the CUDA mEVP kernel against the array path 1.7e-16 m/s; the coupled ice-ocean energy closed
+  to 1.3e-15.
+- **1 degree real start (2026-10-29), 5 days, stage-2 mixing and biharmonic viscosity on**, against stage
+  1: heat, salt and volume books within 4e-16 every day; the mixed layer 2.3 m deeper on day 5 (35.3
+  against 32.9 m); the fastest current within 0.3 m/s of stage 1's every day.
+- **The mEVP ice alone on the 1/4 degree grid, 5 days** (OISST 2026-10-29 ice, 1.5 m north and 1.0 m
+  south; GODAS stress; the start's top ocean held; the stand-in air): finite every day; energy and volume
+  books closed to 1e-16; ice speed at most 0.38 m/s. Extent north 7.57 to 7.55 million km2, south 18.76 to
+  18.21; mean thickness north 1.50 to 1.51 m, south 1.00 to 0.89 m, the thickest south 3.99 m (ridged).
+  Card memory pool 7.0 GiB with the 2-D grid only (9.5 GiB when the ice takes the whole 3-D grid). Step
+  176 to 389 ms with 120 subcycles, on a card another lease was using: not a timing. In the day-5 maps,
+  streaks along 74.5S where GODAS's stress stops, and a thin curved line in the Canada Basin; neither is
+  in the start.
+- **The whole configuration at its shape was not run.** It does not fit a 32 GB card (the drop measured
+  38.9 GiB on a 96 GB card). Two steps through `run --preset gfsv17 --sea-ice mevp_5cat` on the CPU were
+  stopped by the kernel at 62.9 GB resident after 53 minutes, inside the first step.
+
+### The north rows and the ice's books (0.5.0, measured 2026-11-29)
+
+- **A tripolar grid takes the GFSv17-class configuration on every door.** The stage-1 configuration
+  (3600 s, GM 800 m2/s, the 1 degree grid's viscosities) blew up the 1/4 degree grid's bipolar cap from
+  GODAS 2026-10-20 00Z: 264.5 C at hour 3 north of Greenland (85.6N 39.5W, a 6.3 km cell), 1.1e7 C and
+  20,857 cells outside -3 to 40 C at hour 6, non-finite by hour 9 (a 32 GB sm_120 card, CuPy managed
+  memory). At 3600 s, 34,056 cap columns have a first-baroclinic wave Courant number over 1 (from the
+  start's own stratification); at 900 s the largest is 0.34. `ocean run` therefore takes `--preset gfsv17`
+  by default on a tripolar grid and refuses `--preset stage1` there; the coupled door's
+  `dynamic_grid_kind = "tripolar_025"` takes the GFSv17-class parameters, the grid's barotropic substeps
+  for 900 s, and couples every 900 s, so the atmosphere's step must divide 900 s (the shipped 300 s
+  semi-Lagrangian step does; a 40 s Eulerian step is refused at the first coupling).
+- **The fold, against geometry.** On the 1/4 degree grid and on a 1 degree tripolar grid from the same
+  program (`build_tripolar_grid(nx=360, ny_south=13, ny_merc=131, ny_bipolar=66, nlev=20)`: 360 x 210 x
+  20, join row 144), every fold partner the ocean and the ice use (T, U, V and Q points) is the physical
+  neighbour across the fold, and a geographic vector's two grid components flip sign across it to within
+  the field's own one-row change. The nearest wet cells to the two coordinate poles are 297 and 309 km
+  away on the 1/4 degree grid; the thinnest there are 1.7 km by 10.7 km.
+- **Air stress over the Arctic** (the ocean-only forcing has none north of 64.5N): with a uniform
+  cross-pole stress added north of 60N, the 1 degree grid's ocean and ice (the ocean-only driver's
+  coupling) kept the bipolar cap between -1.9 and 10.0 C for 15 days at 0.15 N/m2 (900 and 1,800 s steps,
+  across and along the fold) and at 0.40 N/m2 (1,800 s), on a 24 GB sm_89 card; the ice velocity is as
+  continuous across the fold as between ordinary rows. The ice alone on the 1/4 degree grid under
+  0.15 N/m2 for 15 days, across and along the fold, on a 16 GB sm_120 card: finite, fastest ice
+  0.95 m/s, books within 4e-16,
+  0.43 s a step, pool 8.8 GiB.
+- **The ice's books under a converging cover** were fixed in 0.5.0 (CHANGELOG, Fixed): at 0.40 N/m2 they
+  drifted to -1.3e-5 (volume) and +1.2e-5 (energy) before, and stay within 3.4e-16 after.
+
+### Limits
+
+- With the ice the whole configuration needs about 41 GiB of card; it has
+  run whole here without the ice (above).
+- The tripolar grid is this package's own grid program (a 5 x 5 sample of
+  ETOPO per cell, the stage-1 strait list plus six Arctic straits opened at
+  one cell, the ocean connected to the equatorial Pacific kept): cut-off
+  seas are dropped (the Black Sea), straits are whole cells wide, and no
+  sill-keeping smoothing is done.
+- The mEVP ice in an ocean-only run has a stand-in air; in a coupled run it
+  is refused (above).
+- Beyond GODAS's rows (the Arctic, south of 74.5S) the start's sea level is
+  a fill from GODAS's edge, not an analysis, and the ocean-only forcing is 0.
+- The tripolar grid and start take the 0.5.0 rules of "Fixed in 0.5.0"
+  (127,018 deep channel cells shoaled; the start's cells on water more than
+  0.01 kg/m3 lighter below 2,000 m: 1,411 of 57 million, against 263,633
+  from the 0.4.0 rule on the same grid and day).  The fill through the
+  model's own water runs level by level; it visits only the cells next to the
+  water filled in the pass before, so the start takes about 2 min and 14 GB
+  of host memory; the largest single part left is compressing the file
+  (about 30 s).

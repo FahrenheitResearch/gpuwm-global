@@ -586,6 +586,24 @@ def _refuse_another_worlds_checkpoint(world, metadata, checkpoint) -> None:
             "the wrong world's name, so it is not written")
 
 
+def _ocean_tape_attrs(ocean_fields) -> dict:
+    """The units and descriptions for the ocean planes on a tape: the slab's,
+    the dynamic ocean's over them when it wrote planes the slab has not, or
+    the coupled ocean's ([ocean] mode = "coupled_ocean"; ICETHICK is its
+    alone) over the slab's."""
+    from .ocean_coupler import TAPE_FIELD_ATTRS
+
+    if "ICETHICK" in ocean_fields:
+        from .ocean_coupled.coupler import TAPE_FIELD_ATTRS as COUPLED_ATTRS
+
+        return {**TAPE_FIELD_ATTRS, **COUPLED_ATTRS}
+    if any(name not in TAPE_FIELD_ATTRS for name in ocean_fields):
+        from .ocean_dyn.coupler import TAPE_FIELD_ATTRS as DYNAMIC_ATTRS
+
+        return {**TAPE_FIELD_ATTRS, **DYNAMIC_ATTRS}
+    return TAPE_FIELD_ATTRS
+
+
 def _state_variable_attributes(writer, ocean_fields=()) -> None:
     """Put :data:`TAPE_VARIABLE_ATTRS` on the tape's variables.
 
@@ -601,13 +619,7 @@ def _state_variable_attributes(writer, ocean_fields=()) -> None:
     """
     if not isinstance(writer, _ENGINE_TAPE_WRITER):
         return
-    from .ocean_coupler import TAPE_FIELD_ATTRS
-
-    attrs = TAPE_FIELD_ATTRS
-    if any(name not in TAPE_FIELD_ATTRS for name in ocean_fields):
-        from .ocean_dyn.coupler import TAPE_FIELD_ATTRS as DYNAMIC_ATTRS
-
-        attrs = {**TAPE_FIELD_ATTRS, **DYNAMIC_ATTRS}
+    attrs = _ocean_tape_attrs(ocean_fields)
     stated = {**TAPE_VARIABLE_ATTRS,
               **{name: attrs[name] for name in ocean_fields}}
     for name, attrs in stated.items():
@@ -1434,6 +1446,13 @@ def _slab_ocean_planes(bundle, regrid) -> dict[str, np.ndarray]:
         from .ocean_dyn.coupler import tape_fields as dynamic_tape_fields
 
         fields.update(dynamic_tape_fields(bundle.physics_state.arrays))
+    if any(name.startswith("ocean_coupled_tape_") for name in bundle.physics_state.arrays):
+        from .ocean_coupled.coupler import tape_fields as coupled_tape_fields
+
+        surface = bundle.surface
+        fields.update(coupled_tape_fields(bundle.physics_state.arrays, surface.temperature_k,
+                                          getattr(surface, "sea_ice_fraction", None),
+                                          getattr(surface, "sea_ice_thickness_m", None)))
     return {name: regrid(value).astype(np.float32) for name, value in fields.items()}
 
 

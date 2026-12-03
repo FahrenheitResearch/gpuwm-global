@@ -20,7 +20,8 @@ Step order, one ocean step of ``dt`` (3600 s):
    steps); Laplacian viscosity (max of Munk, Smagorinsky and a floor,
    anisotropic within 10 deg of the equator) forward in time; implicit
    vertical viscosity with the surface stress, ice-ocean drag and
-   quadratic bottom drag.
+   quadratic bottom drag, a bottom face thinner than half its level
+   coupled to the face above (``bottom_sliver_frac``).
 4. barotropic substeps (forward-backward, eta first, alternating Coriolis
    order, a 0.2 forward extrapolation of the new eta in the pressure
    gradient for damping); the free surface steps with the mean of the
@@ -32,11 +33,19 @@ Step order, one ocean step of ``dt`` (3600 s):
    diffusion 200 m2 s-1, surface heat and salt with two-band shortwave
    (Jerlov IB: R 0.67, 1.0 m, 17 m) and KPP's non-local flux, implicit
    vertical diffusion, the northern sponge, SSS restoring, frazil.
+
+Opt-in upgrades (experimental, all off by default; with them off every
+operation, dtype and order of evaluation is the stage-1 one): the tripolar
+north fold (Murray 1996) when the grid is a ``TripolarOceanGrid``,
+``mixing_stage2`` (kpp.py), ``visc_biharmonic`` (Griffies and Hallberg
+2000 biharmonic Smagorinsky viscosity) and ``sea_ice = "mevp_5cat"``
+(sea_ice_mevp.py).
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field, asdict
 import math
+import os
 
 import numpy as np
 
@@ -44,6 +53,16 @@ from . import eos
 from .column import by_rows, implicit_diffusion, thomas
 from .grid import CP0, GRAVITY, RHO0
 from .kpp import kpp as kpp_scheme
+from .tripolar import (
+    nj2_t as tp_nj2_t,
+    nj_t as tp_nj_t,
+    nj_u_scalar as tp_nj_us,
+    nj_u_vec as tp_nj_uv,
+    nj_v_scalar as tp_nj_vs,
+    project_q_fold as tp_proj_q,
+    project_v_fold as tp_proj_v,
+    u_fold_indices,
+)
 
 #: Prognostic arrays and their dtypes.
 STATE_DTYPES = {
@@ -100,9 +119,29 @@ class OceanParams:
     surface_fluxes: bool = True
     sponge: bool = True
     substeps: int | None = None
+    # -- GFSv17 Stage-2 opt-in upgrades (all default OFF for 0 B Stage-1 parity) --
+    grid: str = "regular_1deg"       # "regular_1deg" | "tripolar_025" | "tripolar_050"
+    sea_ice: str = "none"            # "none" | "mevp_5cat"
+    mixing_stage2: bool = False      # Langmuir + St. Laurent internal tides + LMD94 double diff
+    visc_biharmonic: float = 0.0     # Griffies & Hallberg (2000) biharmonic Smagorinsky C4 (e.g. 0.06)
+    visc_biharmonic_min: float = 0.0 # Biharmonic floor A4_min (m^4 s^-1, e.g. 1e9 at 1/4 deg)
+    # A bottom U or V face thinner than this fraction of its level moves with the face above it
+    # (OceanModel._bottom_sliver_coupling); 0 turns the coupling off.
+    bottom_sliver_frac: float = 0.5
 
     def identity(self) -> dict:
-        return asdict(self)
+        d = asdict(self)
+        # Keep Stage-1 identity dict byte-for-byte identical when GFSv17 switches are off!
+        if (
+            self.grid == "regular_1deg"
+            and self.sea_ice == "none"
+            and not self.mixing_stage2
+            and self.visc_biharmonic == 0.0
+            and self.visc_biharmonic_min == 0.0
+        ):
+            for k in ("grid", "sea_ice", "mixing_stage2", "visc_biharmonic", "visc_biharmonic_min"):
+                d.pop(k, None)
+        return d
 
 
 def _f32(x):
@@ -114,14 +153,31 @@ class OceanModel:
         self.grid = grid
         self.p = params or OceanParams()
         self.xp = xp
+        self.tripolar = bool(getattr(grid, "tripolar", False))
         g = grid.on(xp)
         self.g = g
+        # float32 copies of the float64 metrics (2-D and 1-D: no 3-D array is read from here)
         self.g32 = {k: (v.astype(xp.float32) if getattr(v, "dtype", None) is not None
-                        and v.dtype == xp.float64 else v) for k, v in g.items()}
+                        and v.dtype == xp.float64 and v.ndim < 3 else v) for k, v in g.items()}
+        self.u_partner = g["u_partner"] if self.tripolar else None
         self.nsub = int(self.p.substeps or grid.substeps)
+        #: Tripolar barotropic substeps on a card run as fused FP64 kernels
+        #: (barotropic_cuda.py, byte for byte the array loop in ``step`` in
+        #: fast and strict numerics).
+        #: ``ARWEN_OCEAN_BAROTROPIC_CUDA=0`` selects the array loop, the named
+        #: referee the kernels are held to.
+        self.barotropic_cuda = os.environ.get("ARWEN_OCEAN_BAROTROPIC_CUDA", "1").strip() != "0"
         #: Row blocks for the column work on a card (memory only: every
         #: column's arithmetic is the same at any block count).
-        self.chunks = 1 if xp is np else 8
+        self.chunks = 1 if xp is np else (16 if grid.nx >= 1000 else 8)
+        #: On a card, a tripolar grid's KPP diffusivities and non-local profile (three 3-D
+        #: float64 arrays) wait in pinned host memory from the momentum step to the
+        #: tracers' vertical step, and the new thicknesses and the implicit vertical
+        #: transport through the advection, the peak of the step (memory only: the same
+        #: bytes come back).  ``ARWEN_OCEAN_SPILL_MIX=0`` keeps them on the card.
+        self.spill_mix = (self.tripolar and xp is not np
+                          and os.environ.get("ARWEN_OCEAN_SPILL_MIX", "1").strip() != "0")
+        self._spill_bufs = {}
         self.targets = targets  # dict with optional sponge / sss targets (callables)
         nz = grid.nz
         self.p_ref = xp.asarray(RHO0 * GRAVITY * grid.z_t_nom).reshape(nz, 1, 1)
@@ -130,18 +186,30 @@ class OceanModel:
         # depth of the interface below each level, actual-static.
         self.zw = xp.asarray(np.where(grid.tmask, np.cumsum(grid.dzt, axis=0), 0.0))
         self._viscosity_static()
-        lat_abs = np.abs(grid.lat_t)
-        self.lat_abs2 = xp.asarray(np.broadcast_to(lat_abs[:, None], (grid.ny, grid.nx)).copy())
-        self.f_abs2 = xp.asarray(np.abs(np.broadcast_to(grid.f_t, (grid.ny, grid.nx))).copy())
-        lam = np.zeros(grid.ny)
-        if self.p.sponge:
-            frac = np.clip((grid.lat_t - self.p.sponge_lat0)
-                           / (self.p.sponge_lat1 - self.p.sponge_lat0), 0.0, 1.0)
-            lam = frac / (self.p.sponge_days * 86400.0)
-        self.sponge_rate = xp.asarray(lam[:, None])
-        self.sponge_rows = np.nonzero(lam > 0)[0]
+        if self.tripolar:
+            self.lat_abs2 = xp.asarray(np.abs(grid.lat_t2).copy())
+            self.f_abs2 = xp.asarray(np.abs(grid.f_t).copy())
+            # No 65 N sponge wall on a global tripolar grid reaching 90 N!
+            self.sponge_rate = xp.zeros((grid.ny, 1), dtype=xp.float64)
+            self.sponge_rows = np.zeros(0, dtype=np.int64)
+        else:
+            lat_abs = np.abs(grid.lat_t)
+            self.lat_abs2 = xp.asarray(np.broadcast_to(lat_abs[:, None], (grid.ny, grid.nx)).copy())
+            self.f_abs2 = xp.asarray(np.abs(np.broadcast_to(grid.f_t, (grid.ny, grid.nx))).copy())
+            lam = np.zeros(grid.ny)
+            if self.p.sponge:
+                frac = np.clip((grid.lat_t - self.p.sponge_lat0)
+                               / (self.p.sponge_lat1 - self.p.sponge_lat0), 0.0, 1.0)
+                lam = frac / (self.p.sponge_days * 86400.0)
+            self.sponge_rate = xp.asarray(lam[:, None])
+            self.sponge_rows = np.nonzero(lam > 0)[0]
+        self.sea_ice_model = None
+        if self.p.sea_ice == "mevp_5cat":
+            from .sea_ice_mevp import SeaIceMEVP, SeaIceMEVPParams
+            self.sea_ice_model = SeaIceMEVP(grid, SeaIceMEVPParams(dt=self.p.dt), xp=xp)
 
     # -- shifts (x periodic; y walls) ----------------------------------------
+    # -- shifts (x periodic; y walls OR exact tripolar north fold) ------------
     def ex(self, a):
         return self.xp.roll(a, -1, axis=-1)
 
@@ -149,6 +217,34 @@ class OceanModel:
         return self.xp.roll(a, 1, axis=-1)
 
     def nj(self, a):
+        if self.tripolar:
+            return tp_nj_t(a, self.xp)
+        out = self.xp.zeros_like(a)
+        out[..., :-1, :] = a[..., 1:, :]
+        return out
+
+    def nj2(self, a):
+        if self.tripolar:
+            return tp_nj2_t(a, self.xp)
+        return self.nj(self.nj(a))
+
+    def nj_us(self, a):
+        if self.tripolar:
+            return tp_nj_us(a, self.u_partner, self.xp)
+        out = self.xp.zeros_like(a)
+        out[..., :-1, :] = a[..., 1:, :]
+        return out
+
+    def nj_uv(self, a):
+        if self.tripolar:
+            return tp_nj_uv(a, self.u_partner, self.xp)
+        out = self.xp.zeros_like(a)
+        out[..., :-1, :] = a[..., 1:, :]
+        return out
+
+    def nj_vs(self, a):
+        if self.tripolar:
+            return tp_nj_vs(a, self.xp)
         out = self.xp.zeros_like(a)
         out[..., :-1, :] = a[..., 1:, :]
         return out
@@ -158,24 +254,61 @@ class OceanModel:
         out[..., 1:, :] = a[..., :-1, :]
         return out
 
+    def _fold_v(self, v):
+        if self.tripolar:
+            return tp_proj_v(v, self.xp)
+        return v
+
+    def _fold_q(self, q):
+        if self.tripolar:
+            return tp_proj_q(q, self.u_partner, self.xp)
+        return q
+
     # -- static pieces -------------------------------------------------------
     def _viscosity_static(self):
         grid, p, xp = self.grid, self.p, self.xp
-        dx = grid.dxt[:, 0]
-        dy = grid.dyt[:, 0]
-        beta = np.abs(grid.beta_t[:, 0])
-        munk = beta * dx ** 3
-        ax = np.maximum(munk, p.visc_a_min)
-        ay = np.where(np.abs(grid.lat_t) < 10.0, p.visc_a_y_equatorial,
-                      np.where(np.abs(grid.lat_t) < 20.0,
-                               p.visc_a_y_equatorial + (ax - p.visc_a_y_equatorial)
-                               * (np.abs(grid.lat_t) - 10.0) / 10.0, ax))
-        ay = np.maximum(ay, p.visc_a_min)
-        # Forward-Euler stability: A dt (1/dx^2 + 1/dy^2) <= 0.3.
-        lim = 0.3 / (p.dt * (1.0 / dx ** 2 + 1.0 / dy ** 2))
-        self.visc_lim = xp.asarray(lim[:, None]).astype(xp.float32)
-        self.ax_static = xp.asarray(np.minimum(ax, lim)[:, None]).astype(xp.float32)
-        self.ay_static = xp.asarray(np.minimum(ay, lim)[:, None]).astype(xp.float32)
+        if self.tripolar:
+            dx = grid.dxt
+            dy = grid.dyt
+            beta = np.abs(grid.beta_t)
+            lat_abs = np.abs(grid.lat_t2)
+            munk = beta * dx ** 3
+            ax = np.maximum(munk, p.visc_a_min)
+            ay = np.where(lat_abs < 10.0, p.visc_a_y_equatorial,
+                          np.where(lat_abs < 20.0,
+                                   p.visc_a_y_equatorial + (ax - p.visc_a_y_equatorial)
+                                   * (lat_abs - 10.0) / 10.0, ax))
+            ay = np.maximum(ay, p.visc_a_min)
+            lim = 0.3 / (p.dt * (1.0 / dx ** 2 + 1.0 / dy ** 2))
+            self.visc_lim = xp.asarray(lim).astype(xp.float32)
+            self.ax_static = xp.asarray(np.minimum(ax, lim)).astype(xp.float32)
+            self.ay_static = xp.asarray(np.minimum(ay, lim)).astype(xp.float32)
+            # Biharmonic stability ceiling: A4 dt (1/dx^2 + 1/dy^2)^2 <= 0.025
+            bih_lim = 0.025 / (p.dt * (1.0 / dx ** 2 + 1.0 / dy ** 2) ** 2)
+            self.bih_lim = xp.asarray(bih_lim).astype(xp.float32)
+            delta2 = 2.0 * dx * dx * dy * dy / (dx * dx + dy * dy)
+            self.bih_delta4 = xp.asarray(delta2 * delta2).astype(xp.float32)
+        else:
+            dx = grid.dxt[:, 0]
+            dy = grid.dyt[:, 0]
+            beta = np.abs(grid.beta_t[:, 0])
+            munk = beta * dx ** 3
+            ax = np.maximum(munk, p.visc_a_min)
+            ay = np.where(np.abs(grid.lat_t) < 10.0, p.visc_a_y_equatorial,
+                          np.where(np.abs(grid.lat_t) < 20.0,
+                                   p.visc_a_y_equatorial + (ax - p.visc_a_y_equatorial)
+                                   * (np.abs(grid.lat_t) - 10.0) / 10.0, ax))
+            ay = np.maximum(ay, p.visc_a_min)
+            # Forward-Euler stability: A dt (1/dx^2 + 1/dy^2) <= 0.3.
+            lim = 0.3 / (p.dt * (1.0 / dx ** 2 + 1.0 / dy ** 2))
+            self.visc_lim = xp.asarray(lim[:, None]).astype(xp.float32)
+            self.ax_static = xp.asarray(np.minimum(ax, lim)[:, None]).astype(xp.float32)
+            self.ay_static = xp.asarray(np.minimum(ay, lim)[:, None]).astype(xp.float32)
+            if p.visc_biharmonic > 0.0 or p.visc_biharmonic_min > 0.0:
+                bih_lim = 0.025 / (p.dt * (1.0 / dx ** 2 + 1.0 / dy ** 2) ** 2)
+                self.bih_lim = xp.asarray(bih_lim[:, None]).astype(xp.float32)
+                delta2 = 2.0 * dx * dx * dy * dy / (dx * dx + dy * dy)
+                self.bih_delta4 = xp.asarray((delta2 * delta2)[:, None]).astype(xp.float32)
 
     # -- state ---------------------------------------------------------------
     def new_state(self, theta_c, salt, u=None, v=None, eta=None, rho_ref=None) -> dict:
@@ -190,6 +323,8 @@ class OceanModel:
         zeros32 = xp.zeros(shape3, dtype=xp.float32)
         uu = zeros32.copy() if u is None else xp.where(g["umask"], xp.asarray(u, xp.float32), 0)
         vv = zeros32.copy() if v is None else xp.where(g["vmask"], xp.asarray(v, xp.float32), 0)
+        if self.tripolar and v is not None:
+            vv = self._fold_v(vv).astype(xp.float32)
         ee = xp.zeros((grid.ny, grid.nx)) if eta is None else xp.where(g["wet"], xp.asarray(eta, xp.float64), 0.0)
         if rho_ref is None:
             rho = eos.density(theta, salt, self.p_ref)
@@ -211,7 +346,7 @@ class OceanModel:
             "theta": theta, "salt": salt, "u": uu, "v": vv,
             "gu1": zeros32.copy(), "gu2": zeros32.copy(), "gv1": zeros32.copy(), "gv2": zeros32.copy(),
             "w": zeros32.copy(), "eta": ee,
-            "ubt": (hu * uu).sum(axis=0), "vbt": (hv * vv).sum(axis=0),
+            "ubt": (hu * uu).sum(axis=0), "vbt": self._fold_v((hv * vv).sum(axis=0)),
             "hbl": xp.zeros((grid.ny, grid.nx), dtype=xp.float32),
             "rho_ref": xp.asarray(rho_ref, dtype=xp.float64),
             "books": xp.zeros(len(BOOKS), dtype=xp.float64),
@@ -262,18 +397,23 @@ class OceanModel:
         return p.jerlov_r * xp.exp(-depth / p.jerlov_z1) + (1.0 - p.jerlov_r) * xp.exp(-depth / p.jerlov_z2)
 
     # -- the step ------------------------------------------------------------
-    def step(self, st: dict, fc: dict) -> tuple[dict, dict]:
+    def step(self, st: dict, fc: dict, consume: bool = False) -> tuple[dict, dict]:
         """One step.  ``fc`` (ocean grid, (ny, nx) float64, time means over
         the step): ``taux``, ``tauy`` (N m-2 at T points, the air stress
         on the open part), ``ice`` (fraction), ``q_ns``, ``q_sw`` (W m-2
         into the ocean), ``fw`` (kg m-2 s-1 into the ocean, P - E - ...),
         ``ice_growth_m`` (ice volume gained over the step, m), optional
         ``sst_target_c``.  Returns the new state and the step's
-        diagnostics (frazil plane, F_bot potential, books increments)."""
+        diagnostics (frazil plane, F_bot potential, books increments).
+
+        ``consume``: the caller gives ``st`` up (it keeps only the new state), so
+        each old array is dropped from ``st`` at its last use (memory only: the
+        arithmetic is the same)."""
         xp, g, g32, p = self.xp, self.g, self.g32, self.p
         dt = p.dt
         f32 = xp.float32
         ex, wx, nj, sj = self.ex, self.wx, self.nj, self.sj
+        nj_us, nj_uv = self.nj_us, self.nj_uv
         nz = self.grid.nz
         theta, salt = st["theta"], st["salt"]
         u, v = st["u"], st["v"]
@@ -283,14 +423,6 @@ class OceanModel:
         Hs = xp.where(wet, g["H"], 1.0)
         s = xp.where(wet, 1.0 + eta / Hs, 1.0)
         h = g["dzt"] * s[None]
-        su = 0.5 * (s + ex(s))
-        sv = 0.5 * (s + nj(s))
-        hu64 = g["dzu"].astype(xp.float64) * su[None]
-        hv64 = g["dzv"].astype(xp.float64) * sv[None]
-        hu = hu64.astype(f32)
-        hv = hv64.astype(f32)
-        hu_safe = xp.where(um, hu, f32(1.0))
-        hv_safe = xp.where(vm, hv, f32(1.0))
 
         # 1. density
         rhop, r_t, r_s = self._density(theta, salt, st["rho_ref"])
@@ -300,9 +432,6 @@ class OceanModel:
         # (omega dt ~ 45) it grew a barotropic mode (eta to 29 m in 2.5 days of
         # the GODAS spin-up before this).  The free surface acts through the
         # barotropic -g D grad(eta) alone; the error is O(eta / H).
-        rh = rhop * g["dzt"]
-        phi = (GRAVITY / RHO0) * (xp.cumsum(rh, axis=0) - 0.5 * rh)
-        zc = -self.zc
         # 2. forcing at T, surface stress magnitude, KPP
         zero2 = xp.zeros_like(eta)
         taux = fc.get("taux", zero2)
@@ -329,11 +458,21 @@ class OceanModel:
         sw_w = xp.where(tm, self._sw_fraction(depth_w), 0.0)
         n2 = self._n2(theta, salt, r_t, r_s, h)
         if p.kpp:
+            if p.mixing_stage2:
+                kpp_extra = dict(
+                    mixing_stage2=True,
+                    u_stokes=fc.get("u_stokes", None),
+                    ice_frac=ice,
+                    H_col=g["H"],
+                    h_rough_m=g.get("h_rough_m", None),
+                )
+            else:
+                kpp_extra = {}
             mix = by_rows(kpp_scheme, self.chunks, self.grid.ny, xp,
-                             theta=theta, salt=salt, uT=uT, vT=vT, h=h, depth_t=depth_t, depth_w=depth_w,
-                             n2=n2, drho_dt=r_t, drho_ds=r_s, ustar=ustar, q_ns=q_ns, q_sw=q_sw,
-                             salt_flux=sflux, sw_frac_w=sw_w, f_abs=self.f_abs2,
-                             lat_abs=self.lat_abs2, wet=wet, xp=xp)
+                          theta=theta, salt=salt, uT=uT, vT=vT, h=h, depth_t=depth_t, depth_w=depth_w,
+                          n2=n2, drho_dt=r_t, drho_ds=r_s, ustar=ustar, q_ns=q_ns, q_sw=q_sw,
+                          salt_flux=sflux, sw_frac_w=sw_w, f_abs=self.f_abs2,
+                          lat_abs=self.lat_abs2, wet=wet, xp=xp, **kpp_extra)
         else:
             from .kpp import interior
 
@@ -345,7 +484,21 @@ class OceanModel:
                    "nonlocal": xp.zeros_like(h), "hbl": zero2}
         # (the card's transient memory is what bounds T383: every large
         # temporary is dropped at its last use)
-        del depth_t, depth_w, uT, vT
+        # sw_w is taken again, from the same depths, for the surface heat
+        del depth_t, depth_w, uT, vT, sw_w
+        # the faces' thicknesses and the hydrostatic pressure are taken after KPP, whose
+        # call is the step's peak on a card (the same arithmetic; they were taken first)
+        su = 0.5 * (s + ex(s))
+        sv = 0.5 * (s + nj(s))
+        hu64 = g["dzu"].astype(xp.float64) * su[None]
+        hv64 = g["dzv"].astype(xp.float64) * sv[None]
+        hu = hu64.astype(f32)
+        hv = hv64.astype(f32)
+        hu_safe = xp.where(um, hu, f32(1.0))
+        hv_safe = xp.where(vm, hv, f32(1.0))
+        rh = rhop * g["dzt"]
+        phi = (GRAVITY / RHO0) * (xp.cumsum(rh, axis=0) - 0.5 * rh)
+        zc = -self.zc
 
         # 3. baroclinic tendencies (float32)
         pgf_u = -((ex(phi) - phi) + (GRAVITY / RHO0) * 0.5 * (rhop + ex(rhop)) * (ex(zc) - zc)) / g["dxu"]
@@ -356,13 +509,13 @@ class OceanModel:
         del pgf_v, phi, zc, rh
         dxu, dyu, dxv, dyv = g32["dxu"], g32["dyu"], g32["dxv"], g32["dyv"]
         dxt, dyt = g32["dxt"], g32["dyt"]
-        qmask = um & nj(um) & vm & ex(vm)
         # The planetary part of the Coriolis term acts on the BAROCLINIC
         # velocity only: the barotropic flow's Coriolis term is the
         # substeps' (alternating, neutral).  Extrapolating the barotropic
         # part with AB3 and subtracting it at n leaves (dt/2) f^2 U, which
         # grows barotropic inertial motion (e-folding ~22 h at 35N:
         # measured as the slump-test blow-up before this split).
+        qmask = um & nj_us(um) & vm & ex(vm)
         umb0 = g["Hu"] > 0
         vmb0 = g["Hv"] > 0
         ubar0 = ((st["ubt"] / xp.where(umb0, hu64.sum(axis=0), 1.0))).astype(f32)
@@ -373,28 +526,43 @@ class OceanModel:
         # where face thicknesses differ (partial cells, steps) and made
         # energy there (measured: a rest state grew 4x a day at a shelf
         # step near 59.5N 6W before this form).
-        nface = (um.astype(f32) + nj(um).astype(f32) + vm.astype(f32) + ex(vm).astype(f32))
-        h_q = (hu + nj(hu) + hv + ex(hv)) / xp.maximum(nface, f32(1.0))
+        nface = (um.astype(f32) + nj_us(um).astype(f32) + vm.astype(f32) + ex(vm).astype(f32))
+        h_q = (hu + nj_us(hu) + hv + ex(hv)) / xp.maximum(nface, f32(1.0))
         inv_hq = xp.where(nface > 0, f32(1.0) / xp.maximum(h_q, f32(1.0e-3)), f32(0.0))
         del nface, h_q
         Vt = xp.where(vm, (v - vbar0[None]) * hv, f32(0.0))
         Ut = xp.where(um, (u - ubar0[None]) * hu, f32(0.0))
         q = g32["f_q"] * inv_hq
         cor_u = f32(0.5) * (q * f32(0.5) * (Vt + ex(Vt)) + sj(q) * f32(0.5) * (sj(Vt) + ex(sj(Vt))))
-        cor_v = -f32(0.5) * (q * f32(0.5) * (Ut + nj(Ut)) + wx(q) * f32(0.5) * (wx(Ut) + nj(wx(Ut))))
+        if self.tripolar:
+            Ut_n = nj_uv(Ut)
+            cor_v = -f32(0.5) * (q * f32(0.5) * (Ut + Ut_n) + wx(q) * f32(0.5) * (wx(Ut) + wx(Ut_n)))
+            del Ut_n
+        else:
+            cor_v = -f32(0.5) * (q * f32(0.5) * (Ut + nj(Ut)) + wx(q) * f32(0.5) * (wx(Ut) + nj(wx(Ut))))
         Gu = Gu + xp.where(um, cor_u, f32(0.0))
         Gv = Gv + xp.where(vm, cor_v, f32(0.0))
         del cor_u, cor_v, Vt, Ut, q
         if p.advection:
             # relative vorticity of the full flow, the same form
-            zeta = xp.where(qmask, (dyv * (ex(v) - v) - (nj(u * dxu) - u * dxu)) / g32["area_q"],
-                            f32(0.0))
+            if self.tripolar:
+                zeta = xp.where(qmask, (dyv * (ex(v) - v) - (nj_uv(u * dxu) - u * dxu)) / g32["area_q"],
+                                f32(0.0))
+                zeta = self._fold_q(zeta).astype(f32)
+            else:
+                zeta = xp.where(qmask, (dyv * (ex(v) - v) - (nj(u * dxu) - u * dxu)) / g32["area_q"],
+                                f32(0.0))
             q = zeta * inv_hq
             del zeta
             Vt = v * hv
             Ut = u * hu
             cor_u = f32(0.5) * (q * f32(0.5) * (Vt + ex(Vt)) + sj(q) * f32(0.5) * (sj(Vt) + ex(sj(Vt))))
-            cor_v = -f32(0.5) * (q * f32(0.5) * (Ut + nj(Ut)) + wx(q) * f32(0.5) * (wx(Ut) + nj(wx(Ut))))
+            if self.tripolar:
+                Ut_n = nj_uv(Ut)
+                cor_v = -f32(0.5) * (q * f32(0.5) * (Ut + Ut_n) + wx(q) * f32(0.5) * (wx(Ut) + wx(Ut_n)))
+                del Ut_n
+            else:
+                cor_v = -f32(0.5) * (q * f32(0.5) * (Ut + nj(Ut)) + wx(q) * f32(0.5) * (wx(Ut) + nj(wx(Ut))))
             Gu = Gu + xp.where(um, cor_u, f32(0.0))
             Gv = Gv + xp.where(vm, cor_v, f32(0.0))
             del cor_u, cor_v, Vt, Ut, q
@@ -408,6 +576,8 @@ class OceanModel:
         # vertical viscosity solve (centred and explicit it was unstable
         # where strong flow crosses steep topography: w dt / h reaches
         # several there).  w at the U and V level centres:
+        if self.tripolar:
+            Gv = self._fold_v(Gv).astype(f32)
         w_adv_u = w_adv_v = None
         if p.advection:
             w = st["w"]
@@ -420,7 +590,9 @@ class OceanModel:
                     w_adv_u = wc
                 else:
                     w_adv_v = wc
-            del wbot, wtop, wface, wc
+            del wbot, wtop, wface, wc, w
+            if consume:
+                st.pop("w", None)
         n_ab = int(round(float(st["books"][BOOKS.index("ab_steps")])))
         if n_ab <= 0:
             Au, Av = Gu, Gv
@@ -430,18 +602,37 @@ class OceanModel:
         else:
             Au = (f32(23.0) * Gu - f32(16.0) * st["gu1"] + f32(5.0) * st["gu2"]) / f32(12.0)
             Av = (f32(23.0) * Gv - f32(16.0) * st["gv1"] + f32(5.0) * st["gv2"]) / f32(12.0)
+        if consume:
+            st.pop("gu2", None)
+            st.pop("gv2", None)
         if p.viscosity:
             vu, vv = self._viscosity(u, v, um, vm, tm, qmask)
             Au = Au + vu
             Av = Av + vv
+        if p.visc_biharmonic > 0.0 or p.visc_biharmonic_min > 0.0:
+            bu, bv = self._biharmonic_viscosity(u, v, um, vm, tm, qmask)
+            Au = Au + bu
+            Av = Av + bv
+            del bu, bv
         us = xp.where(um, u + f32(dt) * Au, f32(0.0))
         vs = xp.where(vm, v + f32(dt) * Av, f32(0.0))
+        if self.tripolar:
+            vs = self._fold_v(vs).astype(f32)
         # implicit vertical viscosity, surface stress, drags
         nu_t = mix["kappa_m"].astype(f32)
         nu_u = f32(0.5) * (nu_t + ex(nu_t))
         nu_v = f32(0.5) * (nu_t + nj(nu_t))
+        if p.bottom_sliver_frac > 0.0:
+            nu_u = self._bottom_sliver_coupling(nu_u, hu, um)
+            nu_v = self._bottom_sliver_coupling(nu_v, hv, vm)
         taux_u = (0.5 * (taux + ex(taux))).astype(f32)
-        tauy_v = (0.5 * (tauy + nj(tauy))).astype(f32)
+        if self.tripolar:
+            tauy_v_64 = 0.5 * (tauy + nj(tauy))
+            tauy_v_64 = tauy_v_64.copy()
+            tauy_v_64[-1, :] = 0.5 * (tauy[-1, :] - tauy[-1, ::-1])
+            tauy_v = tauy_v_64.astype(f32)
+        else:
+            tauy_v = (0.5 * (tauy + nj(tauy))).astype(f32)
         ice_u = (0.5 * (ice + ex(ice))).astype(f32)
         ice_v = (0.5 * (ice + nj(ice))).astype(f32)
         kb_u = xp.clip(um.sum(axis=0) - 1, 0, nz - 1)
@@ -452,6 +643,11 @@ class OceanModel:
         r_bv = f32(p.cd_bottom) * xp.sqrt(vb * vb + f32(p.u_tide ** 2))
         r_iu = f32(p.c_io) * ice_u * xp.abs(u[0])
         r_iv = f32(p.c_io) * ice_v * xp.abs(v[0])
+        if p.sea_ice != "none":
+            # The moving mEVP ice's stress on the ocean (relative to the ice) arrives in
+            # taux/tauy; the drag of motionless ice would count the ice-ocean drag twice.
+            r_iu = xp.zeros_like(r_iu)
+            r_iv = xp.zeros_like(r_iv)
         ny = self.grid.ny
         uss = by_rows(implicit_diffusion, self.chunks, ny, xp, us, hu, nu_u, f32(dt), xp,
                       top_flux=taux_u / f32(RHO0), bottom_drag=r_bu, top_drag=r_iu,
@@ -459,10 +655,14 @@ class OceanModel:
         vss = by_rows(implicit_diffusion, self.chunks, ny, xp, vs, hv, nu_v, f32(dt), xp,
                       top_flux=tauy_v / f32(RHO0), bottom_drag=r_bv, top_drag=r_iv,
                       w_adv=w_adv_v)
+        if self.tripolar:
+            vss = self._fold_v(vss).astype(f32)
         del us, vs, nu_t, nu_u, nu_v, Au, Av, hu, hv, hu_safe, hv_safe, w_adv_u, w_adv_v
         mix.pop("kappa_m", None)
         if p.viscosity:
             del vu, vv
+        if self.spill_mix:
+            mix = self._spill(mix)
 
         # 4. barotropic mode (float64)
         Du = hu64.sum(axis=0)
@@ -470,59 +670,85 @@ class OceanModel:
         U0, V0 = st["ubt"], st["vbt"]
         umb = g["Hu"] > 0
         vmb = g["Hv"] > 0
-        f_u, f_v = g["f_u"], g["f_v"]
 
         # Energy-conserving barotropic Coriolis (the same Sadourny form as
         # the baroclinic one): q = f / D_q at corners, D_q the mean depth of
         # the wet faces around the corner; dU/dt = D_u avg_y(q avg_x(V)).
-        nf = (umb.astype(xp.float64) + nj(umb).astype(xp.float64) + vmb.astype(xp.float64)
+        nf = (umb.astype(xp.float64) + nj_us(umb).astype(xp.float64) + vmb.astype(xp.float64)
               + ex(vmb).astype(xp.float64))
-        Dq = (Du + nj(Du) + Dv + ex(Dv)) / xp.maximum(nf, 1.0)
+        Dq = (Du + nj_us(Du) + Dv + ex(Dv)) / xp.maximum(nf, 1.0)
         q_bt = xp.where(nf > 0, g["f_q"] / xp.maximum(Dq, 1.0e-3), 0.0)
         del nf, Dq
 
         def vbar(V):
             return 0.5 * (q_bt * 0.5 * (V + ex(V)) + sj(q_bt) * 0.5 * (sj(V) + ex(sj(V)))) * Du
 
-        def ubar(U):
-            return 0.5 * (q_bt * 0.5 * (U + nj(U)) + wx(q_bt) * 0.5 * (wx(U) + nj(wx(U)))) * Dv
+        if self.tripolar:
+            def ubar(U):
+                U_n = nj_uv(U)
+                return 0.5 * (q_bt * 0.5 * (U + U_n) + wx(q_bt) * 0.5 * (wx(U) + wx(U_n))) * Dv
+        else:
+            def ubar(U):
+                return 0.5 * (q_bt * 0.5 * (U + nj(U)) + wx(q_bt) * 0.5 * (wx(U) + nj(wx(U)))) * Dv
 
         # (the baroclinic tendencies carry no planetary Coriolis term of the
         # barotropic flow, so nothing is subtracted here)
         GU = ((hu64 * uss).sum(axis=0) - (hu64 * u).sum(axis=0)) / dt
         GV = ((hv64 * vss).sum(axis=0) - (hv64 * v).sum(axis=0)) / dt
+        if consume:  # the old velocities' last use
+            del u, v
+            st.pop("u", None)
+            st.pop("v", None)
         GU = xp.where(umb, GU, 0.0)
         GV = xp.where(vmb, GV, 0.0)
+        if self.tripolar:
+            GV = self._fold_v(GV)
         if getattr(self, "keep_debug", False):
             self.debug = {"GU": GU, "GV": GV, "U0": U0, "V0": V0, "Du": Du, "Dv": Dv}
         M = self.nsub
         dtb = dt / M
-        U, V = U0, V0
-        Usum = xp.zeros_like(U0)
-        Vsum = xp.zeros_like(V0)
-        em = eta
         area, dxv64, dyu64 = g["area"], g["dxv"], g["dyu"]
-        for m in range(M):
-            Usum = Usum + U
-            Vsum = Vsum + V
-            Uf = U * dyu64
-            Vf = V * dxv64
-            div = (Uf - wx(Uf) + Vf - sj(Vf)) / area
-            en = xp.where(wet, em - dtb * div, 0.0)
-            ep = en + p.bebt * (en - em)
-            if m % 2 == 0:
-                U = xp.where(umb, U + dtb * (-GRAVITY * Du * (ex(ep) - ep) / g["dxu"]
-                                             + vbar(V) + GU), 0.0)
-                V = xp.where(vmb, V + dtb * (-GRAVITY * Dv * (nj(ep) - ep) / g["dyv"]
-                                             - ubar(U) + GV), 0.0)
-            else:
-                V = xp.where(vmb, V + dtb * (-GRAVITY * Dv * (nj(ep) - ep) / g["dyv"]
-                                             - ubar(U) + GV), 0.0)
-                U = xp.where(umb, U + dtb * (-GRAVITY * Du * (ex(ep) - ep) / g["dxu"]
-                                             + vbar(V) + GU), 0.0)
-            em = en
+        fast_mode = None
+        if self.tripolar and self.barotropic_cuda and xp.__name__ == "cupy":
+            # Fused FP64 substep kernels, the same bits as the loop below
+            # (tests/test_arwen_global_ocean_barotropic_cuda.py).
+            from .barotropic_cuda import barotropic_subcycle
+            fast_mode = barotropic_subcycle(xp, g, eta, U0, V0, Du, Dv, GU, GV, q_bt,
+                                            umb, vmb, M, dtb, p.bebt, GRAVITY)
+        if fast_mode is not None:
+            U, V, Usum, Vsum = fast_mode
+        else:
+            U, V = U0, V0
+            Usum = xp.zeros_like(U0)
+            Vsum = xp.zeros_like(V0)
+            em = eta
+            for m in range(M):
+                Usum = Usum + U
+                Vsum = Vsum + V
+                Uf = U * dyu64
+                Vf = V * dxv64
+                div = (Uf - wx(Uf) + Vf - sj(Vf)) / area
+                en = xp.where(wet, em - dtb * div, 0.0)
+                ep = en + p.bebt * (en - em)
+                if m % 2 == 0:
+                    U = xp.where(umb, U + dtb * (-GRAVITY * Du * (ex(ep) - ep) / g["dxu"]
+                                                 + vbar(V) + GU), 0.0)
+                    V = xp.where(vmb, V + dtb * (-GRAVITY * Dv * (nj(ep) - ep) / g["dyv"]
+                                                 - ubar(U) + GV), 0.0)
+                    if self.tripolar:
+                        V = self._fold_v(V)
+                else:
+                    V = xp.where(vmb, V + dtb * (-GRAVITY * Dv * (nj(ep) - ep) / g["dyv"]
+                                                 - ubar(U) + GV), 0.0)
+                    if self.tripolar:
+                        V = self._fold_v(V)
+                    U = xp.where(umb, U + dtb * (-GRAVITY * Du * (ex(ep) - ep) / g["dxu"]
+                                                 + vbar(V) + GU), 0.0)
+                em = en
         Um = Usum / M
         Vm = Vsum / M
+        if self.tripolar:
+            Vm = self._fold_v(Vm)
         Uf = Um * dyu64
         Vf = Vm * dxv64
         div = (Uf - wx(Uf) + Vf - sj(Vf)) / area
@@ -538,6 +764,8 @@ class OceanModel:
         corr_v = (V - (hv_n * vss).sum(axis=0)) / Dv_n
         u_new = xp.where(um, uss + corr_u.astype(f32)[None], f32(0.0))
         v_new = xp.where(vm, vss + corr_v.astype(f32)[None], f32(0.0))
+        if self.tripolar:
+            v_new = self._fold_v(v_new).astype(f32)
         del uss, vss, hu_n, hv_n
 
         # tracer transports consistent with <U>
@@ -549,12 +777,16 @@ class OceanModel:
         vbar_n = (hv64 * vn64).sum(axis=0) / Dv_s
         uh = xp.where(um, hu64 * (un64 - ubar_n[None]) + hu64 * (Um / Du_s)[None], 0.0)
         vh = xp.where(vm, hv64 * (vn64 - vbar_n[None]) + hv64 * (Vm / Dv_s)[None], 0.0)
+        if self.tripolar:
+            vh = self._fold_v(vh)
         del un64, vn64
 
         # 5. GM
         if p.gm and p.gm_kappa > 0:
             uh = uh + self._gm(rhop, r_t, r_s, theta, salt, n2, hu64, um, "x")
             vh = vh + self._gm(rhop, r_t, r_s, theta, salt, n2, hv64, vm, "y")
+            if self.tripolar:
+                vh = self._fold_v(vh)
         del rhop, r_t, r_s, n2, hu64, hv64
 
         # 6. tracers
@@ -563,6 +795,8 @@ class OceanModel:
         Tx = uh * dyu64
         del uh
         Ty = vh * dxv64
+        if self.tripolar:
+            Ty = self._fold_v(Ty)
         del vh
         divh = (Tx - wx(Tx) + Ty - sj(Ty)) / area
         dh = (h_new - h) / dt
@@ -573,13 +807,13 @@ class OceanModel:
             wb[k] = acc
             acc = xp.where(tm[k], acc - divh[k] - dh[k], 0.0)
         w_store = wb.astype(f32)
-        vol_res = acc  # surface residual (rounding)
         # Adaptive implicit vertical advection: up to a Courant number of
         # VERTICAL_COURANT_MAX through an interface the transport is
         # advected explicitly (flux-limited, below); the excess is implicit
         # upwind in the vertical solve, so steep topography under strong
         # flow (w dt / h of several) stays stable.  After Shchepetkin
         # (2015), in the simplest split.
+        vol_res = acc
         h_below = xp.concatenate([h_new[1:], xp.zeros_like(h_new[:1])])
         thin = xp.minimum(h_new, h_below)
         cour = xp.abs(wb) * dt / xp.maximum(thin, 1.0e-6)
@@ -592,10 +826,21 @@ class OceanModel:
         del divh, dh, wb, h, h_below, thin, frac, cour
         if p.tracer_advection:
             order = int(round(float(st["books"][0]))) % 2
-            theta_a, salt_a, vol_a = self._advect(theta, salt, vol0, Tx, Ty, Tz, um, vm, tm, order)
+            # the start volume goes in a holder, so _advect drops it once it has its masked copies
+            held = [vol0]
+            del vol0
+            if self.spill_mix:  # h_new and w_imp wait in pinned host memory through the advection
+                parked = self._spill({"h_new": h_new, "w_imp": w_imp})
+                del h_new, w_imp
+            theta_a, salt_a, vol_a = self._advect(theta, salt, held, Tx, Ty, Tz, um, vm, tm, order)
+            if self.spill_mix:
+                parked = self._unspill(parked)
+                h_new, w_imp = parked["h_new"], parked["w_imp"]
+                del parked
         else:
             theta_a, salt_a, vol_a = theta, salt, vol0
-        del Tx, Ty, Tz, vol0
+            del vol0
+        del Tx, Ty, Tz
         vol_n = h_new * area
         vol_a = xp.where(tm, vol_a, 1.0)
         # horizontal diffusion
@@ -610,6 +855,8 @@ class OceanModel:
                 fxd = xp.where(um, fxd, 0.0)
                 fyd = -p.kappa_h * (hv_n * dxv64) * (nj(q) - q) / g["dyv"]
                 fyd = xp.where(vm, fyd, 0.0)
+                if self.tripolar:
+                    fyd = self._fold_v(fyd)
                 d = -dt * (fxd - wx(fxd) + fyd - sj(fyd))
                 if name == "theta":
                     heat_th = heat_th + d
@@ -622,31 +869,43 @@ class OceanModel:
         del vol_a
         # surface heat: non-SW in the top cell, SW by the two bands
         rc = RHO0 * CP0
+        if self.spill_mix:  # the non-local profile back now, the diffusivities at their solve
+            mix["nonlocal"] = xp.asarray(mix["nonlocal"])
+        sw_w = xp.where(tm, self._sw_fraction(self.zw * s[None]), 0.0)
         top_w = xp.concatenate([xp.ones_like(sw_w[:1]), sw_w[:-1]])
         kmt = g["kmt"]
         is_bottom = (xp.arange(nz).reshape(-1, 1, 1) == (kmt - 1)[None]) & tm
         sw_bot = xp.where(is_bottom, 0.0, sw_w)
         sw_cell = xp.where(tm, top_w - sw_bot, 0.0)
+        # (each temporary dropped at its last use: this stage was the step's peak on a card)
+        del sw_w, top_w, is_bottom, sw_bot
         src = q_sw[None] * sw_cell
+        del sw_cell
         src[0] = src[0] + q_ns
         # KPP non-local flux of the non-penetrating heat and the salt flux
-        nl = mix["nonlocal"]
+        nl = mix.pop("nonlocal")
         nl_up = xp.concatenate([xp.zeros_like(nl[:1]), nl[:-1]])
         src = src + q_ns[None] * (nl_up - nl)
         heat = hh * theta_a + dt * src / rc
+        del src, theta_a
         ssrc = sflux[None] * (nl_up - nl)
+        del nl, nl_up
         ssrc[0] = ssrc[0] + sflux
         sal = hh * salt_a + dt * ssrc
+        del ssrc, salt_a
         hsafe = xp.where(tm, hh, 1.0)
         theta_b = xp.where(tm, heat / hsafe, 0.0)
+        del heat
         salt_b = xp.where(tm, sal / hsafe, 0.0)
-        del heat, sal, src, ssrc, nl, nl_up, sw_cell, sw_bot, top_w, is_bottom, theta_a, salt_a, hsafe
-        mix.pop("nonlocal", None)
+        del sal, hsafe
+        if self.spill_mix:
+            mix = self._unspill(mix)
         # the implicit part of the vertical transport changes h_mid to h_new
         w_imp_top = xp.concatenate([xp.zeros_like(w_imp[:1]), w_imp[:-1]])
         hh_new = xp.where(tm, hh + dt * (w_imp - w_imp_top), 0.0)
         del w_imp_top
-        theta_c = by_rows(implicit_diffusion, self.chunks, ny, xp, theta_b, hh_new, mix["kappa_s"],
+        kap_t = mix.get("kappa_t", mix["kappa_s"])
+        theta_c = by_rows(implicit_diffusion, self.chunks, ny, xp, theta_b, hh_new, kap_t,
                           dt, xp, w_flux=w_imp, h_old=hh)
         del theta_b
         salt_c = by_rows(implicit_diffusion, self.chunks, ny, xp, salt_b, hh_new, mix["kappa_s"],
@@ -657,6 +916,7 @@ class OceanModel:
         # sponge, SSS restoring, SST restoring
         sponge_heat = 0.0
         restoring_heat = 0.0
+        restoring_flux = None
         sss_salt = 0.0
         sponge_salt = 0.0
         tg = self.targets or {}
@@ -689,8 +949,14 @@ class OceanModel:
         if p.sst_restoring_days and "sst_target_c" in fc:
             lam = dt / (p.sst_restoring_days * 86400.0)
             t_star = fc["sst_target_c"]
-            new = xp.where(wet, (theta_c[0] + lam * t_star) / (1.0 + lam), 0.0)
+            # a cell with no target (NaN: beyond the source's rows) is not restored
+            known = wet & xp.isfinite(t_star)
+            new = xp.where(known, (theta_c[0] + lam * t_star) / (1.0 + lam), xp.where(wet, theta_c[0], 0.0))
             restoring_heat = float(((new - theta_c[0]) * vol_n[0]).sum()) * rc
+            # the restoring's heat into each column over the step, W m-2 (a diagnostic: where it is
+            # large, the forcing's flux is wrong there)
+            restoring_flux = xp.where(wet, (new - theta_c[0]) * vol_n[0] * rc
+                                      / (xp.where(wet, g["area"], 1.0) * dt), 0.0)
             theta_c = theta_c.copy()
             theta_c[0] = new
         # frazil
@@ -726,19 +992,86 @@ class OceanModel:
             "hbl": mix["hbl"].astype(f32), "rho_ref": st["rho_ref"], "books": bn,
         }
         diag = {"frazil_j_m2": frazil, "f_bot_w_m2": f_bot, "volume_residual": vol_res}
+        if restoring_flux is not None:
+            diag["sst_restoring_w_m2"] = restoring_flux
         return new, diag
+
+    def _spill(self, mix: dict) -> dict:
+        """The 3-D arrays of ``mix`` copied to pinned host buffers (kept for the
+        next step); the card's copies are dropped."""
+        out = {}
+        for k, a in mix.items():
+            if a.ndim < 3:
+                out[k] = a
+                continue
+            buf = self._spill_bufs.get(k)
+            if buf is None or buf.shape != a.shape or buf.dtype != a.dtype:
+                from cupyx import empty_pinned
+
+                buf = self._spill_bufs[k] = empty_pinned(a.shape, dtype=a.dtype)
+            a.get(out=buf)
+            out[k] = buf
+        return out
+
+    def _unspill(self, mix: dict) -> dict:
+        return {k: (self.xp.asarray(a) if isinstance(a, np.ndarray) else a) for k, a in mix.items()}
+
+    def _bottom_sliver_coupling(self, nu, h, mask):
+        """Vertical viscosity (interfaces, (nz, ny, nx)) with every bottom
+        sliver joined to the face above it.
+
+        A partial bottom cell makes the bottom U or V face as thin as the
+        thinner of its two cells, down to 20 % of the level (66 m at 3,300 m).
+        Such a sliver is a few tens of metres of water at the foot of a
+        330 m level: inside the turbulent bottom boundary layer, which
+        couples it to the water above within hours, yet the interior
+        viscosity (about 1e-4 m2 s-1) gives it a coupling time of years, and
+        on a step of the sea floor no face of the other direction meets it
+        at its level, so no Coriolis force restrains it either.  It then runs
+        on its own along the step, driven by whatever along-step pressure
+        gradient and Coriolis force of the cross-step flow do not balance,
+        until its own drag (per unit mass 1/h times larger) stops it.  On
+        the 1 degree grid from a GODAS start that ran 0.54 m/s westward at
+        3,278 m on the 66 m face at 55.5S 304.5E (the foot of the North
+        Scotia Ridge, under an eastward ACC) while the level above moved at
+        0.16 m/s, and below 2,000 m every face over 0.3 m/s was such a
+        sliver; deep current meters in Drake Passage (cDrake, 50 m above
+        the bottom, four years) give means of at most about 0.15 m/s.
+
+        Here a bottom face thinner than ``bottom_sliver_frac`` of its level
+        gets, at the interface above it, at least the viscosity that
+        couples it to that face at a rate of 1/dt (A = dt nu / delta equal
+        to its thickness); the implicit solve then carries one velocity
+        through the pair within a few steps.  Momentum is conserved (it is
+        a diffusion); faces of half a level or more are not touched."""
+        xp = self.xp
+        f32 = xp.float32
+        nz = self.grid.nz
+        kb = xp.clip(mask.sum(axis=0) - 1, 0, nz - 1)
+        ka = xp.clip(kb - 1, 0, nz - 1)
+        hb = xp.take_along_axis(h, kb[None], axis=0)[0]
+        ha = xp.take_along_axis(h, ka[None], axis=0)[0]
+        dzb = self.g32["dz_nom"][kb]
+        sliver = (kb >= 1) & (ha > 0) & (hb > 0) & (hb < f32(self.p.bottom_sliver_frac) * dzb)
+        want = (hb * f32(0.5) * (ha + hb) / f32(self.p.dt)).astype(f32)
+        at = (xp.arange(nz).reshape(-1, 1, 1) == ka[None]) & sliver[None]
+        return xp.where(at, xp.maximum(nu, want[None]), nu).astype(f32)
 
     # -- viscosity -------------------------------------------------------------
     def _viscosity(self, u, v, um, vm, tm, qmask):
         xp, g32, p = self.xp, self.g32, self.p
         f32 = xp.float32
         ex, wx, nj, sj = self.ex, self.wx, self.nj, self.sj
+        nj_uv = self.nj_uv
         dxt, dyt, dxu, dyu, dxv, dyv = (g32[k] for k in ("dxt", "dyt", "dxu", "dyu", "dxv", "dyv"))
         ax = self.ax_static
         ay = self.ay_static
         if p.visc_smag > 0:
             dT = (u - wx(u)) / dxt - (v - sj(v)) / dyt
-            dS = xp.where(qmask, (nj(u) - u) / dyv + (ex(v) - v) / dxv, f32(0.0))
+            if self.tripolar:
+                dS = xp.where(qmask, (nj_uv(u) - u) / g32["dyq"] + (ex(v) - v) / g32["dxq"], f32(0.0))
+            else:
+                dS = xp.where(qmask, (nj(u) - u) / dyv + (ex(v) - v) / dxv, f32(0.0))
             dS2 = f32(0.25) * (dS * dS + wx(dS * dS) + sj(dS * dS) + wx(sj(dS * dS)))
             amag = f32((p.visc_smag / math.pi) ** 2) * dxt * dyt * xp.sqrt(dT * dT + dS2)
             # Smagorinsky acts on the zonal stress only and at most a third of
@@ -755,12 +1088,72 @@ class OceanModel:
         axq = f32(0.25) * (axT + ex(axT) + nj(axT) + nj(ex(axT)))
         ayq = f32(0.25) * (ayT + ex(ayT) + nj(ayT) + nj(ex(ayT)))
         fx = xp.where(tm, axT * (u - wx(u)) / dxt, f32(0.0))
+        if self.tripolar:
+            fy = xp.where(um & self.nj_us(um), ayq * (nj_uv(u) - u) / g32["dyq"], f32(0.0))
+            vu = (ex(fx) - fx) / dxu + (fy - sj(fy)) / dyu
+            gx = xp.where(vm & ex(vm), axq * (ex(v) - v) / g32["dxq"], f32(0.0))
+            gy = xp.where(tm, ayT * (v - sj(v)) / dyt, f32(0.0))
+            vv = (gx - wx(gx)) / dxv + (nj(gy) - gy) / dyv
+            return xp.where(um, vu, f32(0.0)), self._fold_v(xp.where(vm, vv, f32(0.0))).astype(f32)
         fy = xp.where(um & nj(um), ayq * (nj(u) - u) / dyv, f32(0.0))
         vu = (ex(fx) - fx) / dxu + (fy - sj(fy)) / dyu
         gx = xp.where(vm & ex(vm), axq * (ex(v) - v) / dxv, f32(0.0))
         gy = xp.where(tm, ayT * (v - sj(v)) / dyt, f32(0.0))
         vv = (gx - wx(gx)) / dxv + (nj(gy) - gy) / dyv
         return xp.where(um, vu, f32(0.0)), xp.where(vm, vv, f32(0.0))
+
+    def _biharmonic_viscosity(self, u, v, um, vm, tm, qmask):
+        """Griffies & Hallberg (2000) biharmonic Smagorinsky horizontal viscosity:
+        ``-nabla . (A_4 nabla (nabla^2 u))`` with exact tripolar north-fold parity.
+
+        Essential at eddy-permitting 1/4-deg (Gulf Stream / Kuroshio / Agulhas)
+        to dissipate grid-scale enstrophy without damping mesoscale eddies.
+        """
+        xp, g32, p = self.xp, self.g32, self.p
+        f32 = xp.float32
+        ex, wx, nj, sj = self.ex, self.wx, self.nj, self.sj
+        nj_us, nj_uv = self.nj_us, self.nj_uv
+        dxt, dyt, dxu, dyu, dxv, dyv = (g32[k] for k in ("dxt", "dyt", "dxu", "dyu", "dxv", "dyv"))
+        dxq = g32["dxq"] if self.tripolar else dxv
+        dyq = g32["dyq"] if self.tripolar else dyv
+
+        # Deformation rate D = sqrt(D_T^2 + D_S^2) at T-points
+        dT = (u - wx(u)) / dxt - (v - sj(v)) / dyt
+        dS = xp.where(qmask, (nj_uv(u) - u) / dyq + (ex(v) - v) / dxq, f32(0.0))
+        dS2 = f32(0.25) * (dS * dS + wx(dS * dS) + sj(dS * dS) + wx(sj(dS * dS)))
+        D = xp.sqrt(dT * dT + dS2)
+        del dT, dS, dS2
+        a4 = xp.maximum(f32(p.visc_biharmonic_min), f32(p.visc_biharmonic ** 2) * self.bih_delta4 * D)
+        a4 = xp.minimum(a4, self.bih_lim)
+        del D
+
+        # Pass 1: vector Laplacian (Lu, Lv) = nabla^2 (u, v)
+        fx1 = xp.where(tm, (u - wx(u)) / dxt, f32(0.0))
+        fy1 = xp.where(um & nj_us(um), (nj_uv(u) - u) / dyq, f32(0.0))
+        Lu = xp.where(um, (ex(fx1) - fx1) / dxu + (fy1 - sj(fy1)) / dyu, f32(0.0))
+        del fx1, fy1
+
+        gx1 = xp.where(vm & ex(vm), (ex(v) - v) / dxq, f32(0.0))
+        gy1 = xp.where(tm, (v - sj(v)) / dyt, f32(0.0))
+        Lv = xp.where(vm, (gx1 - wx(gx1)) / dxv + (nj(gy1) - gy1) / dyv, f32(0.0))
+        if self.tripolar:
+            Lv = self._fold_v(Lv).astype(f32)
+        del gx1, gy1
+
+        # Pass 2: -nabla . (A_4 nabla (Lu, Lv))
+        a4q = f32(0.25) * (a4 + ex(a4) + nj(a4) + nj(ex(a4)))
+        fx2 = xp.where(tm, a4 * (Lu - wx(Lu)) / dxt, f32(0.0))
+        fy2 = xp.where(um & nj_us(um), a4q * (nj_uv(Lu) - Lu) / dyq, f32(0.0))
+        bu = -xp.where(um, (ex(fx2) - fx2) / dxu + (fy2 - sj(fy2)) / dyu, f32(0.0))
+        del fx2, fy2, Lu
+
+        gx2 = xp.where(vm & ex(vm), a4q * (ex(Lv) - Lv) / dxq, f32(0.0))
+        gy2 = xp.where(tm, a4 * (Lv - sj(Lv)) / dyt, f32(0.0))
+        bv = -xp.where(vm, (gx2 - wx(gx2)) / dxv + (nj(gy2) - gy2) / dyv, f32(0.0))
+        if self.tripolar:
+            bv = self._fold_v(bv).astype(f32)
+        del gx2, gy2, Lv, a4, a4q
+        return bu, bv
 
     # -- GM --------------------------------------------------------------------
     def _gm(self, rhop, r_t, r_s, theta, salt, n2, hf, fmask, direction):
@@ -819,12 +1212,7 @@ class OceanModel:
         f = r.dtype.type
         return xp.maximum(f(0.0), xp.minimum(xp.minimum(f(2.0) * r, f(0.5) * (f(1.0) + r)), f(2.0)))
 
-    def _face_flux(self, q, T, vol, nb, nb2, pb, fmask, fmask_prev, fmask_next, dt):
-        """Flux-limited flux through the faces between a cell and its
-        neighbour ``nb`` (T > 0 toward the neighbour).  The limiter's ratio
-        and Courant number are float32 (the flux is a single value used by
-        both cells, so conservation does not depend on its precision); the
-        face value is float64."""
+    def _face_flux(self, q, T, vol, nb, nb2, pb, fmask, fmask_prev, fmask_next, dt, fold_y=False):
         xp = self.xp
         f32 = xp.float32
         pos = T >= 0.0
@@ -847,18 +1235,20 @@ class OceanModel:
         del c, lim
         face = up + corr * dd
         del up, corr, dd
-        return xp.where(fmask, T * face, 0.0)
+        flx = xp.where(fmask, T * face, 0.0)
+        if fold_y and self.tripolar:
+            flx = self._fold_v(flx)
+        return flx
 
     def _advect(self, theta, salt, vol, Tx, Ty, Tz, um, vm, tm, order):
         xp = self.xp
         dt = self.p.dt
         ex, wx, nj, sj = self.ex, self.wx, self.nj, self.sj
-        nz = theta.shape[0]
 
-        def up_k(a):  # value of level k+1 at level k (below)
+        def up_k(a):
             return xp.concatenate([a[1:], xp.zeros_like(a[:1])])
 
-        def down_k(a):  # value of level k-1 at level k
+        def down_k(a):
             return xp.concatenate([xp.zeros_like(a[:1]), a[:-1]])
 
         tm_below = up_k(tm)
@@ -869,32 +1259,45 @@ class OceanModel:
         # convergence is balanced by vertical outflow the x sweep alone can
         # drain the cell, and the GODAS spin-up went non-finite on day 3.)
         # The new volume is h_new * area to rounding, never an intermediate.
-        sweeps = (
-            (Tx, wx, (ex, lambda a: ex(ex(a)), wx, um, wx(um), ex(um))),
-            (Ty, sj, (nj, lambda a: nj(nj(a)), sj, vm, sj(vm), nj(vm))),
             # interface below level k; _face_flux takes T > 0 toward the
             # level below, so the upward transport enters negated.
-            (-Tz, down_k, (up_k, lambda a: up_k(up_k(a)), down_k, face_z, down_k(face_z),
-                           up_k(face_z))),
-        )
+        if self.tripolar:
+            sweeps = (
+                (Tx, wx, (ex, lambda a: ex(ex(a)), wx, um, wx(um), ex(um)), False),
+                (Ty, sj, (nj, self.nj2, sj, vm, sj(vm), self.nj_vs(vm)), True),
+                (-Tz, down_k, (up_k, lambda a: up_k(up_k(a)), down_k, face_z, down_k(face_z),
+                               up_k(face_z)), False),
+            )
+        else:
+            sweeps = (
+                (Tx, wx, (ex, lambda a: ex(ex(a)), wx, um, wx(um), ex(um)), False),
+                (Ty, sj, (nj, lambda a: nj(nj(a)), sj, vm, sj(vm), nj(vm)), False),
+                (-Tz, down_k, (up_k, lambda a: up_k(up_k(a)), down_k, face_z, down_k(face_z),
+                               up_k(face_z)), False),
+            )
+        if isinstance(vol, list):  # a holder (step): its volume is dropped here
+            vol = vol.pop()
         v = xp.where(tm, vol, 0.0)
         vsafe = xp.where(tm, vol, 1.0e-30)
+        del vol
         dv = xp.zeros_like(v)
-        for T, back, _ in sweeps:
+        for T, back, _, _ in sweeps:
             dv = dv + (T - back(T))
         v_new = v - dt * dv
         del dv
+        vol_out = xp.where(tm, v_new, 0.0)
         safe = xp.where(tm, v_new, 1.0)
+        del v_new
         out = []
-        for q in (theta, salt):   # one tracer at a time (memory)
+        for q in (theta, salt):
             acc = xp.zeros_like(q)
-            for T, back, args in sweeps:
-                f = self._face_flux(q, T, vsafe, *args, dt)
+            for T, back, args, fold_y in sweeps:
+                f = self._face_flux(q, T, vsafe, *args, dt, fold_y=fold_y)
                 acc = acc + (f - back(f))
                 del f
             out.append(xp.where(tm, (q * v - dt * acc) / safe, 0.0))
             del acc
-        return out[0], out[1], xp.where(tm, v_new, 0.0)
+        return out[0], out[1], vol_out
 
 
 def vertical_modes(grid, n2_profile, nmodes=2):

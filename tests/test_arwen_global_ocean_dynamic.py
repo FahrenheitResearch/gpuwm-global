@@ -22,6 +22,7 @@ from test_arwen_global_gf_default_d import analysis_back, gf_0_2_4
 
 from dataclasses import replace
 from datetime import datetime, timezone
+from conftest import as_0_4_0_absorber
 import hashlib
 import json
 from pathlib import Path
@@ -232,7 +233,7 @@ def test_every_shipped_config_hash_is_the_one_v0_2_1_wrote():
             assert load_config(config_root() / name).config_hash != digest, name
         else:
             # pinned before the 0.2.5 Grell-Freitas default D: compared at 0.2.4's GF
-            assert gf_0_2_4(analysis_back(load_config(config_root() / name),
+            assert gf_0_2_4(analysis_back(as_0_4_0_absorber(load_config(config_root() / name)),
                                           name)).config_hash == digest, name
 
 
@@ -284,6 +285,78 @@ def _dynamic_files(tmp_path):
     init_path = tmp_path / "ocean-init.npz"
     write_npz(init_path, arrays)
     return grid_path, init_path
+
+
+def test_the_coupled_door_runs_a_tripolar_grid_with_the_gfsv17_class_ocean(tmp_path, monkeypatch):
+    """dynamic_grid_kind = "tripolar_025" takes the GFSv17-class configuration and the grid's
+    barotropic substeps for its step (the stage-1 3600 s step blew up the 1/4 degree grid's
+    bipolar cap).  The smoke shortens only the step, to 20 s, so the 80 s run couples."""
+    import test_arwen_global_ocean_coupling as slabtest
+    from arwen_global import ocean_qflux
+    from arwen_global.checkpoint import read_checkpoint
+    from arwen_global.config import load_config
+    from arwen_global.ocean_dyn import coupler
+    from arwen_global.ocean_dyn.grid import sha256_of
+    from arwen_global.ocean_dyn.init import SCHEMA
+    from arwen_global.ocean_dyn.tripolar import idealized_tripolar
+    from arwen_global.runner import run
+
+    real = coupler.params_from_options
+    seen = {}
+
+    def short(options):
+        p = real(options)
+        seen["real"] = p
+        return replace(p, dt=20.0)
+
+    monkeypatch.setattr(coupler, "params_from_options", short)
+    start = datetime(2026, 1, 16, 11, 59, 20, tzinfo=timezone.utc)
+    base = load_config(slabtest.SMOKE)
+    grid, sst, ice = slabtest._smoke_climatology(tmp_path, base.truncation, base.dealias_factor)
+    clim = slabtest._climatology(tmp_path, grid, sst=sst, ice=ice)
+    qpath = tmp_path / "q.npz"
+    qpath.write_bytes(b"test q-flux")
+    qsha = hashlib.sha256(b"test q-flux").hexdigest()
+    shape = (int(grid.nlat), int(grid.nlon))
+    monkeypatch.setattr(ocean_qflux, "load_qflux",
+                        lambda path: slabtest.FakeQFlux(shape, flux=-20.0, sha256=qsha))
+    og = idealized_tripolar(nx=24, ny_south=3, ny_merc=8, ny_bipolar=6, nz=5, depth_m=1000.0)
+    grid_path = tmp_path / "ocean-grid-tripolar.npz"
+    og.write(grid_path)
+    T, S = _stratified(og)
+    tm = og.tmask
+    arrays = {"schema": SCHEMA, "theta": np.where(tm, T, 0.0), "salt": np.where(tm, S, 0.0),
+              "u": np.zeros((og.nz, og.ny, og.nx), np.float32),
+              "v": np.zeros((og.nz, og.ny, og.nx), np.float32),
+              "eta": np.zeros((og.ny, og.nx)), "valid_utc": "2026-01-16T11:59:20Z",
+              "provenance_json": json.dumps({"test": True, "grid_sha256": og.sha256}),
+              "sss_month": np.full((12, og.ny, og.nx), 34.9, np.float32),
+              "sponge_t": np.zeros((12, og.nz, 0, og.nx), np.float32),
+              "sponge_s": np.zeros((12, og.nz, 0, og.nx), np.float32),
+              "sponge_rows": np.zeros(0, np.int32)}
+    init_path = tmp_path / "ocean-init.npz"
+    write_npz(init_path, arrays)
+    options = OceanOptions(
+        declared=True, implicit=False, mode="dynamic", climatology=str(clim.path),
+        climatology_sha256=clim.sha256, slab_qflux=str(qpath), slab_qflux_sha256=qsha,
+        slab_depth=10.0, slab_relaxation_days=None, anomaly_reference="start",
+        anomaly_truncation=None, dynamic_grid=str(grid_path),
+        dynamic_grid_sha256=sha256_of(grid_path), dynamic_initial=str(init_path),
+        dynamic_initial_sha256=sha256_of(init_path), dynamic_grid_kind="tripolar_025",
+        sea_ice=SeaIceOptions(mode="match", record_interval_hours=1.0, new_ice_thickness_m=0.5))
+    cfg = slabtest._smoke(tmp_path, monkeypatch, start, options, "float64")
+    result = run(cfg, tmp_path / "out")
+    assert result["surface_boundary"]["ocean_mode"] == "dynamic"
+    p = seen["real"]
+    assert p.dt == 900.0 and not p.gm and p.mixing_stage2 and p.visc_biharmonic == 0.06
+    meta, arrays = read_checkpoint(tmp_path / "out" / "arwen_global_step00000008.npz")
+    assert meta["physics_metadata"][coupler.METADATA_KEY]["couplings"] == 3
+    stated = meta["physics_metadata"]["surface_boundary"]
+    params = stated.get("ocean_parameters") or stated["parameters"].get("ocean_parameters")
+    assert params["dt"] == 20.0 and params["substeps"] == og.barotropic_substeps(20.0)
+    # (the smoke's skin puts -9 C into the start's top levels through the cold-start match,
+    # so the range is the smoke's own; finite is what this run can show)
+    assert np.isfinite(arrays["physics__ocean_dyn_theta"]).all()
 
 
 @pytest.mark.parametrize("record_s", [30.0, 3600.0])

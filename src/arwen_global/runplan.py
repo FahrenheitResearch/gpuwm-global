@@ -2884,6 +2884,9 @@ def execute_plan(plan: RunPlan, *, events: EventStream,
 
         stages.begin("finalize")
         stages.commit_new_checkpoints()
+        # The receipt's named warnings, as the door prints them (cli._run).
+        for warning in result.get("warnings") or ():
+            stages.warn(warning["scope"], warning["message"])
         receipt = result.get("receipt_path")
         stages.end("finalize", receipt=receipt, status=result["status"])
         if result["status"] != "pass":

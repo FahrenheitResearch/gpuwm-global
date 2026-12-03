@@ -1417,6 +1417,12 @@ def test_native_mode_step_receives_the_dycore_absorber():
 
     cfg = load_config(CONFIG)
     model, state = build_model_and_cold_state(cfg)
+    # What is tested is the absorber's PLACEMENT, so it is named: the
+    # pressure ramp from 5000 Pa, whose decay is written out below.  0.5.0's
+    # default (the ln p ramp from 500 Pa) sits above every ring of this
+    # coarse 4-level smoke grid and would act on none.
+    model.sponge_base_pa = 5000.0
+    model.sponge_absorber_ramp = "pressure"
     g = model.grid_state(
         state.atmosphere, only=("u", "v", "p_half", "p_full")
     )

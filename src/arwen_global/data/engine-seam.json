@@ -2,7 +2,7 @@
   "schema": "gpuwm.arwen-global-engine-seam/v1",
   "engine": {
     "distribution": "gpuwm",
-    "version": "3.0.5"
+    "version": "3.0.8"
   },
   "files": [
     {
@@ -19,14 +19,14 @@
     },
     {
       "path": "gpuwm/config.py",
-      "size": 572010,
-      "sha256": "394cc2e661a0dc9fd2e57c78ddfd603412394e13b4da48b72a9803a6b14e62ea",
+      "size": 585128,
+      "sha256": "2e0b1b1bafd6b2dea944ecbf6152ddbd78b1ab060046fc6bc2c9aa204657c767",
       "reached": "DEFAULT_COLUMN_CHUNK, radiation_enabled, radiation_scheme_ids, RunConfig and SASE_PBL_SCHEME.  RunConfig IS constructed in carried npref, twice, inside its reference-state builders; no door of this package and no test calls those.  Against the cut revision the file differs by 1,130 lines at gpuwm 2.7.3 (308 at 2.7.0), 105 of them inside RunConfig, and RunConfig's own 2.7.0-to-2.7.3 movement is comment text with no field, default or validation changed.  From 2.8.0 to 2.8.5 RunConfig flips moist_cq to True and appends regional fields with off defaults; the native suite hands its schemes a namespace, never a RunConfig, and the four functions it binds here are unchanged"
     },
     {
       "path": "gpuwm/core/state.py",
-      "size": 90908,
-      "sha256": "643bb6f6ec2d9a8cfea7d04982bdd773e5e81615fb6c1c4e54bc8c221a1dbde1",
+      "size": 92785,
+      "sha256": "be2c2db50a7e1affcebd1a075458f4368eada24018144be567e4312f9b6030a3",
       "reached": "DTYPE, DomainState and the constants wdm6/sase read.  The DomainState constructor and init_at_rest are reached only from the same two reference-state builders in carried npref.  Against the cut revision the file differs by 141 lines at gpuwm 2.7.3 (100 at 2.7.0), 109 of them inside DomainState; the 2.7.0-to-2.7.3 movement is one comment in DomainState plus a scratch-arena dtype rule that widens what is accepted and an optional argument nothing here passes.  From 2.8.0 to 2.8.5 DomainState gains a device face-mass kernel and a host copy option, and init_at_rest an admission refusal; DTYPE is unchanged and the two builders still have no caller"
     },
     {
@@ -37,26 +37,26 @@
     },
     {
       "path": "gpuwm/core/preflight.py",
-      "size": 875331,
-      "sha256": "6804eb32021392043a1501e004dad997c3643eb7bffd119a30a82f39c490e89f",
+      "size": 905602,
+      "sha256": "f2e0e72480413b22ac5e591a97c07a8391b2f0ccf83506c4c0e5d5f13f3b32f6",
       "reached": "EXTERNAL_MARGIN_BYTES, device_memory_probe_reason, device_memory_probe_subprocess and MEASURED_LOCAL_MEMORY_PROFILE, which carried ntiedtke reads for its SM count"
     },
     {
       "path": "gpuwm/physics_compat.py",
-      "size": 194555,
-      "sha256": "abf82c46ebaac0d0eb0168c6d6ac66eef726dd22f89fa511e26378bdc31d9b52",
+      "size": 195238,
+      "sha256": "7bf18938491564baeed983650bf6650ae612da3ea707f0acb52656495a044688",
       "reached": "WRF_RRTMG_TO_RTE_RRTMGP and WRF_RRTMG_TO_RTE_RRTMGP_V1, two string tokens carried rrtmgp binds"
     },
     {
       "path": "gpuwm/physics_vertical_contract.py",
-      "size": 17607,
-      "sha256": "c92295f8eb009e345a0b2069762d8be5fe16593dacda2f3dd700bc26c550e2aa",
+      "size": 18728,
+      "sha256": "4c430ea218dc7ce1b7863b26067e6d7943315c95c0e44aaefe63db59a87e2c8d",
       "reached": "outside_vertical_bounds and refuse_vertical_levels, bound at module scope by carried ysu.  Nothing in this package binds MAX_RRTMGP_LAYERS, and carried rrtmgp does not reach this file"
     },
     {
       "path": "gpuwm/core/kf.py",
-      "size": 65937,
-      "sha256": "ee6d020166ad487fcac24cb65646ba1fa2e1a8b825d19afcd7e4353e610db6e0",
+      "size": 67736,
+      "sha256": "5e1b0193f5cd04ce06255d360284c70b716d7f1e2c222574976129d0022b637a",
       "reached": "_model_clock_dt, imported at module scope by carried gf, unchanged at 2.8.5.  KainFritsch moved (an adaptive-step cumulus period and uncleared output buffers) and is bound by carried physics only at cu_physics=1, which the native suite never selects"
     },
     {
@@ -67,8 +67,8 @@
     },
     {
       "path": "gpuwm/data_assets.py",
-      "size": 29277,
-      "sha256": "cc14d092871779bd06b03e4363ca7b0c5877223cec74e2b7f0d5f377a5b529f8",
+      "size": 29608,
+      "sha256": "1354d2b232f4fef3b76b5c8304304ddab7726096045820e6adbe663a0a9da245",
       "reached": "rrtmgp_data_dir and require_companion_member, called by carried rrtmgp at MODULE scope: the companion data wheel is an import requirement of the physics driver, not merely a run requirement"
     },
     {
@@ -91,14 +91,14 @@
     },
     {
       "path": "gpuwm/core/microphysics.py",
-      "size": 102641,
-      "sha256": "1c89e68457a81381376bf7b564a8795a7a18f24b9362594ff5ba6240a70eb3ca",
+      "size": 103265,
+      "sha256": "0c95611d0ccda040546199bef8a65e2c38b17899a53ee9b66293be3d3f73cf3a",
       "reached": "MicrophysicsDiagnostics and its siblings, reached only through morrison.apply, which this package never calls"
     },
     {
       "path": "gpuwm/core/refl.py",
-      "size": 74584,
-      "sha256": "605365fda50b3e3a16124fee6c038bee5b6684a34f045f594be0aef088f463c7",
+      "size": 79948,
+      "sha256": "42ce90e7e0d34e4212ece1119d324ada248cd47704c7c9418ab74692435382de",
       "reached": "the reflectivity constants carried npref's mirrors read"
     },
     {
@@ -157,8 +157,8 @@
     },
     {
       "path": "gpuwm/core/noahmp_runtime.py",
-      "size": 153820,
-      "sha256": "d5c1ae1678444138da038b5647142eeca6f85f9dc213088636e31bd74fa7d7a3",
+      "size": 167243,
+      "sha256": "45401e5458b86770870b526f7a633f10ca0a9ee47471a00c12d1789ad6102afb",
       "reached": "the Noah-MP state and diagnostic inventories, its cold start and its step.  This model runs Noah, so they are bound at import and never called"
     },
     {
@@ -169,8 +169,8 @@
     },
     {
       "path": "gpuwm/core/mynn_pbl_runtime.py",
-      "size": 25206,
-      "sha256": "e4ab4512af8daa40a2f3d380b930b905e82b4ff43aa31e03bda7f83355fd823b",
+      "size": 27542,
+      "sha256": "90a9aebd4e3787c8ab60e9a67eb969a186162a2ec890a3a8b8d1ad332cf90ee9",
       "reached": "the MYNN PBL inventories, mynn_pbl_step and validate_mynn_tendencies.  This model runs YSU, so they are bound at import and never called"
     },
     {
@@ -211,14 +211,14 @@
     },
     {
       "path": "gpuwm/ingest/wrf_ozone.py",
-      "size": 22459,
-      "sha256": "420d91b5603acc6eb96ec72e22b0a328fc4c0934460cee7b4f1e1b1792932350",
+      "size": 24717,
+      "sha256": "659fe66d2ff7457961c5ab81dc2c2b47dc9846714c21188b3fe68e3635c4edad",
       "reached": "load_ozone_climatology and _ozone_time_weights: the CAM zonal-monthly ozone climatology WRF and MPAS-A ship, read by date, latitude and pressure by the carried radiation (core/rrtmgp.py, the default ozone from 0.1.4)"
     },
     {
       "path": "gpuwm/ingest/soil.py",
-      "size": 97968,
-      "sha256": "793a56e45630b41ca3b675758997e00460b3f7d70f8b8a9b226de0edfa7c2844",
+      "size": 99123,
+      "sha256": "87609314c884db1bf0f467ad85fb1fbcb422c9e08e163b73bf2d193d4a52cb7a",
       "reached": "NOAH_LAYER_THICKNESS_M, the four Noah layer depths every land-surface step is handed.  The file differs from the graded tree by 165 lines and the array is identical in both"
     },
     {
@@ -247,8 +247,8 @@
     },
     {
       "path": "gpuwm/core/rrtmg_legacy.py",
-      "size": 155116,
-      "sha256": "0f72333ead7b3b7599ec4a417c9465cd9ca0cd896743720eb2393a48f7bf07d4",
+      "size": 158136,
+      "sha256": "409f6ae28f1f7fecdd9c9501ffe7579c430e78a6eff6b70e424d6e8152447200",
       "reached": "RRTMGLegacyRadiation, imported inside the radiation selector at ra_lw=ra_sw=4 with the legacy variant.  The native adapter admits radiation='rrtmgp' only, which is why its 177 differing lines at gpuwm 2.7.3 (157 at 2.7.0) are not this model's physics"
     },
     {
@@ -295,8 +295,8 @@
     },
     {
       "path": "gpuwm/kernel_compile_notice.py",
-      "size": 19384,
-      "sha256": "b7472ddc80980131216e9f9a8fb48d442ff97024e6b35d45647f82bdc16c26d1",
+      "size": 22604,
+      "sha256": "45c37684964cddc7d3bc7cdb1a4de61aae2c75276b7a28c28ca76721599d32ec",
       "reached": "observe_module_compile, the context carried terrain_drag compiles its module inside, as the engine's own launcher does.  It prints and times a first compile and moves no number"
     }
   ]

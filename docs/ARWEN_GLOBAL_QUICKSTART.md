@@ -26,17 +26,16 @@ ArWen product.
 
 - **A CUDA card the door admits.** The door prices this day at 8.96 GiB
   of card and refuses before it allocates anything when the card has less
-  free; a 16 GB card holds it. Measured (RTX 5070 Ti, 2026-11-23): 5.63
-  GiB live at the run's peak, its pool 6.80 GiB. There is a no-card
+  free; a 16 GB card holds it. Measured (a 24 GB sm_89 card, 2026-12-01):
+  5.63 GiB live at the run's peak, its pool 6.88 GiB. There is a no-card
   rehearsal at the bottom of this page.
 - **About 18 GB of host memory** while the statics are built (17.2 GiB
-  peak resident, measured); the forecast itself took about 4.5 GB.
+  peak resident, measured).
 - **About 47 GB of disk** in your home: the geography archive 33.6 GB, the
   day's nine checkpoints 12.3 GB, the engine's bridges 0.47 GB and the
-  analysis 0.47 GB, with 2.9 GB more if you score the run. The install
-  takes 3.3 GB, and pip keeps a 2.0 GB download cache.
-- **About 5.5 GB of download**: the install 2.04 GB, the geography
-  2.75 GB, the analysis 0.48 GB and the bridges 0.19 GB.
+  analysis 0.47 GB.
+- **Downloads** besides the install: the geography 2.75 GB, the
+  analysis 0.47 GB and the bridges 0.19 GB.
 - **No credentials.** GDAS, the geography mirror and the release assets
   are public.
 
@@ -129,8 +128,7 @@ truncation and carry no vertical levels at all**. Trimming `[vertical]`
 cannot make a tables-bound configuration fit. They are also built in
 float64 on the *host* whatever the device precision is, so the host figure
 does not halve with `precision = "float32"` -- but the build streams one
-order band at a time, so at T533 that host peak is 0.21 GiB rather than
-the 9.4 GiB the dense float64 squares once needed.
+order band at a time, so at T533 that host peak is 0.21 GiB.
 
 ## 4. Run the forecast
 
@@ -153,8 +151,7 @@ nine files, `out/t255-day/arwen_global_step00000000.npz` through
 `...step00000288.npz` (1.46 GB each after the first, 12.3 GB for the day), plus `diagnostics.jsonl` and a
 self-hashed `arwen-global-receipt.json`. The run prints the largest wind and
 `total_water`, the global mean of every water store it books (the
-atmosphere's share is about 27 kg/m²; the rest is soil water and the
-500 kg/m² surface reservoir), as it goes. `gpuwm-global check-receipt`
+atmosphere, the soil water and the 500 kg/m² surface reservoir), as it goes. `gpuwm-global check-receipt`
 validates the receipt, `gpuwm-global run --help` has the rest, and
 `--restart` continues from a checkpoint.
 
@@ -219,8 +216,8 @@ file no shipped experiment reads. The forecast clock is read off the
 analysis frame, so the solar geometry, the run receipt and every tape's
 valid time follow the cycle you fetched.
 
-GDAS publishes on the 00/06/12/18 UTC grid and lags its cycle by about seven
-hours. An older cycle still fetches: anything past the operational window
+GDAS publishes on the 00/06/12/18 UTC grid, some hours after its cycle time.
+An older cycle still fetches: anything past the operational window
 goes straight to the AWS archive rung. That rung reaches back to
 2021-03-22 12Z, the first cycle in the archive's `atmos/` layout; for an
 earlier cycle the readiness probe answers "waiting" rather than refusing.
@@ -250,7 +247,7 @@ its own, so `--start-date` names one.
 
 **Measured.** Every command on this page was run as printed from the
 installed wheel in a clean container with an empty home, as a first account
-and as a second account sharing the install (2026-11-22, on an RTX 4090 shared with other processes; the second account's step-288 checkpoint matched the first account's in all 135 state arrays). The `run` ->
+and as a second account sharing the install (2026-11-22). The `run` ->
 `export` -> `render` chain is also exercised end to end at smoke truncation
 on the CPU backend, against the real renderer binary, by
 `tests/test_arwen_global_quickstart.py`, which also pins the shipped day's

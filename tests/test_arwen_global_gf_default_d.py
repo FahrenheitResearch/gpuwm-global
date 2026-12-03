@@ -10,6 +10,7 @@ added.  The hashes are pinned in tests/data/gf_default_d_hashes_before.json.
 """
 from __future__ import annotations
 
+from conftest import as_0_4_0_absorber
 import json
 from pathlib import Path
 
@@ -39,6 +40,15 @@ SETTLS_DEPARTURE_FROM_0_2_5 = {
 DRAG_AFTER_THE_PINS = {
     "arwen_global_gdas_t533_native_sl_si_24h", "arwen_global_gdas_t533_native_sl_si_wall",
     "arwen_global_gdas_t799_native_sl_si_wall", "arwen_global_gdas_t1023_native_sl_si_24h",
+}
+
+
+#: Days that run Grell-Freitas and came after the pins, so they have no 0.2.4
+#: hash to bring back: 0.5.0's opt-in 127-level default-suite days, which run
+#: the shipped T255 and T383 physics on NOAA's 127-level grid.
+GF_SINCE_THE_PINS = {
+    "arwen_global_gdas_t255_l127_24h",
+    "arwen_global_gdas_t383_l127_24h",
 }
 
 
@@ -81,11 +91,14 @@ def analysis_back_text(lines, name):
 
 
 def gf_0_2_4(cfg):
-    """``cfg`` with the three Grell-Freitas options at their 0.2.4 values: a
-    pinned hash recorded before the 0.2.5 default D is compared with this.
-    A config without native options is returned as it is."""
+    """``cfg`` as 0.2.4 read it: the three Grell-Freitas options at their 0.2.4
+    values and the top absorber of every release before 0.5.0
+    (conftest.as_0_4_0_absorber).  A pinned hash recorded before the 0.2.5
+    default D is compared with this.  A config without native options keeps
+    its native options as they are."""
     from dataclasses import replace
 
+    cfg = as_0_4_0_absorber(cfg)
     if cfg.physics_mode != "arwen-native" or not cfg.native_adapter_options:
         return cfg
     return replace(cfg, native_adapter_options={**dict(cfg.native_adapter_options), **GF_0_2_4})
@@ -145,17 +158,18 @@ def test_exactly_the_configs_that_run_gf_are_pinned():
             continue
         if _runs_gf(cfg):
             runs_gf.add(name.removesuffix(".toml"))
-    assert runs_gf == set(BEFORE)
+    assert runs_gf == set(BEFORE) | GF_SINCE_THE_PINS
 
 
 def test_each_gf_config_moves_and_the_three_0_2_4_values_bring_its_hash_back(tmp_path):
     for name, digest in BEFORE.items():
         shipped = load_config(config_root() / f"{name}.toml")
         assert shipped.config_hash != digest, name
-        assert _back(tmp_path, name).config_hash == digest, name
+        assert as_0_4_0_absorber(_back(tmp_path, name)).config_hash == digest, name
 
 
 def test_the_helper_and_the_three_written_lines_give_the_same_hash(tmp_path):
     name = "arwen_global_gdas_t255_native_sl_si_24h"
     shipped = load_config(config_root() / f"{name}.toml")
-    assert gf_0_2_4(shipped).config_hash == _back(tmp_path, name).config_hash == BEFORE[name]
+    assert (gf_0_2_4(as_0_4_0_absorber(shipped)).config_hash
+            == as_0_4_0_absorber(_back(tmp_path, name)).config_hash == BEFORE[name])

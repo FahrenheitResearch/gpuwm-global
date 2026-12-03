@@ -528,6 +528,18 @@ def check_restart_identity(expected: dict | None, physics_metadata: dict, label:
     if expected is None and found is None:
         return
     if expected != found:
+        # Guard for the bottom-sliver currents (fix/050-dynamic-ocean-drake): a dynamic-ocean
+        # checkpoint written before the fix names no bottom_sliver_frac and would continue as
+        # different physics; say so by name rather than as "another ocean boundary".
+        want = (expected or {}).get("ocean_parameters") or {}
+        had = (found or {}).get("ocean_parameters") or {}
+        if "bottom_sliver_frac" in want and had and "bottom_sliver_frac" not in had:
+            raise ValueError(
+                f"{label} was written by a dynamic ocean before 0.5.0's bottom-sliver fix (a "
+                "bottom face thinner than half its level now moves with the face above it); "
+                "continued here its ocean would be different physics. Run the forecast again "
+                "from its start with this release, or continue it with the release that wrote it")
+
         def brief(block):
             if block is None:
                 return "none"

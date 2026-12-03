@@ -290,7 +290,10 @@ def test_tripwire_set_evaluates_ratios_directions_and_history():
     assert wires.evaluate_spectra(sample(10, [1.0, 1.0])) == []
     assert wires.evaluate_spectra(sample(20, [1.0, 1.0])) == []
     assert wires.evaluate_spectra(sample(30, [1.0, 1.5])) == []
-    grown = wires.evaluate_spectra(sample(40, [1.0, 3.0]))
+    # The growth must be held: 2.57 at one sample after 1.5 at the one before is not a trip ...
+    assert wires.evaluate_spectra(sample(40, [1.0, 3.0])) == []
+    # ... and the level holding it at the next sample (3.69) is; the value is the smaller of the two.
+    grown = wires.evaluate_spectra(sample(50, [1.0, 6.0]))
     assert [t["tripwire"] for t in grown] == ["spectral_top_decile_growth"]
     assert grown[0]["term"] == "top_decile_kinetic_energy_level_1"
     assert grown[0]["value"] == pytest.approx(3.0 / ((1.0 + 1.0 + 1.5) / 3.0))

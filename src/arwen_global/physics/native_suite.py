@@ -72,10 +72,18 @@ def native_component_order(options: NativePhysicsOptions) -> tuple[str, ...]:
     """The components this options set actually runs, in call order."""
     component = options.cumulus_component
     order = list(NATIVE_COMPONENT_ORDER)
+    if getattr(options, "land_surface", "noah") != "noah":
+        order[2] = str(options.land_surface)
+    if getattr(options, "pbl", "ysu") != "ysu":
+        order[3] = str(options.pbl)
+    if getattr(options, "microphysics", "morrison") != "morrison":
+        order[5] = str(options.microphysics)
     if component is None:
         del order[CUMULUS_SLOT]
     else:
         order[CUMULUS_SLOT] = component
+        if getattr(options, "shallow_cumulus", "none") != "none":
+            order.insert(CUMULUS_SLOT + 1, str(options.shallow_cumulus))
     return tuple(order)
 
 
@@ -114,6 +122,9 @@ class ArwenCudaColumnSuite:
         "maximum_open_water_evaporation_day_kg_m2": MAX,
         "maximum_open_water_evaporation_last_day_kg_m2": MAX,
         "open_water_evaporation_exceeds_ceiling": MAX,
+        # tempo_water_closure = "trim" (native_runtime._trim_created_water).
+        "maximum_tempo_water_trimmed_kg_m2": MAX,
+        "tempo_water_trimmed_columns": COUNT,
     }
     #: Namespace metadata keys that are NOT the same on every band: the
     #: three call counters a band without the columns they count does not
@@ -208,7 +219,15 @@ class ArwenCudaColumnSuite:
 
     def _native_cfg(self, dt_s: float):
         return SimpleNamespace(
-            mp_physics=10,
+            # Read by the radiation's cloud optics (core.rrtmgp
+            # cloud_optics_scheme) and by the engine's SAS and NSCV (their
+            # cloud species, the same for 8 and 10).  8, the Thompson
+            # family's optics, only where tempo_cloud_optics asks for it:
+            # handed to every TEMPO run it moved 0.4.0's TEMPO route from its
+            # first radiation call under an unchanged config hash.
+            mp_physics=(8 if (self.options.microphysics == "tempo"
+                              and self.options.tempo_cloud_optics == "thompson")
+                        else 10),
             bl_pbl_physics=1,
             icloud_bl=0,
             wrf_rrtmg_compatibility=self.options.wrf_rrtmg_compatibility,
@@ -227,7 +246,10 @@ class ArwenCudaColumnSuite:
             # reads it; New Tiedtke is handed the per-column Gaussian
             # spacing by the runtime instead); clos_choice 0 is the
             # 16-member ensemble, the only oracle-covered closure.
-            cu_physics={"gf": 3, "ntiedtke": 16}.get(self.options.cumulus_scheme, 0),
+            cu_physics={"gf": 3, "ntiedtke": 16, "gfs_sas": 94}.get(self.options.cumulus_scheme, 0),
+            cudt_minutes=0.0,
+            sas_pgcon=float(self.options.sas_pgcon),
+            shalconv=int(self.options.sas_shalconv),
             dx=float(self.options.dx_m),
             dy=float(self.options.dx_m),
             ishallow=int(self.options.gf_ishallow),
@@ -756,6 +778,13 @@ class ArwenCudaColumnSuite:
         prof = profiler_of(self)
         exchange.validate()
         xp = self._array_module()
+        if self._runtime is None:
+            # An option run in the engine (Noah-MP, SAS, NSCV, the GSL drag,
+            # ...) is refused by name on an engine that lacks it, before any
+            # state is allocated (physics_suites.ENGINE_REQUIREMENTS).
+            from .physics_suites import refuse_missing_engine
+
+            refuse_missing_engine(self.options)
         with prof.section("batch_in"):
             batch = NativeColumnBatch.from_exchange(exchange, xp)
         # All subsequent writes are to this copy and to a copied PhysicsState.

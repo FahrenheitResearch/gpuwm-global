@@ -410,7 +410,8 @@ def _radiation_once(world_sun):
         radiation_column_chunk=512, radiation_validation_mode="fused",
         greenhouse_gas_overrides=lambda valid=None: None, ozone="cam-zonal-monthly",
         radiation_cloud_inhomogeneity="none", radiation_liquid_radius="scheme",
-        ghg_year="start", radiation_between="hold")
+        ghg_year="start", radiation_between="hold", radiation_cloud_fraction="xu-randall",
+        radiation_convective_cloud="none", microphysics="morrison")
     runtime = NativePhysicsRuntime(options, modules={"arwen_global.core.rrtmgp": module})
     runtime.world_sun = world_sun
     plane = np.zeros((2, 3))

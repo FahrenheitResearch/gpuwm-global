@@ -157,14 +157,36 @@ def module_source_int_defines(
             + (_KDIR / f"{name}.cu").read_text(encoding=_ENCODING))
 
 
+from ..launch_observer import observe as _observe  # noqa: E402
+
+
 @lru_cache(maxsize=None)
-def get_kernel(name: str, func: str):
-    """Return one stable CuPy function wrapper per raw-kernel symbol."""
+def _get_kernel_cached(name: str, func: str):
     return load_module(name).get_function(func)
 
 
 @lru_cache(maxsize=None)
+def _get_kernel_int_defines_cached(
+        name: str, func: str, defines: tuple[tuple[str, int], ...]):
+    return load_module_int_defines(name, defines).get_function(func)
+
+
+def get_kernel(name: str, func: str):
+    """Return one stable CuPy function wrapper per raw-kernel symbol.
+
+    With the launch-observer slot empty (the default) this is the cached
+    handle itself; see :mod:`arwen_global.core.launch_observer`.
+    """
+    return _observe(name, func, _get_kernel_cached(name, func))
+
+
 def get_kernel_int_defines(
         name: str, func: str, defines: tuple[tuple[str, int], ...]):
     """Return a cached kernel compiled with validated integer definitions."""
-    return load_module_int_defines(name, defines).get_function(func)
+    return _observe(name, func, _get_kernel_int_defines_cached(name, func, defines))
+
+
+get_kernel.cache_clear = _get_kernel_cached.cache_clear
+get_kernel.cache_info = _get_kernel_cached.cache_info
+get_kernel_int_defines.cache_clear = _get_kernel_int_defines_cached.cache_clear
+get_kernel_int_defines.cache_info = _get_kernel_int_defines_cached.cache_info

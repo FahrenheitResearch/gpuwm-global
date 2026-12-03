@@ -14,6 +14,7 @@ from test_arwen_global_gf_default_d import NEWTON_LS_BACK, NEWTON_LS_FROM_0_2_5,
 
 from types import SimpleNamespace
 
+from conftest import as_0_4_0_absorber
 import pytest
 
 from arwen_global.config import load_config
@@ -42,6 +43,19 @@ DRAG_ON = {
     # 0.4.0's opt-in 80-level days carry the drag the default day carries.
     "arwen_global_gdas_t255_l80_satmedmf_scinocca_24h",
     "arwen_global_gdas_t255_l80_ysu_scinocca_24h",
+    # The experimental tempo_edmf days: their suite sets orographic_drag =
+    # "gsl" (WRF gwd_opt = 3), which reads the same sub-grid cache.
+    "arwen_global_gdas_t127_tempo_edmf_24h",
+    "arwen_global_gdas_t255_tempo_edmf_24h",
+    # 0.5.0's opt-in 127-level days are the T255, T255 tempo_edmf and T383
+    # days on NOAA's 127-level grid, with the drag those days carry.
+    "arwen_global_gdas_t255_l127_24h",
+    "arwen_global_gdas_t255_l127_tempo_edmf_24h",
+    "arwen_global_gdas_t383_l127_24h",
+    # The T383 and T574 tempo_edmf days on that grid: the T255 tempo_edmf
+    # day at those truncations, with its drag.
+    "arwen_global_gdas_t383_l127_tempo_edmf_24h",
+    "arwen_global_gdas_t574_l127_tempo_edmf_24h",
 }
 
 
@@ -188,4 +202,5 @@ def test_stating_the_drag_off_brings_back_each_high_resolution_day_s_0_2_5_hash(
             path.write_text(text.replace(old, new), encoding="utf-8")
             off = load_config(path)
             assert not config_turns_the_drag_on(off), (name, spelling)
-            assert off.config_hash == digest, (name, spelling)
+            # 0.5.0's top absorber (a defect fix) came after the pins too.
+            assert as_0_4_0_absorber(off).config_hash == digest, (name, spelling)

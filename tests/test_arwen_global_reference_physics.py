@@ -674,6 +674,12 @@ def test_dycore_absorber_reproduces_the_v7_physics_placement_bit_for_bit():
 
     cfg = load_config(CONFIG)
     model, state = build_model_and_cold_state(cfg)
+    # The v7 oracle is the absorber v7 ran: the pressure ramp from 5000 Pa,
+    # every release's before 0.5.0 and selectable by name since.  0.5.0's
+    # default (the ln p ramp from 500 Pa) would also act on none of this
+    # coarse smoke grid's rings.
+    model.sponge_base_pa = 5000.0
+    model.sponge_absorber_ramp = "pressure"
     # A resolvable top-level wave anomaly in the SPECTRAL state, so the
     # absorber has structure to remove on both paths.
     g = model.grid_state(state.atmosphere, only=("u", "v"))

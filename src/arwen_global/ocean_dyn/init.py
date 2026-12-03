@@ -7,10 +7,17 @@ schema :data:`SCHEMA`):
   (GRIB1, arwen_global.ocean_dyn.grib1), interpolated linearly in time
   between the two pentads whose centres bracket the valid time (a pentad
   dated D is the mean of D-4 .. D, centred on D-2 days);
-* each GODAS level creep-filled over land (iterative neighbour averaging),
-  then interpolated linearly in depth to the model's level centres and
-  bilinearly to its T, U and V points; below GODAS's deepest level (4478 m)
-  the WOA23 1991-2020 annual climatology;
+* temperature and salinity from the sources' own water only
+  (:func:`compose_start`): GODAS where it has water at a cell's depth
+  (linear in depth, bilinear over its wet points), else GODAS's water at
+  the same depth carried through the model's own water (never across
+  land); where none reaches (below GODAS's deepest level, 4,478 m, or in a
+  basin closed at that depth), the cell above plus the WOA23 1991-2020
+  annual climatology's change with depth (its in-situ temperature taken to
+  potential temperature);
+* velocities: each GODAS level creep-filled over land (iterative neighbour
+  averaging), then interpolated linearly in depth to the model's level
+  centres and bilinearly to its U and V points;
 * the velocities' depth mean removed (the barotropic flow is the model's own
   to spin up; GODAS's on its own sea floor would start a barotropic shock),
   the free surface GODAS's SSHG less its area mean;
@@ -139,6 +146,283 @@ def _woa(path, var):
     return data[..., order], z, lat, (lon % 360.0)[order]
 
 
+def woa_potential_temperature(t_path, s_path):
+    """WOA23 temperature as potential temperature (deg C), on WOA23's own
+    grid: ``t_an`` is in-situ temperature (warmer than potential by about
+    0.1 K at 1,500 m and 0.45 K at 4,600 m), and this model's temperature is
+    potential.  The pressure is the model's own nominal pressure of the
+    depth (rho0 g z).  Returns (theta, depth, lat, lon)."""
+    from .eos import potential_temperature
+    from .grid import GRAVITY, RHO0
+
+    t, z, lat, lon = _woa(t_path, "t_an")
+    s, _, _, _ = _woa(s_path, "s_an")
+    p_dbar = (RHO0 * GRAVITY * z / 1.0e4)[:, None, None]
+    return potential_temperature(t, np.where(np.isfinite(s), s, 35.0), p_dbar), z, lat, lon
+
+
+#: carried water lighter than the cell above it by more than this is refused
+#: (compose_start); smaller differences are the rounding of averaged
+#: neighbours in a well-mixed layer, and refusing them hands a whole mixed
+#: layer to WOA23's change with depth
+INVERSION_KG_M3 = 0.01
+
+#: the start's temperature and salinity, as its provenance states them
+START_RULE = ("GODAS where it has water at the cell's depth, else GODAS's water at that depth carried "
+              "through the model's own water; where none reaches, the cell above plus WOA23 annual's "
+              "change with depth (potential temperature)")
+
+#: a model cell takes a source's water when at least this share of the
+#: source's interpolation weight at its depth is wet source water
+COVER = 0.5
+
+
+def _interp_depth_masked(field, valid, src_z, dst_z):
+    """``(value, valid)`` at ``dst_z`` from the source levels that hold water
+    (axis 0): linear between two wet levels, the upper level's value where the
+    source's floor lies between them, nothing below the deepest wet level or
+    beyond the source's deepest level (never the deepest water carried down)."""
+    shape = (dst_z.size,) + field.shape[1:]
+    out = np.zeros(shape)
+    ok = np.zeros(shape, dtype=bool)
+    f = np.where(valid, field, 0.0)
+    for k, z in enumerate(dst_z):
+        if z <= src_z[0]:
+            out[k], ok[k] = f[0], valid[0]
+        elif z <= src_z[-1]:
+            j = int(np.searchsorted(src_z, z) - 1)
+            t = (z - src_z[j]) / (src_z[j + 1] - src_z[j])
+            both = valid[j] & valid[j + 1]
+            out[k] = np.where(both, f[j] * (1 - t) + f[j + 1] * t, f[j])
+            ok[k] = valid[j]
+    return out, ok
+
+
+def masked_to_points(field, src_z, dst_z, horizontal, *, steps=False):
+    """A source's water at the model's levels and points: ``(value, cover)``,
+    the value from wet source points only (NaN where none) and ``cover`` the
+    wet share of the interpolation weight.  ``horizontal`` interpolates a
+    (nz, nlat, nlon) array of the source to the points.  With ``steps``, also
+    the change from the level above, each source column's own change, weighed
+    over the source columns that have water at the level (so where a column
+    ends, its neighbours' water does not enter as a change with depth)."""
+    valid = np.isfinite(field)
+    v, ok = _interp_depth_masked(field, valid, src_z, dst_z)
+    # the divisions in place (the same quotients; on the 1/4 degree grid each array
+    # at the model's points is 0.9 GB)
+    value = horizontal(np.where(ok, v, 0.0))
+    cover = horizontal(ok.astype(np.float64))
+    has = cover > 0.0
+    np.divide(value, np.where(has, cover, 1.0), out=value)
+    value[~has] = np.nan
+    del has
+    if not steps:
+        return value, cover
+    both = np.zeros_like(ok)
+    both[1:] = ok[1:] & ok[:-1]          # a column's change counts only where it has water at both levels
+    d = np.zeros_like(v)
+    d[1:] = np.where(both[1:], v[1:] - v[:-1], 0.0)
+    w = horizontal(both.astype(np.float64))
+    step = horizontal(d)
+    has = w > 0.0
+    np.divide(step, np.where(has, w, 1.0), out=step)
+    step[~has] = np.nan
+    del has, w
+    step[0] = 0.0
+    return value, cover, step
+
+
+def fill_through_water(field, defined, wet, *, fold=False, max_iter=2000):
+    """Fill the wet cells of a level that have no value by repeated averaging
+    of their defined wet 4-neighbours (periodic in x; with ``fold`` the last
+    row joins itself reversed, the tripolar fold).  Water only: a value never
+    crosses land.  NaN where no defined water reaches."""
+    return fill_through_water_many((field,), defined, wet, fold=fold, max_iter=max_iter)[0]
+
+
+def fill_through_water_many(fields, defined, wet, *, fold=False, max_iter=2000):
+    """:func:`fill_through_water` of several fields of one level that share
+    ``defined`` (the start's temperature and salinity), in one pass.
+
+    Each pass fills the wet cells next to the water filled in the pass before
+    (a cell takes the mean of its filled wet neighbours: west + east, then
+    south, north and across the fold, in that order, the unfilled ones adding
+    0), so only that front is visited: the work is the number of cells filled,
+    not the passes times the level (on the 1/4 degree tripolar grid a deep
+    level is filled across the whole ocean in up to ``max_iter`` passes).  The
+    values are the same, to the bit, as averaging the whole level each pass."""
+    wet = np.asarray(wet, dtype=bool)
+    ny, nx = wet.shape
+    ok = (np.asarray(defined, dtype=bool) & wet).ravel()
+    vals = [np.where(defined, np.asarray(f, dtype=np.float64), 0.0).ravel() for f in fields]
+    wetf = wet.ravel()
+    mark = np.zeros(ny * nx, dtype=bool)
+    front = np.flatnonzero(ok)
+    for _ in range(max_iter):
+        if front.size == 0:
+            break
+        j, i = np.divmod(front, nx)
+        parts = [j * nx + (i - 1) % nx, j * nx + (i + 1) % nx, front[j >= 1] - nx, front[j < ny - 1] + nx]
+        if fold:
+            top = front[j == ny - 1]
+            parts.append((ny - 1) * nx + (nx - 1 - (top - (ny - 1) * nx)))
+        nb = np.concatenate(parts)
+        nb = nb[wetf[nb] & ~ok[nb]]
+        if nb.size == 0:
+            break
+        # each cell once, in order (a mark plane read over the span the front touches)
+        mark[nb] = True
+        lo, hi = int(nb.min()), int(nb.max()) + 1
+        cand = np.flatnonzero(mark[lo:hi]) + lo
+        mark[cand] = False
+        cj, ci = np.divmod(cand, nx)
+        west, east = cj * nx + (ci - 1) % nx, cj * nx + (ci + 1) % nx
+        south_in, north_in = cj >= 1, cj < ny - 1
+        south = np.where(south_in, cand - nx, cand)
+        north = np.where(north_in, cand + nx, cand)
+        okf = lambda idx: ok[idx].astype(np.float64)  # noqa: E731
+        n = okf(west) + okf(east)
+        n = np.where(south_in, n + okf(south), n)
+        n = np.where(north_in, n + okf(north), n)
+        if fold:
+            last = cj == ny - 1
+            across = np.where(last, (ny - 1) * nx + (nx - 1 - ci), cand)
+            n = np.where(last, n + okf(across), n)
+        new = []
+        for f in vals:
+            fo = lambda idx: f[idx] * ok[idx]  # noqa: E731  (an unfilled cell adds 0, as f * ok)
+            s = fo(west) + fo(east)
+            s = np.where(south_in, s + fo(south), s)
+            s = np.where(north_in, s + fo(north), s)
+            if fold:
+                s = np.where(last, s + fo(across), s)
+            new.append(s / np.maximum(n, 1.0))
+        for f, v in zip(vals, new):
+            f[cand] = v
+        ok[cand] = True
+        front = cand
+    ok = ok.reshape(ny, nx)
+    return [np.where(ok, f.reshape(ny, nx), np.nan) for f in vals]
+
+
+def sea_to_points(fields, sea, horizontal, wet, *, fold=False):
+    """2-D source fields at the model's points from the source's sea only, never
+    across land: a point takes the mean of the source's sea points in its
+    interpolation weight where they carry at least :data:`COVER` of it, and the
+    model's other wet points take that through the model's own water
+    (:func:`fill_through_water_many`; across the north fold with ``fold``).
+    ``horizontal`` interpolates a source plane to the points; where it gives NaN
+    (beyond the source's rows) nothing is filled.  NaN where no value reaches.
+
+    A fill over the source's land (``creep_fill`` before interpolating) carries
+    the water beyond a coast into a sea the source holds as land: GODAS has no
+    Java Sea, and the fill gave it the upwelling south of Java (THFLX +302 to
+    +337 W m-2, 25.5 to 26.0 C, where OISST reads 30.2 to 30.5 C)."""
+    sea = np.asarray(sea, dtype=bool)
+    wet = np.asarray(wet, dtype=bool)
+    cover = horizontal(sea.astype(np.float64))
+    inside = np.isfinite(cover)
+    cover = np.where(inside, cover, 0.0)
+    defined = wet & (cover >= COVER)
+    share = np.where(defined, cover, 1.0)
+    values = [np.where(defined, horizontal(np.where(sea, np.asarray(f, np.float64), 0.0)) / share, 0.0)
+              for f in fields]
+    return fill_through_water_many(values, defined, wet & inside, fold=fold)
+
+
+def _sea_groups(fields, horizontal, wet, *, fold=False):
+    """:func:`sea_to_points` of several fields, each from its own sea (its finite
+    points); the fields that share a sea are filled together."""
+    out = [None] * len(fields)
+    groups = {}
+    for n, f in enumerate(fields):
+        sea = np.isfinite(f)
+        groups.setdefault(sea.tobytes(), (sea, []))[1].append(n)
+    for sea, members in groups.values():
+        filled = sea_to_points([fields[n] for n in members], sea, horizontal, wet, fold=fold)
+        for n, f in zip(members, filled):
+            out[n] = f
+    return out
+
+
+def compose_start(g_t, g_s, g_cover, w_dt, w_ds, w_cover, wet3, p_pa, *, fold=False,
+                  outside=None, w_fill_t=None, w_fill_s=None):
+    """Potential temperature and salinity of the start on the model's cells
+    (nz, ny, nx) from GODAS (``g_t``, ``g_s`` where ``g_cover`` >= COVER) and
+    WOA23 (``w_dt``, ``w_ds``: its change from the level above,
+    :func:`masked_to_points`, where ``w_cover`` >= COVER; either cover may be
+    given as that mask already); ``p_pa`` the model's nominal pressure of each
+    level.  Level by level from the top:
+
+    1. GODAS where it has water at the cell's depth (with ``outside``, the
+       columns beyond GODAS's rows, ``w_fill_t``/``w_fill_s`` there);
+    2. a wet cell without it takes GODAS's water at the same depth through the
+       model's own water (:func:`fill_through_water`), unless that water would
+       lie lighter under the cell above (by more than INVERSION_KG_M3; in a
+       trench, water carried along it
+       from far away; the Hjort Trench took 0.61 C under its own 0.26 C);
+    3. else, and where no such water reaches (below GODAS's deepest level, or
+       in a basin closed at that depth), the cell above plus WOA23's change
+       with depth there;
+    4. anything left: filled through the model's water from 1-3, then the
+       cell above.
+
+    No source's water is carried across land, and no column joins two
+    sources at a fixed depth.  (Before this, each GODAS level was creep-filled
+    across land and WOA23's in-situ temperature took over below 4,478 m: in
+    the Celebes, Banda and Cayman basins, whose GODAS deep water is the open
+    ocean's, 0.76-2.09 C lay over WOA23's 3.2-4.3 C at 4,461 m, and the model
+    ran 2.5-3.9 m/s near the floor within two days.)"""
+    from .eos import density
+
+    nz = g_t.shape[0]
+    gok = (g_cover >= COVER) & np.isfinite(g_t) & np.isfinite(g_s) & wet3
+    t = np.where(gok, g_t, np.nan)
+    s = np.where(gok, g_s, np.nan)
+    if outside is not None:
+        far = np.isnan(t) & outside[None] & wet3
+        t = np.where(far, w_fill_t, t)
+        s = np.where(far, w_fill_s, s)
+    wok = (w_cover >= COVER) & np.isfinite(w_dt) & np.isfinite(w_ds) & wet3
+
+    def carry(lev):
+        todo = wet3[lev] & np.isnan(t[lev])
+        have = np.isfinite(t[lev]) & wet3[lev]
+        if not (todo.any() and have.any()):
+            return np.zeros_like(todo)
+        ft, fs = fill_through_water_many((t[lev], s[lev]), have, wet3[lev], fold=fold)
+        got = todo & np.isfinite(ft)
+        t[lev] = np.where(got, ft, t[lev])
+        s[lev] = np.where(got, fs, s[lev])
+        return got
+
+    def lighter_than_above(lev, cells):
+        # the densities of the asked cells only (elementwise, the same values as the level's)
+        p = p_pa[lev]
+        out = cells & np.isfinite(t[lev - 1])
+        out[out] = (density(t[lev][out], s[lev][out], p) + INVERSION_KG_M3
+                    < density(t[lev - 1][out], s[lev - 1][out], p))
+        return out
+
+    for lev in range(nz):
+        carried = carry(lev)
+        if lev == 0:
+            continue
+        refused = lighter_than_above(lev, carried)
+        t[lev] = np.where(refused, np.nan, t[lev])
+        s[lev] = np.where(refused, np.nan, s[lev])
+        down = wok[lev] & np.isnan(t[lev]) & np.isfinite(t[lev - 1])
+        t[lev] = np.where(down, t[lev - 1] + w_dt[lev], t[lev])
+        s[lev] = np.where(down, s[lev - 1] + w_ds[lev], s[lev])
+        again = carry(lev)
+        rest = (wet3[lev] & np.isnan(t[lev])) | lighter_than_above(lev, again | refused & ~down)
+        t[lev] = np.where(rest, t[lev - 1], t[lev])
+        s[lev] = np.where(rest, s[lev - 1], s[lev])
+    if np.isnan(t[wet3]).any():  # a wet cell no water reaches would start the model at NaN
+        raise ValueError(f"{int(np.isnan(t[wet3]).sum())} wet cells of the start have no source water")
+    return np.where(wet3, t, 0.0), np.where(wet3, s, 0.0)
+
+
 def _to_grid_3d(field, src_lat, src_lon, src_z, grid: OceanGrid, lats, lons):
     """Creep-fill each source level, then depth then horizontal interpolation
     to the given destination points (lats (ny,), lons (nx,))."""
@@ -149,6 +433,21 @@ def _to_grid_3d(field, src_lat, src_lon, src_z, grid: OceanGrid, lats, lons):
 
 def _to_grid_2d(field, src_lat, src_lon, lats, lons):
     return _interp_lon(_interp_lat(creep_fill(field), src_lat, lats), src_lon, lons)
+
+
+def _sea_2d(field, src_lat, src_lon, grid: OceanGrid):
+    """A 2-D field at the T points from the source's sea only (:func:`sea_to_points`); 0 where
+    no value reaches."""
+    (out,) = _sea_2d_many((field,), np.isfinite(field), src_lat, src_lon, grid)
+    return out
+
+
+def _sea_2d_many(fields, sea, src_lat, src_lon, grid: OceanGrid):
+    def horizontal(f):
+        return _interp_lon(_interp_lat(f, src_lat, grid.lat_t), src_lon, grid.lon_t)
+
+    filled = sea_to_points(fields, sea, horizontal, grid.wet)
+    return [np.where(grid.wet & np.isfinite(f), f, 0.0) for f in filled]
 
 
 def godas_state(paths_weights, grid: OceanGrid):
@@ -170,29 +469,40 @@ def godas_state(paths_weights, grid: OceanGrid):
     lat, lon, z = meta["lats"], meta["lons"], meta["depth_m"]
     lat_u, lon_u = grid.lat_t, grid.lon_edges_deg[1:]
     lat_v, lon_v = grid.lat_edges_deg[1:], grid.lon_t
+
+    def to_t(f):
+        return _interp_lon(_interp_lat(f, lat, grid.lat_t), lon, grid.lon_t)
+
+    theta, theta_cover = masked_to_points(acc["POT"], z, grid.z_t_nom, to_t)
+    salt, salt_cover = masked_to_points(acc["SALTY"], z, grid.z_t_nom, to_t)
     out = {
-        "theta": _to_grid_3d(acc["POT"], lat, lon, z, grid, grid.lat_t, grid.lon_t),
-        "salt": _to_grid_3d(acc["SALTY"], lat, lon, z, grid, grid.lat_t, grid.lon_t),
-        "u": _to_grid_3d(np.where(np.isfinite(acc["UOGRD"]), acc["UOGRD"], 0.0), lat, lon, z,
+        "theta": theta, "theta_cover": theta_cover, "salt": salt, "salt_cover": salt_cover,
+        "u":_to_grid_3d(np.where(np.isfinite(acc["UOGRD"]), acc["UOGRD"], 0.0), lat, lon, z,
                          grid, lat_u, lon_u),
         "v": _to_grid_3d(np.where(np.isfinite(acc["VOGRD"]), acc["VOGRD"], 0.0), lat, lon, z,
                          grid, lat_v, lon_v),
-        "eta": _to_grid_2d(acc["SSHG"], lat, lon, grid.lat_t, grid.lon_t),
+        "eta": _sea_2d(acc["SSHG"], lat, lon, grid),
         "godas_depth_max_m": float(z[-1]),
     }
     return out
 
 
-def _deep_fill(state, grid, woa_t00, woa_s00):
-    """Below the deepest GODAS level, WOA23 annual."""
-    zmax = state["godas_depth_max_m"]
-    deep = grid.z_t_nom > zmax
-    if not deep.any():
-        return
-    for key, path, var in (("theta", woa_t00, "t_an"), ("salt", woa_s00, "s_an")):
-        data, z, lat, lon = _woa(path, var)
-        col = _to_grid_3d(data, lat, lon, z, grid, grid.lat_t, grid.lon_t)
-        state[key][deep] = col[deep]
+def _compose_with_woa(state, grid, woa_t00, woa_s00):
+    """Temperature and salinity of the start: GODAS's water, and below each
+    column's deepest GODAS water the WOA23 annual change with depth
+    (:func:`compose_start`)."""
+    from .grid import GRAVITY, RHO0
+
+    def to_t(f):
+        return _interp_lon(_interp_lat(f, lat, grid.lat_t), lon, grid.lon_t)
+
+    theta_w, z, lat, lon = woa_potential_temperature(woa_t00, woa_s00)
+    salt_w, _, _, _ = _woa(woa_s00, "s_an")
+    _, w_cover, w_dt = masked_to_points(theta_w, z, grid.z_t_nom, to_t, steps=True)
+    _, w_cover_s, w_ds = masked_to_points(salt_w, z, grid.z_t_nom, to_t, steps=True)
+    state["theta"], state["salt"] = compose_start(
+        state["theta"], state["salt"], np.minimum(state["theta_cover"], state["salt_cover"]),
+        w_dt, w_ds, np.minimum(w_cover, w_cover_s), grid.tmask, RHO0 * GRAVITY * grid.z_t_nom)
 
 
 def targets_from_woa(grid: OceanGrid, woa_dir, sponge_lat0=60.0):
@@ -200,7 +510,9 @@ def targets_from_woa(grid: OceanGrid, woa_dir, sponge_lat0=60.0):
     woa_dir = Path(woa_dir)
     rows = np.nonzero(grid.lat_t > sponge_lat0)[0]
     lat_rows = grid.lat_t[rows]
-    t_ann, z_ann, la, lo = _woa(woa_dir / "woa23_decav91C0_t00_01.nc", "t_an")
+    # potential temperature, as the model's (t_an is in-situ)
+    t_ann, z_ann, la, lo = woa_potential_temperature(woa_dir / "woa23_decav91C0_t00_01.nc",
+                                                     woa_dir / "woa23_decav91C0_s00_01.nc")
     s_ann, _, _, _ = _woa(woa_dir / "woa23_decav91C0_s00_01.nc", "s_an")
     sss = np.zeros((12, grid.ny, grid.nx))
     st = np.zeros((12, grid.nz, rows.size, grid.nx))
@@ -208,9 +520,10 @@ def targets_from_woa(grid: OceanGrid, woa_dir, sponge_lat0=60.0):
     t_ann_rows = _to_grid_3d(t_ann, la, lo, z_ann, grid, lat_rows, grid.lon_t)
     s_ann_rows = _to_grid_3d(s_ann, la, lo, z_ann, grid, lat_rows, grid.lon_t)
     for m in range(12):
-        tm, zm, _, _ = _woa(woa_dir / f"woa23_decav91C0_t{m + 1:02d}_01.nc", "t_an")
+        tm, zm, _, _ = woa_potential_temperature(woa_dir / f"woa23_decav91C0_t{m + 1:02d}_01.nc",
+                                                 woa_dir / f"woa23_decav91C0_s{m + 1:02d}_01.nc")
         sm, _, _, _ = _woa(woa_dir / f"woa23_decav91C0_s{m + 1:02d}_01.nc", "s_an")
-        sss[m] = _to_grid_2d(sm[0], la, lo, grid.lat_t, grid.lon_t)
+        sss[m] = _sea_2d(sm[0], la, lo, grid)
         tr = _to_grid_3d(tm, la, lo, zm, grid, lat_rows, grid.lon_t)
         sr = _to_grid_3d(sm, la, lo, zm, grid, lat_rows, grid.lon_t)
         deep = grid.z_t_nom > zm[-1]
@@ -222,11 +535,22 @@ def targets_from_woa(grid: OceanGrid, woa_dir, sponge_lat0=60.0):
 
 
 def build_init(grid: OceanGrid, *, valid: datetime, godas_dir, woa_dir, out_path,
-               barotropic: str = "remove") -> dict:
+               barotropic: str = "remove", source: str = "godas", rtofs_dated=None) -> dict:
     """``barotropic``: "remove" (the default) drops GODAS's depth-mean
     velocity, so the model spins its own barotropic flow up on its own sea
     floor; "godas" keeps GODAS's full velocity (measured: on this grid it
-    drains the Amazon shelf, eta -40 m, in 2.5 days of the spin-up)."""
+    drains the Amazon shelf, eta -40 m, in 2.5 days of the spin-up).
+
+    ``source``: "godas" (the default) or, on a tripolar grid only, "rtofs"
+    (experimental, opt-in: the day's RTOFS nowcast as converted by
+    ``gpuwm-ocean fetch --analysis rtofs``, folder ``rtofs_dated``)."""
+    if getattr(grid, "tripolar", False):
+        from .tripolar_case import build_init as tripolar_init
+
+        return tripolar_init(grid, valid=valid, godas_dir=godas_dir, woa_dir=woa_dir, out_path=out_path,
+                             source=source, rtofs_dated=rtofs_dated)
+    if source != "godas":
+        raise SystemExit(f"--start {source} is a tripolar-grid start only (this grid takes GODAS)")
     godas_dir = Path(godas_dir)
     files = sorted(godas_dir.glob("godas.P.*.grb"))
     dates = [datetime.strptime(p.name.split(".")[2], "%Y%m%d") for p in files]
@@ -235,7 +559,8 @@ def build_init(grid: OceanGrid, *, valid: datetime, godas_dir, woa_dir, out_path
     p1 = godas_dir / f"godas.P.{d1:%Y%m%d}.grb"
     state = godas_state([(p0, 1.0 - w1), (p1, w1)], grid)
     woa_dir = Path(woa_dir)
-    _deep_fill(state, grid, woa_dir / "woa23_decav91C0_t00_01.nc", woa_dir / "woa23_decav91C0_s00_01.nc")
+    _compose_with_woa(state, grid, woa_dir / "woa23_decav91C0_t00_01.nc",
+                      woa_dir / "woa23_decav91C0_s00_01.nc")
     tm = grid.tmask
     # GODAS carries values below the surface freezing point under the ice
     # shelves' edges (-3.0 C seen at 72.5S 94.5W); the model's frazil works
@@ -259,6 +584,7 @@ def build_init(grid: OceanGrid, *, valid: datetime, godas_dir, woa_dir, out_path
                       {"file": p1.name, "sha256": sha256_of(p1), "weight": w1}],
             "woa23": {p.name: sha256_of(p) for p in sorted(woa_dir.glob("woa23_*.nc"))},
             "grid_sha256": grid.sha256, "theta_floor_c": -1.9,
+            "temperature_salinity": START_RULE,
             "velocity": ("GODAS full velocity" if barotropic == "godas" else
                          "GODAS baroclinic part (depth mean removed)"),
             "eta": "GODAS SSHG less its wet-area mean"}
@@ -299,6 +625,31 @@ def init_from_state(grid: OceanGrid, *, base_init, state_path, out_path) -> dict
     return {"sha256": digest, **prov}
 
 
+def refuse_older_start(provenance: dict, path) -> None:
+    """Refuse a GODAS start built before the start rule :data:`START_RULE`, by name.
+
+    Guard for the deep-trench jets (fix/050-dynamic-ocean-trenches): gpuwm-global
+    0.4.0's ``build-init`` creep-filled GODAS levels across land and took WOA23's
+    in-situ temperature as potential, leaving 20,205 cells below 2,000 m on lighter
+    water at 1 degree; the model ran them to 2.5-3.9 m/s near the floor of deep
+    basins within two days.  Such a start's provenance (or, for
+    ``init-from-state``, its base start's) names no ``temperature_salinity``.
+    Test starts that name no GODAS source are not affected."""
+    root = provenance
+    while isinstance(root.get("base_init"), dict):
+        root = root["base_init"].get("provenance") or {}
+    if "godas" not in root or "temperature_salinity" in root:
+        return
+    kind = " --kind tripolar_025" if root.get("grid") == "tripolar" else ""
+    raise ValueError(
+        f"{path}: this dynamic-ocean start was built by an older gpuwm-global start builder "
+        f"(0.4.0 or earlier), which filled GODAS across land and read WOA23's in-situ temperature "
+        f"as potential; the inverted deep water drives near-bottom currents of 1.5 to 3 m/s in deep "
+        f"trenches. Rebuild the grid and then the start from it: gpuwm-global ocean build-grid{kind} "
+        f"--etopo-bed BED [--etopo-surface SURF] --out GRID; gpuwm-global ocean build-init "
+        f"--grid GRID --valid YYYYMMDDHH --godas-dir D --woa-dir W --out INIT")
+
+
 class OceanInit:
     def __init__(self, path):
         path = Path(path)
@@ -310,6 +661,7 @@ class OceanInit:
         self.sha256 = sha256_of(path)
         self.valid_utc = str(self.arrays["valid_utc"])
         self.provenance = json.loads(str(self.arrays["provenance_json"]))
+        refuse_older_start(self.provenance, path)
 
 
 class Targets:
@@ -365,7 +717,12 @@ def godas_forcing(paths_weights, grid: OceanGrid):
     """Surface forcing on the ocean grid from (path, weight) pentads: q_ns =
     THFLX (all heat at the surface: GODAS carries no shortwave split), taux,
     tauy = UFLX, VFLX (stress on the ocean, N m-2, positive east/north),
-    salt_flux = SLTFL (taken as psu m s-1 into the ocean)."""
+    salt_flux = SLTFL (taken as psu m s-1 into the ocean), from GODAS's sea
+    only (:func:`sea_to_points`)."""
+    if getattr(grid, "tripolar", False):
+        from .tripolar_case import godas_forcing as tripolar_forcing
+
+        return tripolar_forcing(paths_weights, grid)
     from .grib1 import godas_fields
 
     acc = None
@@ -379,12 +736,19 @@ def godas_forcing(paths_weights, grid: OceanGrid):
         else:
             for k in acc:
                 acc[k] = acc[k] + w * part[k]
-    out = {}
-    for k, name in (("THFLX", "q_ns"), ("UFLX", "taux"), ("VFLX", "tauy"), ("SLTFL", "salt_flux"),
-                    ("SST", "godas_sst_c")):
-        out[name] = np.where(grid.wet, _to_grid_2d(acc[k], lat, lon, grid.lat_t, grid.lon_t), 0.0)
-    return out
+    keys = (("THFLX", "q_ns"), ("UFLX", "taux"), ("VFLX", "tauy"), ("SLTFL", "salt_flux"),
+            ("SST", "godas_sst_c"))
+    # each field from its own sea points, through the model's water where GODAS has none there
+    # (sea_to_points; GODAS's stress has fewer sea points than its heat flux: _sea_groups)
+    def horizontal(f):
+        return _interp_lon(_interp_lat(f, lat, grid.lat_t), lon, grid.lon_t)
+
+    planes = _sea_groups([acc[k] for k, _ in keys], horizontal, grid.wet)
+    return {name: np.where(grid.wet & np.isfinite(p), p, 0.0) for (_, name), p in zip(keys, planes)}
 
 
-__all__ = ["OceanInit", "SCHEMA", "Targets", "bracket", "build_init", "creep_fill",
-           "godas_forcing", "godas_state", "pentad_center", "targets_from_woa"]
+__all__ = ["COVER", "OceanInit", "SCHEMA", "START_RULE", "Targets", "bracket", "build_init",
+           "compose_start", "creep_fill", "fill_through_water", "fill_through_water_many", "sea_to_points",
+           "godas_forcing", "godas_state",
+           "masked_to_points", "pentad_center", "refuse_older_start", "targets_from_woa",
+           "woa_potential_temperature"]

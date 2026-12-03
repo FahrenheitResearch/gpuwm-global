@@ -290,26 +290,44 @@ import math
 from arwen_global.state import ArwenGlobalState
 
 
-def _sponge_seam(dt_s=600.0):
+def _sponge_seam(dt_s=600.0, ramp="log_pressure"):
     """Model, pressures, and crafted winds for direct absorber-seam tests.
 
     The smoke grid's ring-mean p_full is ~978 Pa at the top level and
-    ~17,200 Pa at the next, so the 5000 Pa default base puts exactly the
-    top level in the absorber on this coarse 4-level grid.
+    ~17,200 Pa at the next.  The seam puts the absorber's base at 5000 Pa
+    (0.4.0's default), which holds exactly the top level under either
+    ramp; 0.5.0's default base, 500 Pa under the ln p ramp, sits above
+    every ring of this coarse 4-level grid, so on it the absorber acts on
+    none.  ``ramp`` is the absorber's ramp ("log_pressure", the 0.5.0
+    default, or "pressure", every release before it).
     """
     cfg = load_config(CONFIG)
     model, state = build_model_and_cold_state(cfg)
+    model.sponge_base_pa = 5000.0
+    model.sponge_absorber_ramp = ramp
     g = model.grid_state(state.atmosphere, only=("p_half", "p_full"))
     return cfg, model, state, g
 
 
 def _predicted_ring_decay(model, g, dt_s):
     """The graded decay factor per (level, latitude) ring."""
+    from arwen_global.dynamics import absorber_ramp
+
     ring_p = np.mean(np.asarray(g["p_full"]), axis=-1, keepdims=True)
     ring_lid = np.mean(np.asarray(g["p_half"][0]), axis=-1, keepdims=True)
-    ramp = np.clip(
-        (ring_p - ring_lid) / (model.sponge_base_pa - ring_lid), 0.0, 1.0
-    )
+    # Written out, not the model's function, for the old ramp the law was
+    # first measured on; the ln p ramp is dynamics.absorber_ramp's own form.
+    if model.sponge_absorber_ramp == "pressure":
+        ramp = np.clip(
+            (ring_p - ring_lid) / (model.sponge_base_pa - ring_lid), 0.0, 1.0
+        )
+    else:
+        ramp = np.clip(
+            np.log(ring_p / ring_lid) / np.log(model.sponge_base_pa / ring_lid),
+            0.0, 1.0)
+        assert np.allclose(ramp, absorber_ramp(
+            ring_p, ring_lid, model.sponge_base_pa, "log_pressure",
+            log=np.log, maximum=np.maximum, clip=np.clip), rtol=1e-12, atol=0.0)
     rate = (
         np.cos(0.5 * math.pi * ramp) ** 2 / model.sponge_lid_relaxation_time_s
     )
@@ -338,8 +356,9 @@ def test_dycore_sponge_leaves_purely_zonal_flow_untouched():
     assert float(np.max(np.abs(v_out - v))) < 1.0e-12
 
 
-def test_dycore_sponge_damps_wave_anomaly_by_the_graded_rayleigh_law():
-    _, model, _, g = _sponge_seam()
+@pytest.mark.parametrize("ramp,most_surviving", [("pressure", 0.60), ("log_pressure", 0.85)])
+def test_dycore_sponge_damps_wave_anomaly_by_the_graded_rayleigh_law(ramp, most_surviving):
+    _, model, _, g = _sponge_seam(ramp=ramp)
     _, lon, shape = _lat_lon(model, g)
     u = np.full(shape, 12.0)
     v = np.zeros(shape)
@@ -350,10 +369,12 @@ def test_dycore_sponge_damps_wave_anomaly_by_the_graded_rayleigh_law():
     # rate(ring)), the exact integral of the graded Rayleigh rate
     # cos^2((pi/2)(p - lid)/(base - lid)) / tau_lid: at the smoke grid's
     # ~978 Pa top ring that is ~46% removed per 600 s step (rate
-    # ~1.03e-3 1/s, surviving factor 0.54), not a uniform fraction.
+    # ~1.03e-3 1/s, surviving factor 0.54), not a uniform fraction; the
+    # ln p ramp from the same base gives that ring 0.37 of the lid rate
+    # (surviving factor about 0.78).
     in_sponge, decay = _predicted_ring_decay(model, g, 600.0)
     assert bool(in_sponge[0].all()) and not bool(in_sponge[1:].any())
-    assert float(decay[0].max()) < 0.60  # near full rate at ~978 Pa
+    assert float(decay[0].max()) < most_surviving
     for before, after in ((u[0], u_out[0]), (v[0], v_out[0])):
         mean_before = np.mean(before, axis=-1, keepdims=True)
         anomaly_before = before - mean_before
@@ -400,8 +421,9 @@ def test_dycore_sponge_ramp_damps_deeper_levels_less():
     np.testing.assert_array_equal(u_out[2:], u[2:])
 
 
-def test_dycore_sponge_leaves_levels_below_the_base_untouched():
-    _, model, _, g = _sponge_seam()
+@pytest.mark.parametrize("ramp", ["pressure", "log_pressure"])
+def test_dycore_sponge_leaves_levels_below_the_base_untouched(ramp):
+    _, model, _, g = _sponge_seam(ramp=ramp)
     _, lon, shape = _lat_lon(model, g)
     # The same wave anomaly at every level: only the top level's ring-mean
     # p_full (~978 Pa) sits below the 5000 Pa default base, so the others
@@ -452,11 +474,12 @@ def _anomaly_bundle(model, state):
     )
 
 
-def test_absorber_acts_with_no_physics_suite_loaded():
+@pytest.mark.parametrize("ramp", ["pressure", "log_pressure"])
+def test_absorber_acts_with_no_physics_suite_loaded(ramp):
     # physics.mode='none' has no exchange and no wind round trip of its
     # own, which is exactly the shape of the gap that killed the native
     # arm: the absorber must not depend on a suite being loaded.
-    _, model, state, g = _sponge_seam()
+    _, model, state, g = _sponge_seam(ramp=ramp)
     model.physics = None
     bundle = _anomaly_bundle(model, state)
     out, info = model.apply_physics(bundle, 600.0)
@@ -550,10 +573,14 @@ def test_mode_none_absorber_off_switch_and_deep_lid_leave_the_state_alone():
 def test_sponge_toml_door_defaults_identity_and_refusals(tmp_path):
     # Default-on: the smoke config carries no [sponge] table and the
     # defaults flow (fixed means default - a bare run is absorbed).
+    # Since 0.5.0 (a defect fix) the default is the ln p ramp from 5 hPa;
+    # naming the pressure ramp alone brings back 0.4.0's 50 hPa base.
     cfg = load_config(CONFIG)
-    assert cfg.sponge_base_pa == 5000.0
+    assert cfg.sponge_absorber_ramp == "log_pressure"
+    assert cfg.sponge_base_pa == 500.0
     assert cfg.sponge_lid_relaxation_time_s == 900.0
-    assert cfg.config_identity["sponge_base_pa"] == 5000.0
+    assert cfg.config_identity["sponge_base_pa"] == 500.0
+    assert cfg.config_identity["sponge_absorber_ramp"] == "log_pressure"
     assert cfg.config_identity["sponge_lid_relaxation_time_s"] == 900.0
 
     base_text = Path(CONFIG).read_text(encoding="utf-8")

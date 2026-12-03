@@ -45,9 +45,25 @@ CUMULUS_RATE_FIELDS = (
 REQUIRED_CUMULUS_RATES = ("rthcuten", "rqvcuten")
 # The cumulus rain guard: the applied rates' rain on the model's mass and
 # the measured column loss are the same water, apart from the float32
-# rounding of the updated species (at most 2^-24 of each per level, so of
-# the column's water); refused beyond four times that (_apply_cumulus_result).
+# rounding of the updated species: at most 2^-24 of each level's new value,
+# so 2^-24 of the water of either sign in the column, which is the column's
+# net water while no species is below zero.  Refused beyond four times that
+# (_apply_cumulus_result).
 CUMULUS_RAIN_CLOSURE_RELATIVE = 4.0 * 2.0 ** -24
+
+#: tempo_water_closure = "trim": a TEMPO call's created water (its column
+#: water after, plus the precipitation it reports, less its column water
+#: before, all in kg/m2) is taken back where it exceeds RELATIVE times the
+#: reported precipitation plus ABSOLUTE.  The relative part is the kernel's
+#: own pricing gap: TEMPO prices its fallout on its moist density times dz,
+#: the model on the layer's dry mass (native_batch docstring), so the two
+#: disagree by about q_v of the precipitation (2 to 3 percent in the tropics);
+#: a call that creates no water stays untouched byte for byte.  MEASURED 26
+#: Nov 2026 on the column that stopped the T127 GDAS 2026-11-20 00Z run: 21,
+#: 42 and 101 kg/m2 created in single calls carrying 7.5, 5.1 and 5.5 kg/m2
+#: of precipitation.
+TEMPO_CREATED_WATER_TOLERANCE_RELATIVE = 0.05
+TEMPO_CREATED_WATER_TOLERANCE_ABSOLUTE_KG_M2 = 0.01
 # Module and class of each cumulus option's scheme callable; all share the
 # GrellFreitas seam's interface (constructor column_chunk=, bind_driver,
 # __call__(atmosphere=, fields=, state=, cfg=)).
@@ -55,6 +71,7 @@ CUMULUS_SCHEME_MODULES = {
     "gf": ("arwen_global.core.gf", "GrellFreitas"),
     "own": ("arwen_global.physics.arwen_massflux", "ArwenMassFluxV1"),
     "ntiedtke": ("arwen_global.core.ntiedtke", "NewTiedtke"),
+    "gfs_sas": ("gpuwm.core.sas", "GfsSas"),
 }
 # Convective momentum tendencies (WRF's RUCUTEN/RVCUTEN, m/s/s on the
 # A-grid wind) and the batch field each integrates into, applied once,
@@ -65,6 +82,11 @@ CUMULUS_SCHEME_MODULES = {
 # core.gf deviation 2: its dudt/dvdt are not coupled).  A result carrying
 # one and not the other is refused, never half-applied.
 CUMULUS_MOMENTUM_FIELDS = (("rucuten", "u"), ("rvcuten", "v"))
+#: Point-levels SA-TKE-EDMF (satmedmf_fp64) packs, launches and unpacks at a
+#: time (NativePhysicsRuntime._satmedmf_pbl): 32,768 columns at 40 levels,
+#: the column chunk the whole-grid form handed the engine, and the same
+#: bytes at any level count.  Speed and memory only: no word depends on it.
+SATMEDMF_CHUNK_POINT_LEVELS = 32_768 * 40
 
 
 # Fields SFClayResult computes that the land surface consumes.  chs/chs2/cqs2
@@ -101,13 +123,35 @@ NOAH_HELD_FLUX_FIELDS = ("hfx", "qfx", "qsfc")
 LAKE_FREEZING_K = 273.15
 
 
+def release_engine_workspace(module) -> int:
+    """Give back the launch workspace an engine scheme keeps per card, if it keeps one.
+
+    THE BREAKAGE THIS PREVENTS.  gpuwm 3.0.8's SA-TKE-EDMF and NSCV keep their
+    launch workspace on the card between calls (``_get_workspace``; gpuwm
+    3.0.7 freed it after each call), the SA-TKE-EDMF one sized at a quarter of
+    the memory free at its first call.  Nothing in the forecast's own
+    out-of-memory retry can give that block back, so every other allocation
+    of the step runs in what is left.  The ``tempo_edmf`` suite's T255 L40
+    day on a whole 16 GB card then stopped out of memory after step 0, the
+    card refusing 377,487,360 bytes with 64 MiB free while the pool held
+    14.96 GiB (14.64 GiB in use; 12.98 GiB measured on the 3.0.7 lifetime),
+    MEASURED 28 Nov 2026.  Dropping the reference after the call returns the
+    block to the memory pool, where the next launch or any other array reuses
+    it; the workspace is scratch the kernel fills and reads within one call,
+    so no output word changes.  Returns the bytes given back (0 when the
+    engine keeps none).
+    """
+    release = getattr(module, "release_workspace", None)
+    return int(release()) if callable(release) else 0
+
+
 class _BandCache:
     """What the runtime builds once from the rows it is handed and keeps
     for the run: one of these per band (:attr:`NativePhysicsRuntime._bands`)."""
 
     __slots__ = ("radiation", "frozen", "frozen_count", "partial",
                  "partial_count", "lake", "lake_count", "dx_column",
-                 "statics_checked")
+                 "statics_checked", "noahmp_geometry")
 
     def __init__(self) -> None:
         self.radiation = None
@@ -119,6 +163,12 @@ class _BandCache:
         self.lake_count = None
         self.dx_column = None
         self.statics_checked = False
+        # Noah-MP's solar geometry (gpuwm.core.noahmp_runtime.
+        # NoahmpSolarGeometry): the latitude and longitude planes of the
+        # rows it was built from, which is the rows of ONE band.  Held on
+        # the runtime before 0.5.0's band fix, so every band of a banded
+        # run read the first band's latitudes and cosine of the zenith.
+        self.noahmp_geometry = None
 
 
 class NativePhysicsRuntime:
@@ -153,7 +203,8 @@ class NativePhysicsRuntime:
         # builds once from the grid it is handed -- the radiation driver
         # with its solar geometry, the frozen-column and partial-pack
         # masks and their counts, the cumulus grid spacing, the statics
-        # check -- is a function of WHICH rows it was handed.  Keyed on
+        # check, Noah-MP's solar geometry -- is a function of WHICH rows it
+        # was handed.  Keyed on
         # the batch's band (None for a whole-grid batch), so a band reads
         # the state built from its own rows and a whole-grid batch reads
         # what it always read.  The attributes below are properties over
@@ -164,6 +215,8 @@ class NativePhysicsRuntime:
         self._noah_params = None
         self._cumulus = None
         self._cumulus_diagnostics = {}
+        # tempo_water_closure = "trim": this call's readings (None otherwise).
+        self._tempo_trim = None
         # Per-column readings the scheme holds beside its result (the GF
         # seam's deep exit code); read by the storm reader's tendency trace.
         # Of the LAST band run.
@@ -254,6 +307,14 @@ class NativePhysicsRuntime:
     @_dx_column.setter
     def _dx_column(self, value) -> None:
         self._band.dx_column = value
+
+    @property
+    def _noahmp_geometry(self):
+        return self._band.noahmp_geometry
+
+    @_noahmp_geometry.setter
+    def _noahmp_geometry(self, value) -> None:
+        self._band.noahmp_geometry = value
 
     @property
     def _statics_checked(self) -> bool:
@@ -369,6 +430,7 @@ class NativePhysicsRuntime:
                     ozone_climatology=self.options.ozone,
                     **self._cloud_inhomogeneity_kwargs(),
                     **self._aerosol_kwargs(),
+                    **self._cloud_fraction_kwargs(),
                     **world_sun,
                 )
             if self.options.ghg_year == "valid":
@@ -383,20 +445,40 @@ class NativePhysicsRuntime:
                     seconds=float(batch.time_s))
                 self._radiation.select_trace_gases(
                     valid, self.options.greenhouse_gas_overrides(valid))
+            qc_rad = batch.arrays["qc"]
+            qi_rad = batch.arrays["qi"]
+            if (self.options.microphysics == "tempo"
+                    and float(getattr(self.options, "tempo_subgrid_cloud_s", 0.0)) > 0.0):
+                if "tempo_subgrid_qc" in persistent.arrays:
+                    qc_rad = qc_rad + persistent.arrays["tempo_subgrid_qc"]
+                if "tempo_subgrid_qi" in persistent.arrays:
+                    qi_rad = qi_rad + persistent.arrays["tempo_subgrid_qi"]
             atmosphere = {
                 "pressure": batch.arrays["p_full"],
                 "p_interface": batch.arrays["p_half"],
                 "temperature": batch.arrays["temperature"],
                 "exner": batch.arrays["exner"],
                 "qv": batch.arrays["qv"],
-                "qc": batch.arrays["qc"],
-                "qi": batch.arrays["qi"],
+                "qc": qc_rad,
+                "qi": qi_rad,
             }
             fields = {
                 "tsk": batch.surface.temperature_k,
                 "emiss": batch.surface.emissivity,
                 "albedo": batch.surface.albedo,
             }
+            if self.options.radiation_convective_cloud == "samf":
+                # The convection's own cloud, for this radiation call only
+                # (core.cldfra3.add_convective_cloud); the model's water is
+                # not touched.
+                atmosphere["cnvw"] = persistent.arrays["cnv_cloud_water"]
+                atmosphere["cnvc"] = persistent.arrays["cnv_cloud_cover"]
+            if self.options.radiation_cloud_fraction == "thompson2016":
+                # WRF's icloud = 3 reads the layer thickness (dz8w) and the
+                # land/water flag (XLAND: sea ice is land, as in WRF); only
+                # then are they handed in, so the default call is unchanged.
+                atmosphere["dz"] = self._dz(batch)
+                fields["xland"] = self._xland(batch)
             grid = self._radiation_grid(batch)
             if grid.reduced:
                 # radiation_stride_lat / _lon (physics.radiation_grid): the
@@ -550,6 +632,18 @@ class NativePhysicsRuntime:
             self.options.radiation_cloud_inhomogeneity]
         return {} if factor is None else {"cloud_path_scale": float(factor)}
 
+    def _cloud_fraction_kwargs(self) -> dict:
+        """The driver keywords for radiation_cloud_fraction: nothing under
+        "xu-randall", so the driver is built as it always was.  Under
+        "thompson2016" the grid length is WRF's own (module_radiation_driver.F
+        :1056, SQRT(dx*dx + dy*dy) in km) with dx = dy = dx_m."""
+        if self.options.radiation_cloud_fraction == "xu-randall":
+            return {}
+        from arwen_global.core.cldfra3 import gridkm_from_dx
+
+        return {"cloud_fraction_scheme": self.options.radiation_cloud_fraction,
+                "cloud_fraction_gridkm": gridkm_from_dx(self.options.dx_m)}
+
     def _aerosol_kwargs(self) -> dict:
         """The driver keyword for radiation_aerosol: nothing under "none",
         so the driver is built as it always was."""
@@ -567,6 +661,14 @@ class NativePhysicsRuntime:
         first call of a cold start still sizes its cloud from the moments.
         """
         state = persistent.fake_radiation_state()
+        if (
+            self.options.microphysics == "tempo"
+            and float(getattr(self.options, "tempo_subgrid_cloud_s", 0.0)) > 0.0
+        ):
+            if "tempo_subgrid_qc" in persistent.arrays:
+                state.qc = state.qc + persistent.arrays["tempo_subgrid_qc"]
+            if "tempo_subgrid_qi" in persistent.arrays:
+                state.qi = state.qi + persistent.arrays["tempo_subgrid_qi"]
         if self.options.radiation_liquid_radius == "scheme":
             return state
         from .cloud_radiation_options import wrf_relcalc
@@ -1114,6 +1216,8 @@ class NativePhysicsRuntime:
             measured = float(batch.time_s) - float(previous)
             if measured > 0.0:
                 elapsed = measured
+        if self.options.land_surface == "noahmp":
+            return self._noahmp_land_step(batch, persistent, elapsed, bucket)
         noah, dev = self._noah_fields(batch, persistent)
         if self._noah_params is None:
             # The table sections are the ones the surface state's
@@ -1253,6 +1357,228 @@ class NativePhysicsRuntime:
         persistent.metadata["last_land_time_s"] = float(batch.time_s)
         return True
 
+    def _noahmp_land_step(self, batch, persistent, elapsed: float, bucket: int) -> bool:
+        """Run Noah-MP (gpuwm.core.noahmp_runtime) on land columns, keeping water/ice/lake untouched."""
+        from gpuwm.core import noahmp_runtime as nmp
+
+        xp = batch.xp
+        f = persistent.arrays
+        s = batch.surface_shape
+        dz = self._dz(batch)
+        surface = batch.surface
+        xland = self._xland(batch)
+
+        if getattr(self, "_noahmp_params", None) is None:
+            convention = self._statics_convention(persistent)
+            self._noahmp_params = nmp.NoahmpRuntimeParameters(
+                dataset_identifier=convention.landuse_dataset,
+                dveg=4, opt_run=3, opt_crop=0, opt_irr=0, opt_tdrn=0, opt_soil=1,
+            )
+        if getattr(self, "_noahmp_geometry", None) is None:
+            lat = batch.arrays["latitude_deg"]
+            lon = batch.arrays["longitude_deg"]
+            lat_h = xp.asnumpy(lat) if hasattr(xp, "asnumpy") else np.asarray(lat)
+            lon_h = xp.asnumpy(lon) if hasattr(xp, "asnumpy") else np.asarray(lon)
+            self._noahmp_geometry = nmp.NoahmpSolarGeometry(
+                self.options.start_time, lat_h, lon_h,
+            )
+
+        # Preserve water, sea-ice, and land-ice columns handled by arwen_global's frozen/lake steps
+        # (matches _land_step's exact skipped mask for Noah). Marking skipped columns as xland=2.0
+        # ensures Noah-MP skips them cleanly before SFLX/GLACIER dispatch.
+        skipped = (xland >= xp.float32(1.5)) | self._frozen_columns(batch, persistent)
+        xland_nmp = xp.ascontiguousarray(
+            xp.where(skipped, xp.float32(2.0), xp.float32(1.0)), dtype=xp.float32
+        )
+
+        # Build Noah-MP fields dictionary referencing persistent buffers in place
+        zero2d = lambda: xp.zeros(s, dtype=xp.float32)
+        rainbl = xp.ascontiguousarray(f["land_rainbl"], dtype=xp.float32)
+        snowbl = xp.ascontiguousarray(f["land_snowbl"], dtype=xp.float32)
+        grplbl = xp.ascontiguousarray(f["land_graupelbl"], dtype=xp.float32)
+        sr = (snowbl + grplbl) / xp.maximum(rainbl, xp.float32(1.0e-12))
+        raincv_land = xp.ascontiguousarray(
+            xp.clip(f["noahmp_rain_deep"], xp.float32(0.0), rainbl), dtype=xp.float32)
+        rainshv_land = xp.ascontiguousarray(
+            xp.clip(f["noahmp_rain_shallow"], xp.float32(0.0), rainbl - raincv_land),
+            dtype=xp.float32)
+        fields = {
+            "xland": xland_nmp,
+            "xice": xp.ascontiguousarray(surface.sea_ice_fraction, dtype=xp.float32),
+            "ivgtyp": xp.ascontiguousarray(self._category(xp, surface.landuse_category), dtype=xp.int32),
+            "isltyp": xp.ascontiguousarray(self._category(xp, surface.soil_category_top), dtype=xp.int32),
+            "shdmax": xp.ascontiguousarray(xp.float32(100.0) * surface.vegetation_fraction_max, dtype=xp.float32),
+            "vegfra": xp.ascontiguousarray(xp.float32(100.0) * surface.vegetation_fraction, dtype=xp.float32),
+            "tmn": xp.ascontiguousarray(surface.deep_soil_temperature_k, dtype=xp.float32),
+            "psfc": xp.ascontiguousarray(batch.arrays["p_half"][0], dtype=xp.float32),
+            "chs2": xp.ascontiguousarray(f["chs2"], dtype=xp.float32),
+            "cqs2": xp.ascontiguousarray(f["cqs2"], dtype=xp.float32),
+            "t2": zero2d(),
+            "q2": zero2d(),
+            "th2": zero2d(),
+            "swdown": xp.ascontiguousarray(f["swdown"], dtype=xp.float32),
+            "glw": xp.ascontiguousarray(f["glw"], dtype=xp.float32),
+            "rainbl": rainbl,
+            "sr": xp.ascontiguousarray(sr, dtype=xp.float32),
+            "qsfc": xp.ascontiguousarray(f["qsfc"], dtype=xp.float32),
+            "lai": xp.ascontiguousarray(surface.leaf_area_index, dtype=xp.float32),
+            "snow": f["noah_snow"],
+            "snowh": f["noah_snowh"],
+            "canwat": f["noah_canwat"],
+            "tsk": xp.ascontiguousarray(surface.temperature_k, dtype=xp.float32),
+            "hfx": xp.ascontiguousarray(f["hfx"], dtype=xp.float32),
+            "qfx": xp.ascontiguousarray(f["qfx"], dtype=xp.float32),
+            "lh": xp.ascontiguousarray(f["noah_lh"], dtype=xp.float32),
+            "grdflx": xp.ascontiguousarray(f["noah_grdflx"], dtype=xp.float32),
+            "albedo": xp.ascontiguousarray(surface.albedo, dtype=xp.float32),
+            "snowc": f["noah_snowc"],
+            "emiss": xp.ascontiguousarray(surface.emissivity, dtype=xp.float32),
+            "z0": xp.ascontiguousarray(surface.roughness_m, dtype=xp.float32),
+            "znt": xp.ascontiguousarray(surface.roughness_m, dtype=xp.float32),
+            "smstav": zero2d(),
+            "smstot": zero2d(),
+            "sfcrunoff": f["noah_sfcrunoff"],
+            "udrunoff": f["noah_udrunoff"],
+            "acsnow": zero2d(),
+            "acsnom": zero2d(),
+            "tslb": f["noah_tslb"],
+            "smois": f["noah_smois"],
+            "sh2o": f["noah_sh2o"],
+            # rainbl split as WRF's driver reads it: the deep scheme's rain
+            # (RAINCV), the shallow scheme's (RAINSHV), and the microphysics
+            # total (RAINNCV, of which snowncv/graupelncv are the frozen
+            # parts).  The three sum to rainbl, so PRCPOTHR stays zero.
+            "raincv": raincv_land,
+            "rainncv": xp.ascontiguousarray(
+                xp.maximum(rainbl - raincv_land - rainshv_land, xp.float32(0.0)),
+                dtype=xp.float32),
+            "rainshv": rainshv_land,
+            "snowncv": snowbl.copy(),
+            "graupelncv": grplbl.copy(),
+            "hailncv": zero2d(),
+        }
+        for name in nmp.NOAHMP_STATE_2D:
+            fields[name] = f["noahmp_" + name]
+        for name in nmp.NOAHMP_STATE_INT_2D:
+            fields[name] = f["noahmp_" + name]
+        for name in nmp.NOAHMP_STATE_SNOW_3D:
+            fields[name] = f["noahmp_" + name]
+        for name in nmp.NOAHMP_STATE_SNOWSOIL_3D:
+            fields[name] = f["noahmp_" + name]
+        for name in nmp.NOAHMP_DIAGNOSTICS_2D:
+            key = "noahmp_" + name
+            fields[name] = f[key] if key in f else zero2d()
+
+        # Preserve pre-step values on skipped columns
+        preserved_3d = {
+            name: fields[name].copy() for name in ("smois", "tslb", "sh2o")
+        }
+        preserved_2d = {
+            name: fields[name].copy()
+            for name in (
+                "tsk", "albedo", "emiss", "znt", "hfx", "qfx", "qsfc",
+                "lh", "grdflx", "canwat", "snow", "snowh", "snowc",
+                "sfcrunoff", "udrunoff", "wslakexy",
+            )
+        }
+
+        # Ensure soil category isltyp >= 1 everywhere for cold_start validation
+        fields["isltyp"] = xp.maximum(fields["isltyp"], xp.int32(1))
+        fields["ivgtyp"] = xp.maximum(fields["ivgtyp"], xp.int32(1))
+
+        stores_before = self._priced_land_stores(batch, persistent)
+        runoff_before = self._priced_runoff_stores(batch, persistent)
+
+        if not persistent.metadata.get("noahmp_cold_started", False):
+            # Run NOAHMP_INIT + SNOW_INIT once; book any one-time smcmax clamp into
+            # water_outflow_kg_m2 so surface.water_kg_m2 stays clean and total_water_column is exact.
+            nmp.noahmp_cold_start(
+                fields, params=self._noahmp_params, dzs=SOIL_LAYER_THICKNESS_M,
+            )
+            for name, held in preserved_3d.items():
+                fields[name][...] = xp.where(skipped[None], held, fields[name])
+            for name in ("tsk", "canwat", "snow", "snowh", "wslakexy"):
+                fields[name][...] = xp.where(skipped, preserved_2d[name], fields[name])
+            surface.soil_water_fraction[...] = fields["smois"]
+            stores_post_init = self._priced_land_stores(batch, persistent)
+            f["water_outflow_kg_m2"] += (stores_before - stores_post_init)
+            stores_before = stores_post_init
+            persistent.metadata["noahmp_cold_started"] = True
+
+        atmo = {
+            "temperature": batch.arrays["temperature"],
+            "qv": batch.arrays["qv"],
+            "u": batch.arrays["u"],
+            "v": batch.arrays["v"],
+            "dz": dz,
+            "p_interface": batch.arrays["p_half"],
+        }
+        precip = nmp.SurfacePrecipitationForcing(
+            rain_convective=fields["raincv"],
+            rain_nonconvective=fields["rainncv"],
+            rain_shallow_convective=fields["rainshv"],
+            snow_nonconvective=fields["snowncv"],
+            graupel_nonconvective=fields["graupelncv"],
+            hail_nonconvective=fields["hailncv"],
+        )
+        cosz = self._noahmp_geometry.cosz(float(batch.time_s))
+        nmp.noahmp_lsm_step(
+            fields, atmo,
+            params=self._noahmp_params,
+            geometry=self._noahmp_geometry,
+            precipitation=precip,
+            coszen=cosz,
+            dt=float(elapsed),
+            dx=float(self.options.dx_m),
+            dzs=SOIL_LAYER_THICKNESS_M,
+            itimestep=int(persistent.metadata["native_calls"]) + 1,
+            elapsed_seconds=float(batch.time_s),
+            dveg=4, opt_run=3, opt_crop=0, opt_irr=0, opt_tdrn=0, opt_soil=1,
+        )
+
+        # Restore skipped columns (water, sea ice, frozen land ice) so only active land moved
+        for name, held in preserved_3d.items():
+            fields[name][...] = xp.where(skipped[None], held, fields[name])
+        for name, held in preserved_2d.items():
+            fields[name][...] = xp.where(skipped, held, fields[name])
+
+        # Write back surface state & held Noah/Noah-MP fluxes
+        active = ~skipped
+        surface.temperature_k[...] = xp.where(active, fields["tsk"], surface.temperature_k)
+        surface.albedo[...] = xp.where(active, fields["albedo"], surface.albedo)
+        surface.emissivity[...] = xp.where(active, fields["emiss"], surface.emissivity)
+        surface.roughness_m[...] = xp.where(active, fields["znt"], surface.roughness_m)
+        surface.soil_temperature_k[...] = fields["tslb"]
+        surface.soil_water_fraction[...] = fields["smois"]
+        f["znt"][...] = xp.where(active, fields["znt"], f["znt"])
+        for name, key in (
+            ("hfx", "hfx"), ("qfx", "qfx"), ("qsfc", "qsfc"),
+            ("noah_hfx", "hfx"), ("noah_qfx", "qfx"), ("noah_qsfc", "qsfc"),
+            ("noah_lh", "lh"), ("noah_grdflx", "grdflx"),
+        ):
+            f[name][...] = xp.where(active, fields[key], f[name])
+        # Noah-MP owns land 2m diagnostics (_noahmp_post_lsm_diagnostics)
+        for name in ("t2", "q2", "th2"):
+            if name in f:
+                f[name][...] = xp.where(active, fields[name], f[name])
+
+        # Exact water-closure booking (mirrors Noah's ledger booking verbatim)
+        runoff_delta = self._priced_runoff_stores(batch, persistent) - runoff_before
+        batch.surface.water_kg_m2 -= (
+            self._priced_land_stores(batch, persistent) - stores_before
+        ) + runoff_delta
+        f["water_outflow_kg_m2"] += runoff_delta
+        f["land_rainbl"].fill(0.0)
+        f["land_snowbl"].fill(0.0)
+        f["land_graupelbl"].fill(0.0)
+        f["noahmp_rain_deep"].fill(0.0)
+        f["noahmp_rain_shallow"].fill(0.0)
+        self._frozen_surface_step(batch, persistent, elapsed)
+        self._lake_surface_step(batch, persistent, elapsed)
+        persistent.metadata["last_land_bucket"] = bucket
+        persistent.metadata["last_land_time_s"] = float(batch.time_s)
+        return True
+
     def _lead_tile_step(self, batch, persistent, module, dz, lakemask, vegfra) -> None:
         """The open water of a partial pack as its own surface-layer tile.
 
@@ -1370,6 +1696,8 @@ class NativePhysicsRuntime:
         """
         if persistent.metadata.get("last_land_time_s") is None:
             return False   # Noah has never integrated; the skin is the analysis's.
+        if self.options.land_surface == "noahmp":
+            return True    # Noah-MP post-LSM diagnostics already own land t2/q2/th2.
         f = persistent.arrays
         if not all(name in f for name in DIAGNOSTIC_SFCLAY_FIELDS):
             return False   # a surface layer without screen fields leaves none behind
@@ -1635,87 +1963,135 @@ class NativePhysicsRuntime:
             return out
         import gpuwm.core.satmedmf as satmedmf
         n = nlat * nlon
-        col = lambda a: xp.asfortranarray(xp.asarray(a, dtype=xp.float64).reshape(nz, n).T)
-        surf = lambda a: xp.asarray(a, dtype=xp.float64).reshape(n)
-        if "tke_edmf" not in f or tuple(f["tke_edmf"].shape) != (nz, nlat, nlon):
-            f["tke_edmf"] = xp.full((nz, nlat, nlon), xp.float32(0.01), dtype=xp.float32)
-        rv = col(batch.arrays["qv"])
-        denom = 1.0 + rv
-        q = xp.empty((n, nz, 5), dtype=xp.float64, order="F")
-        q[:, :, 0] = rv / denom
-        q[:, :, 1] = col(batch.arrays["qc"]) / denom
-        q[:, :, 2] = col(batch.arrays["qr"]) / denom
-        q[:, :, 3] = col(batch.arrays["qi"]) / denom
-        q[:, :, 4] = xp.maximum(col(f["tke_edmf"]), 1.0e-6)
-        p = col(batch.arrays["p_full"])
-        pi = xp.asfortranarray(xp.asarray(batch.arrays["p_half"], dtype=xp.float64).reshape(nz + 1, n).T)
-        exner = col(batch.arrays["exner"])
-        psk = (pi[:, 0] / 100000.0) ** (DRY_AIR_GAS_CONSTANT / DRY_AIR_CP)
-        dz64 = col(dz)
-        zi = xp.zeros((n, nz + 1), dtype=xp.float64, order="F")
-        zi[:, 1:] = xp.cumsum(dz64, axis=1)
-        zm = 0.5 * (zi[:, :-1] + zi[:, 1:])
-        t_k = col(batch.arrays["theta"]) * exner
-        rho0 = p[:, 0] / (DRY_AIR_GAS_CONSTANT * xp.maximum(t_k[:, 0], 100.0))
-        rough = surf(f["znt"])
-        green = surf(batch.surface.vegetation_fraction) * 0.01
-        rough_fraction = xp.clip((rough - 0.1) / 0.9, 0.0, 1.0)
-        zvfun = xp.sqrt(rough_fraction * xp.maximum(green, 0.1))
-        zvfun = xp.where(surf(self._xland(batch)) < 1.5, zvfun, 0.0)
-        sfc = xp.empty((n, 16), dtype=xp.float64, order="F")
-        sfc[:, 0] = psk
-        sfc[:, 1] = surf(f["br"])
-        sfc[:, 2] = 100.0 * rough
-        sfc[:, 3] = surf(batch.surface.temperature_k)
-        sfc[:, 4] = surf(f["hfx"]) / (rho0 * 1004.6)
-        sfc[:, 5] = surf(f["qfx"]) / rho0
-        sfc[:, 6] = surf(f["ust"]) ** 2
-        sfc[:, 7] = surf(f["wspd"])
-        sfc[:, 8] = surf(f["u10"])
-        sfc[:, 9] = surf(f["v10"])
-        sfc[:, 10] = surf(f["fm"])
-        sfc[:, 11] = surf(f["fh"])
-        sfc[:, 12] = 1.0
-        sfc[:, 13] = float(self.options.dx_m) ** 2
-        sfc[:, 14] = zvfun
-        sfc[:, 15] = green
-        inputs = {
-            "u": col(batch.arrays["u"]),
-            "v": col(batch.arrays["v"]),
-            "t": t_k,
-            "q": q,
-            "swh": col(f["rad_rthratensw"]) * exner,
-            "hlw": col(f["rad_rthratenlw"]) * exner,
-            "prsi": pi,
-            "prsl": p,
-            "prslk": exner,
-            "phii": zi * GRAVITY_M_S2,
-            "phil": zm * GRAVITY_M_S2,
-            "sfc": sfc,
+        dt = float(batch.dt_s)
+        # PACKED, LAUNCHED AND UNPACKED ONE COLUMN CHUNK AT A TIME.  The
+        # engine's column takes float64 column-major inputs and returns
+        # float64 outputs, and until 2026-11-28 the whole grid was converted
+        # and its outputs allocated before the engine chunked anything (the
+        # twelve inputs with q's five tracers, their temporaries, the ten
+        # outputs and the rate recovery's), for arithmetic that is column by
+        # column.  MEASURED 2026-11-28, the GDAS 2026-11-20 00Z tempo_edmf
+        # days at 6 h, one band: the pool's live peak fell from 6,645,695,488
+        # to 6,240,379,904 bytes at T127 L40 (RTX 4090) and from
+        # 14,270,379,520 to 12,406,361,600 at T255 L40 (RTX 5070 Ti, 2.576
+        # to 2.279 s a step), every checkpoint array byte-identical.  Every word below is
+        # an elementwise function of its own column, or (zi) a scan along
+        # that column alone, and the engine's columns are independent
+        # (gpuwm.core.satmedmf: its launch width already follows the card),
+        # so a chunk computes exactly the words the whole grid did.  The
+        # chunk holds SATMEDMF_CHUNK_POINT_LEVELS point-levels whatever nlev
+        # is: 32,768 columns at 40 levels, the width the whole-grid form
+        # handed the engine.
+        chunk = max(1, SATMEDMF_CHUNK_POINT_LEVELS // nz)
+        tke = f["tke_edmf"].reshape(nz, n)
+        flat = lambda a, rows=nz: a.reshape(rows, n)
+        names = ("u", "v", "theta", "qv", "qc", "qr", "qi", "p_full", "exner")
+        levelled = {name: flat(batch.arrays[name]) for name in names}
+        levelled["dz"] = flat(dz)
+        levelled["sw"] = flat(f["rad_rthratensw"])
+        levelled["lw"] = flat(f["rad_rthratenlw"])
+        p_half = flat(batch.arrays["p_half"], nz + 1)
+        planes = {
+            "znt": f["znt"], "vegfra": batch.surface.vegetation_fraction,
+            "xland": self._xland(batch), "br": f["br"],
+            "tsk": batch.surface.temperature_k, "hfx": f["hfx"],
+            "qfx": f["qfx"], "ust": f["ust"], "wspd": f["wspd"],
+            "u10": f["u10"], "v10": f["v10"], "fm": f["fm"], "fh": f["fh"],
         }
-        # Chunk columns by 32768 to stay well under Workstation GPU kernel watchdog timeout
-        chunk = 32768
-        if n <= chunk:
-            raw = satmedmf.run_device(inputs, dt=float(batch.dt_s))
-        else:
-            raw = None
-            for i0 in range(0, n, chunk):
-                i1 = min(n, i0 + chunk)
-                sub = {k: xp.asfortranarray(v[i0:i1]) for k, v in inputs.items()}
-                part = satmedmf.run_device(sub, dt=float(batch.dt_s))
-                if raw is None:
-                    raw = {k: xp.empty((n,) + v.shape[1:], dtype=v.dtype, order="F") for k, v in part.items()}
-                for k, v in part.items():
-                    raw[k][i0:i1] = v
-        rates = satmedmf.recover_physics_rates(inputs, raw, (nz, nlat, nlon), float(batch.dt_s))
-        f["tke_edmf"] = xp.clip(
-            f["tke_edmf"] + xp.float32(batch.dt_s) * rates["dtke_edmf"],
-            xp.float32(1.0e-6), xp.float32(50.0),
-        )
+        planes = {name: plane.reshape(n) for name, plane in planes.items()}
+        rates = {
+            name: xp.empty((nz, nlat, nlon), dtype=xp.float32)
+            for name in ("du", "dv", "dtheta", "dqv", "dqc", "dqi")
+        }
+        tke_new = xp.empty((nz, nlat, nlon), dtype=xp.float32)
+        hpbl = xp.empty(n, dtype=xp.float32)
+        kpbl = xp.empty(n, dtype=xp.int32)
+        for i0 in range(0, n, chunk):
+            i1 = min(n, i0 + chunk)
+            nc = i1 - i0
+            col = lambda a: xp.asfortranarray(xp.asarray(a[:, i0:i1], dtype=xp.float64).T)
+            surf = lambda name: xp.asarray(planes[name][i0:i1], dtype=xp.float64)
+            rv = col(levelled["qv"])
+            denom = 1.0 + rv
+            q = xp.empty((nc, nz, 5), dtype=xp.float64, order="F")
+            q[:, :, 0] = rv / denom
+            del rv
+            q[:, :, 1] = col(levelled["qc"]) / denom
+            q[:, :, 2] = col(levelled["qr"]) / denom
+            q[:, :, 3] = col(levelled["qi"]) / denom
+            del denom
+            q[:, :, 4] = xp.maximum(col(tke), 1.0e-6)
+            p = col(levelled["p_full"])
+            pi = col(p_half)
+            exner = col(levelled["exner"])
+            psk = (pi[:, 0] / 100000.0) ** (DRY_AIR_GAS_CONSTANT / DRY_AIR_CP)
+            zi = xp.zeros((nc, nz + 1), dtype=xp.float64, order="F")
+            zi[:, 1:] = xp.cumsum(col(levelled["dz"]), axis=1)
+            zm = 0.5 * (zi[:, :-1] + zi[:, 1:])
+            t_k = col(levelled["theta"]) * exner
+            rho0 = p[:, 0] / (DRY_AIR_GAS_CONSTANT * xp.maximum(t_k[:, 0], 100.0))
+            rough = surf("znt")
+            green = surf("vegfra") * 0.01
+            rough_fraction = xp.clip((rough - 0.1) / 0.9, 0.0, 1.0)
+            zvfun = xp.sqrt(rough_fraction * xp.maximum(green, 0.1))
+            zvfun = xp.where(surf("xland") < 1.5, zvfun, 0.0)
+            sfc = xp.empty((nc, 16), dtype=xp.float64, order="F")
+            sfc[:, 0] = psk
+            sfc[:, 1] = surf("br")
+            sfc[:, 2] = 100.0 * rough
+            sfc[:, 3] = surf("tsk")
+            sfc[:, 4] = surf("hfx") / (rho0 * 1004.6)
+            sfc[:, 5] = surf("qfx") / rho0
+            sfc[:, 6] = surf("ust") ** 2
+            sfc[:, 7] = surf("wspd")
+            sfc[:, 8] = surf("u10")
+            sfc[:, 9] = surf("v10")
+            sfc[:, 10] = surf("fm")
+            sfc[:, 11] = surf("fh")
+            sfc[:, 12] = 1.0
+            sfc[:, 13] = float(self.options.dx_m) ** 2
+            sfc[:, 14] = zvfun
+            sfc[:, 15] = green
+            inputs = {
+                "u": col(levelled["u"]),
+                "v": col(levelled["v"]),
+                "t": t_k,
+                "q": q,
+                "swh": col(levelled["sw"]) * exner,
+                "hlw": col(levelled["lw"]) * exner,
+                "prsi": pi,
+                "prsl": p,
+                "prslk": exner,
+                "phii": zi * GRAVITY_M_S2,
+                "phil": zm * GRAVITY_M_S2,
+                "sfc": sfc,
+            }
+            del zi, zm
+            raw = satmedmf.run_device(inputs, dt=dt)
+            part = satmedmf.recover_physics_rates(inputs, raw, (nz, nc), dt)
+            del inputs
+            for name, rate in rates.items():
+                flat(rate)[:, i0:i1] = part[name]
+            flat(tke_new)[:, i0:i1] = xp.clip(
+                tke[:, i0:i1] + xp.float32(dt) * part["dtke_edmf"],
+                xp.float32(1.0e-6), xp.float32(50.0),
+            )
+            hpbl[i0:i1] = raw["hpbl"]
+            kpbl[i0:i1] = raw["kpbl"]
+            del raw, part
+        # gpuwm 3.0.8 holds the launch workspace between calls; given back here, as the
+        # candidate does for every engine member of the suite (release_engine_workspace).
+        release_engine_workspace(satmedmf)
+        f["tke_edmf"] = tke_new
         return {
-            "du": rates["du"], "dv": rates["dv"], "dtheta": rates["dtheta"],
-            "dqv": rates["dqv"], "dqc": rates["dqc"], "dqi": rates["dqi"],
-            "hpbl": xp.ascontiguousarray(raw["hpbl"].reshape(nlat, nlon), dtype=xp.float32),
+            **rates,
+            "hpbl": hpbl.reshape(nlat, nlon),
+            # The scheme's own PBL-top level, for the GSL drag only.  It is
+            # NOT "kpbl": the cumulus inputs read "kpbl" when a PBL scheme
+            # returns it and rebuild it from pblh otherwise, and 0.4.0's
+            # satmedmf_fp64 + Grell-Freitas / New Tiedtke runs rebuild it, so
+            # under that name this plane would have moved their arithmetic.
+            "satmedmf_kpbl": kpbl.reshape(nlat, nlon),
         }
 
     def _pbl_step(self, batch, persistent):
@@ -1745,15 +2121,29 @@ class NativePhysicsRuntime:
             # the PBL scheme, from the same column state the PBL scheme read
             # (module_pbl_driver.F:2129-2185), so it is added here, before
             # either rate is applied.
-            from .orographic_drag import apply_orographic_drag
+            if self.options.orographic_drag == "gsl":
+                from .orographic_drag import apply_gsl_orographic_drag
+                from gpuwm.core.terrain_drag import launch_gwdo_gsl
+                with profiler_of(self).section("orographic_drag"):
+                    apply_gsl_orographic_drag(
+                        self.orographic_statistics, batch, out,
+                        launch=launch_gwdo_gsl,
+                        dz=dz, dx_m=self.options.dx_m,
+                        metadata=persistent.metadata,
+                        xland=self._xland(batch),
+                        br=f["br"],
+                        pblh=out.get("hpbl", f["pblh"]),
+                    )
+            else:
+                from .orographic_drag import apply_orographic_drag
 
-            with profiler_of(self).section("orographic_drag"):
-                apply_orographic_drag(
-                    self.orographic_statistics, batch, out,
-                    launch=self._module(
-                        "arwen_global.core.terrain_drag").launch_gwdo,
-                    dz=dz, dx_m=self.options.dx_m,
-                    metadata=persistent.metadata)
+                with profiler_of(self).section("orographic_drag"):
+                    apply_orographic_drag(
+                        self.orographic_statistics, batch, out,
+                        launch=self._module(
+                            "arwen_global.core.terrain_drag").launch_gwdo,
+                        dz=dz, dx_m=self.options.dx_m,
+                        metadata=persistent.metadata)
         if self.options.nonorographic_gwd_enabled:
             from .nonorographic_gwd import apply_nonorographic_gwd
 
@@ -1769,6 +2159,17 @@ class NativePhysicsRuntime:
                     metadata=persistent.metadata)
         step = batch.xp.float32(batch.dt_s)
         column_before = self._water_before(batch)
+        track_subgrid = (
+            self.options.microphysics == "tempo"
+            and float(getattr(self.options, "tempo_subgrid_cloud_s", 0.0)) > 0.0
+        )
+        if track_subgrid:
+            xp = batch.xp
+            self._tempo_detr_qc = xp.maximum(step * out["dqc"], xp.float32(0.0))
+            self._tempo_detr_qi = xp.maximum(step * out["dqi"], xp.float32(0.0))
+        else:
+            self._tempo_detr_qc = None
+            self._tempo_detr_qi = None
         for target, source in (
             ("u", "du"), ("v", "dv"), ("theta", "dtheta"),
             ("qv", "dqv"), ("qc", "dqc"), ("qi", "dqi"),
@@ -1906,6 +2307,9 @@ class NativePhysicsRuntime:
             "hfx": f["hfx"], "qfx": f["qfx"], "xland": xland, "kpbl": kpbl,
             "pblh": f["pblh"],
         }
+        if "sas_hbot" in f:
+            fields["sas_hbot"] = f["sas_hbot"]
+            fields["sas_htop"] = f["sas_htop"]
         state = SimpleNamespace(
             p=p_full, w=w_half, ht=batch.arrays["terrain_height_m"],
             qi=batch.arrays["qi"], omega_half=omega,
@@ -2066,12 +2470,104 @@ class NativePhysicsRuntime:
         scheme carries them, integrate into u and v like the others.
         """
         if self.options.cumulus_scheme is None:
+            if getattr(self.options, "shallow_cumulus", "none") == "nscv":
+                self._nscv_shallow_step(batch, persistent, cfg, deep_raincv=None)
+                return True
             return False
         result = self._cumulus_result(batch, persistent, cfg, entry, pbl_out)
         self._apply_cumulus_result(
             batch, persistent, result, reuse_water=entry is not None
         )
+        if getattr(self.options, "shallow_cumulus", "none") == "nscv":
+            deep_raincv = getattr(result, "rainc", None)
+            self._nscv_shallow_step(batch, persistent, cfg, deep_raincv=deep_raincv)
         return True
+
+    def _nscv_shallow_step(self, batch, persistent, cfg, *, deep_raincv) -> None:
+        """Run NSCV shallow convection (gpuwm.core.shcu_nscv, shcu_physics=4) with exact water booking."""
+        import gpuwm.core.shcu_nscv as shcu_nscv
+        from gpuwm.core.shcu_nscv import launch_shcu_nscv
+        xp = batch.xp
+        f = persistent.arrays
+        dz = self._dz(batch)
+        p_full = batch.arrays["p_full"]
+        p_half = batch.arrays["p_half"]
+        rho_full = xp.ascontiguousarray(
+            p_full / (xp.float32(DRY_AIR_GAS_CONSTANT) * batch.arrays["virtual_temperature"])
+        )
+        omega = batch.arrays["omega_half"]
+        rho_half = xp.empty_like(omega)
+        rho_half[0] = rho_full[0]
+        rho_half[-1] = rho_full[-1]
+        rho_half[1:-1] = xp.float32(0.5) * (rho_full[:-1] + rho_full[1:])
+        w_half = xp.ascontiguousarray(
+            -omega / xp.maximum(rho_half * xp.float32(GRAVITY_M_S2), xp.float32(1.0e-12))
+        )
+        xland = xp.ascontiguousarray(
+            xp.where(self._xland(batch) >= xp.float32(1.5), xp.float32(2.0), xp.float32(1.0))
+        )
+        raincv = (
+            xp.ascontiguousarray(xp.asarray(deep_raincv, dtype=xp.float32))
+            if deep_raincv is not None
+            else xp.zeros(batch.surface_shape, dtype=xp.float32)
+        )
+        out = launch_shcu_nscv(
+            t=batch.arrays["temperature"], qv=batch.arrays["qv"],
+            qc=batch.arrays["qc"], qi=batch.arrays["qi"],
+            p=p_full, p8w=p_half, pi=batch.arrays["exner"], rho=rho_full,
+            u=batch.arrays["u"], v=batch.arrays["v"], dz8w=dz, w=w_half,
+            raincv=raincv, xland=xland, hpbl=f["pblh"],
+            hfx=f["hfx"], qfx=f["qfx"],
+            hbot=f["sas_hbot"], htop=f["sas_htop"],
+            dt=float(batch.dt_s), mp_physics=int(getattr(cfg, "mp_physics", 8)),
+            pgcon=float(self.options.sas_pgcon), f_qc=True, f_qi=True,
+            **({"convective_cloud": True}
+               if self.options.radiation_convective_cloud == "samf" else {}),
+        )
+        release_engine_workspace(shcu_nscv)
+        if self.options.radiation_convective_cloud == "samf":
+            # The shallow convection's own cloud joins the deep one's for the
+            # radiation (NOAA SAMF's samfshalcnv form; output only): water
+            # adds, cover joins as an independent part of the layer.
+            if "cnvw" not in out:
+                raise RuntimeError(
+                    "radiation_convective_cloud = 'samf' needs the engine's "
+                    "NSCV to diagnose its convective cloud (gpuwm.core."
+                    "shcu_nscv launch_shcu_nscv(convective_cloud=True)); the "
+                    "installed engine does not. Install gpuwm>=3.0.8 or set "
+                    "radiation_convective_cloud = 'none'")
+            water = f["cnv_cloud_water"]
+            cover = f["cnv_cloud_cover"]
+            water += xp.asarray(out["cnvw"], dtype=xp.float32)
+            cover[...] = xp.float32(1.0) - (xp.float32(1.0) - cover) * (
+                xp.float32(1.0) - xp.asarray(out["cnvc"], dtype=xp.float32))
+        step = xp.float32(batch.dt_s)
+        column_before = self._water_before(batch)
+        batch.arrays["theta"] += step * xp.asarray(out["rthshten"], dtype=xp.float32)
+        for src, dst in (("rqvshten", "qv"), ("rqcshten", "qc"), ("rqishten", "qi")):
+            rate = out.get(src)
+            if rate is not None:
+                inc = step * xp.asarray(rate, dtype=xp.float32)
+                if dst == "qc" and getattr(self, "_tempo_detr_qc", None) is not None:
+                    self._tempo_detr_qc = self._tempo_detr_qc + xp.maximum(inc, xp.float32(0.0))
+                elif dst == "qi" and getattr(self, "_tempo_detr_qi", None) is not None:
+                    self._tempo_detr_qi = self._tempo_detr_qi + xp.maximum(inc, xp.float32(0.0))
+                batch.arrays[dst] += inc
+        batch.arrays["temperature"] = xp.ascontiguousarray(
+            batch.arrays["theta"] * batch.arrays["exner"]
+        )
+        column_after = self._water_after(batch)
+        removed = column_before - column_after
+        self._credit_reservoir(batch, removed)
+        for src, dst in (("rushten", "u"), ("rvshten", "v")):
+            rate = out.get(src)
+            if rate is not None:
+                batch.arrays[dst] += step * xp.asarray(rate, dtype=xp.float32)
+        applied_rain = xp.maximum(xp.asarray(removed, dtype=xp.float32), xp.float32(0.0))
+        f[CONVECTIVE_RAIN_ACCUMULATOR] += applied_rain
+        f["land_rainbl"] += applied_rain
+        if "noahmp_rain_shallow" in f:
+            f["noahmp_rain_shallow"] += applied_rain
 
     def _cumulus_result(self, batch, persistent, cfg, entry, pbl_out):
         """The scheme's output for this call, applied to nothing yet.
@@ -2116,16 +2612,33 @@ class NativePhysicsRuntime:
                     extra["deep_experiment"] = int(self.options.gf_deep_experiment)
                 if self.options.gf_deep_physics:
                     extra["deep_physics"] = int(self.options.gf_deep_physics)
-            self._cumulus = getattr(module, class_name)(
-                column_chunk=self.options.cumulus_column_chunk, **extra
-            )
+            if scheme == "gfs_sas":
+                self._cumulus = getattr(module, class_name)()
+            else:
+                self._cumulus = getattr(module, class_name)(
+                    column_chunk=self.options.cumulus_column_chunk, **extra
+                )
         atmosphere, fields, state, driver = self._cumulus_inputs(
             batch, persistent, entry, pbl_out
         )
         self._cumulus.bind_driver(driver)
-        return self._cumulus(
+        convective_cloud = self.options.radiation_convective_cloud == "samf"
+        if convective_cloud:
+            self._cumulus.convective_cloud = True
+        result = self._cumulus(
             atmosphere=atmosphere, fields=fields, state=state, cfg=cfg
         )
+        if convective_cloud:
+            cloud = getattr(self._cumulus, "last_convective_cloud", None)
+            if cloud is None:
+                raise RuntimeError(
+                    "radiation_convective_cloud = 'samf' needs the engine's "
+                    "GfsSas to diagnose its convective cloud (gpuwm.core.sas "
+                    "GfsSas.convective_cloud); the installed engine does not. "
+                    "Install gpuwm>=3.0.8 or set radiation_convective_cloud = 'none'")
+            persistent.arrays["cnv_cloud_water"][...] = cloud["cnvw"]
+            persistent.arrays["cnv_cloud_cover"][...] = cloud["cnvc"]
+        return result
 
     def _apply_cumulus_result(
         self, batch, persistent, result, *, reuse_water: bool = False
@@ -2168,6 +2681,10 @@ class NativePhysicsRuntime:
                     f"cumulus {name} shape {tuple(rate.shape)} != {shape}"
                 )
             increment = step * xp.asarray(rate, dtype=xp.float32)
+            if target == "qc" and getattr(self, "_tempo_detr_qc", None) is not None:
+                self._tempo_detr_qc = self._tempo_detr_qc + xp.maximum(increment, xp.float32(0.0))
+            elif target == "qi" and getattr(self, "_tempo_detr_qi", None) is not None:
+                self._tempo_detr_qi = self._tempo_detr_qi + xp.maximum(increment, xp.float32(0.0))
             batch.arrays[target] += increment
             if target in WATER_SPECIES:
                 taken = -batch.column_integral_kg_m2(increment)
@@ -2184,7 +2701,8 @@ class NativePhysicsRuntime:
         # The guard: the rates' rain and the measured loss are the same
         # water, so they agree to the float32 rounding of the update, at
         # most 2^-24 of each updated species per level, so 2^-24 of the
-        # column's water; refused beyond 4 times that.  A disagreement is
+        # column's water (of either sign: see the second look below);
+        # refused beyond 4 times that.  A disagreement is
         # water moved by a route the rates do not carry (a scheme writing
         # the batch's arrays itself), which no rain number may paper over.
         if rain_model is None:
@@ -2198,11 +2716,30 @@ class NativePhysicsRuntime:
             xp.asnumpy(closure_readings) if hasattr(xp, "asnumpy")
             else closure_readings)
         if bool(closure_readings[1] > 0.0):
-            raise FloatingPointError(
-                "cumulus rain from the applied rates disagrees with the "
-                f"measured column loss by {float(closure_readings[0]):.3e} "
-                "kg/m2, beyond the float32 rounding of the update"
-            )
+            # The bound above is taken on the column's NET water, which is
+            # the water the update rounds only while every species is of
+            # one sign.  Where a species sits below zero at some levels
+            # once the rates are applied (seen under New Tiedtke on
+            # starts far from balance), the net cancels
+            # and the rounding does not: measured at T42 L40 from a GDAS
+            # start with white noise in theta (10 % of each level's
+            # spectral rms per coefficient), columns of -1.5 kg/m2 of
+            # vapour against +1.6 of cloud ice left a bound up to 21
+            # times below the rounding of their own update, and the step
+            # was refused for a disagreement that was the rounding, to
+            # 3e-14 kg/m2 (2026-11-26).  So before refusing,
+            # the bound is taken on the water of either sign.  It is the
+            # same number in every column the first reading admits, so
+            # nothing a run did before changes, and it runs only here.
+            absolute_excess = xp.max(
+                closure
+                - CUMULUS_RAIN_CLOSURE_RELATIVE * batch.absolute_water_kg_m2())
+            if bool(absolute_excess > 0.0):
+                raise FloatingPointError(
+                    "cumulus rain from the applied rates disagrees with the "
+                    f"measured column loss by {float(closure_readings[0]):.3e} "
+                    "kg/m2, beyond the float32 rounding of the update"
+                )
         momentum = {
             name: getattr(result, name, None) for name, _ in CUMULUS_MOMENTUM_FIELDS
         }
@@ -2286,6 +2823,8 @@ class NativePhysicsRuntime:
             landed = xp.maximum(rain_model, 0.0).astype(xp.float32)
             f[CONVECTIVE_RAIN_ACCUMULATOR] += landed
             f["land_rainbl"] += landed
+            if "noahmp_rain_deep" in f:
+                f["noahmp_rain_deep"] += landed
             # The four means cross to the host in one read (four
             # synchronisations a call before); the same float64 means.
             books = xp.stack([
@@ -2354,6 +2893,36 @@ class NativePhysicsRuntime:
         self._microphysics_kernel(batch, persistent)
         self._book_microphysics(batch, persistent, column_before)
 
+    def _tempo_area_after_call(self) -> None:
+        """Hand TEMPO's column work area back after a call, or hold it."""
+
+        # THE COLUMN WORK AREA: HANDED BACK ON A ONE-BAND RUN, HELD ONCE
+        # PER RUN ON A BANDED ONE (more than one band seen by this runtime;
+        # the step runs its one band as the band of every row).  The
+        # engine's runtime keeps the area its first batch allocated
+        # (gpuwm.core.tempo_runtime TempoRuntime.
+        # _buffers: up to max_work_bytes, 4 GiB, zeroed once); it is the
+        # column kernel's scratch, rebuilt zeroed when absent, and no word
+        # depends on what it held.  Handed back after a whole-grid call it
+        # stops sitting under the radiation's and the boundary layer's
+        # peaks: MEASURED 2026-11-28, the GDAS 2026-11-20 00Z tempo_edmf
+        # days at 6 h, one band, every checkpoint array byte-identical held
+        # and handed back, the pool's live peak fell from 6,240,379,904 to
+        # 4,786,991,616 bytes at T127 L40 and from 12,406,361,600 to
+        # 9,940,865,024 at T255 L40.  ON A BANDED RUN IT IS HELD, because
+        # every band's call asks for it whole again and the pool splits the
+        # space it leaves between calls.  THE BREAKAGE, MEASURED 2026-11-28
+        # (T383 L127 tempo_edmf, the door's eight-band plan, a 32 GB sm_120
+        # card): the area is 3,949,448,576 bytes at 127 levels (39,136
+        # columns of 100,916 bytes, the same at every band count), and after
+        # step 12 the request for it was refused with 2.76 GiB free while
+        # the pool held 27.35 GiB, 15.30 GiB of it in use.
+        self._band  # registers this batch's band
+        if sum(1 for key in self._bands if key is not None) <= 1:
+            for name in ("_work", "_cols"):
+                if getattr(self._tempo_rt, name, None) is not None:
+                    setattr(self._tempo_rt, name, None)
+
     def _tempo_microphysics_kernel(self, batch, persistent):
         """Run gpuwm 3.0.3 NCAR TEMPO v3.2.5 microphysics in place."""
         from gpuwm.core.tempo_runtime import TempoConfig, TempoRuntime
@@ -2376,6 +2945,14 @@ class NativePhysicsRuntime:
             )
         dz = xp.ascontiguousarray(self._dz(batch), dtype=xp.float32)
         zeros = xp.zeros(shape, dtype=xp.float32)
+        trim = getattr(self.options, "tempo_water_closure", "none") == "trim"
+        subgrid_tau = float(getattr(self.options, "tempo_subgrid_cloud_s", 0.0))
+        if subgrid_tau > 0.0:
+            qc_pre_mp = batch.arrays["qc"].copy()
+            qi_pre_mp = batch.arrays["qi"].copy()
+        if trim:
+            water_in = batch.atmospheric_water_kg_m2()
+            frozen_in = {name: batch.arrays[name].copy() for name in ("qs", "qg")}
         # Ensure all TEMPO state fields are C-contiguous float32 views/arrays
         fields = {
             "t": batch.arrays["theta"],
@@ -2396,9 +2973,19 @@ class NativePhysicsRuntime:
             "ng": batch.arrays["ng"],
             "qb": zeros,
         }
+        # TEMPO's is_first_step (v3.2.5: every column of itimestep 1) is
+        # this call's, not this object's: the runtime object clears its own
+        # flag after its first launch, which under latitude bands is the
+        # first BAND, so the other bands of the run's first call were
+        # handed "not the first step".  The namespace's call count is the
+        # same on every band of a call.  (Inert under this suite's TEMPO
+        # configuration, aerosol- and hail-aware off: the flag gates only
+        # their initialisations.)
+        self._tempo_rt.first_call = int(persistent.metadata["native_calls"]) == 0
         diag = self._tempo_rt.step(
             fields, float(batch.dt_s), self._tempo_cfg, exner=batch.arrays["exner"]
         )
+        self._tempo_area_after_call()
         # Guard against tiny (-1e-6) fp32 sublimation undershoots before _book_microphysics & _validate_result
         for _sp in ("qv", "qc", "qr", "qi", "qs", "qg"):
             xp.maximum(batch.arrays[_sp], xp.float32(0.0), out=batch.arrays[_sp])
@@ -2409,6 +2996,8 @@ class NativePhysicsRuntime:
         snow = xp.asarray(sfc["snow_liquid_equiv_precip"], dtype=xp.float32)
         graupel = xp.asarray(sfc["graupel_liquid_equiv_precip"], dtype=xp.float32)
         total = rain + ice + snow + graupel
+        if trim:
+            self._trim_created_water(batch, water_in, frozen_in, total)
         f["rainncv"][...] = total
         f["snowncv"][...] = snow + ice
         f["graupelncv"][...] = graupel
@@ -2419,6 +3008,79 @@ class NativePhysicsRuntime:
         f["effc"][...] = xp.clip(xp.asarray(col["re_cloud"], dtype=xp.float32) * xp.float32(1.0e6), xp.float32(1.0), xp.float32(90.0))
         f["effi"][...] = xp.clip(xp.asarray(col["re_ice"], dtype=xp.float32) * xp.float32(1.0e6), xp.float32(5.0), xp.float32(500.0))
         f["effs"][...] = xp.clip(xp.asarray(col["re_snow"], dtype=xp.float32) * xp.float32(1.0e6), xp.float32(10.0), xp.float32(2000.0))
+        if subgrid_tau > 0.0 and "tempo_subgrid_qc" in f:
+            detr_qc = getattr(self, "_tempo_detr_qc", None)
+            detr_qi = getattr(self, "_tempo_detr_qi", None)
+            decay = xp.float32(math.exp(-float(batch.dt_s) / subgrid_tau))
+            if detr_qc is not None:
+                evap_qc = xp.minimum(detr_qc, xp.maximum(qc_pre_mp - batch.arrays["qc"], xp.float32(0.0)))
+                f["tempo_subgrid_qc"][...] = xp.where(
+                    batch.arrays["qc"] > xp.float32(1.0e-7),
+                    xp.float32(0.0),
+                    decay * f["tempo_subgrid_qc"] + evap_qc,
+                )
+            else:
+                f["tempo_subgrid_qc"][...] = decay * f["tempo_subgrid_qc"]
+            if detr_qi is not None:
+                evap_qi = xp.minimum(detr_qi, xp.maximum(qi_pre_mp - batch.arrays["qi"], xp.float32(0.0)))
+                f["tempo_subgrid_qi"][...] = xp.where(
+                    batch.arrays["qi"] > xp.float32(1.0e-7),
+                    xp.float32(0.0),
+                    decay * f["tempo_subgrid_qi"] + evap_qi,
+                )
+            else:
+                f["tempo_subgrid_qi"][...] = decay * f["tempo_subgrid_qi"]
+            # TEMPO 1-moment gamma liquid effective radius (nt_c_l = 1e8 m-3, nu_c = 4):
+            # re_c = 0.5*(3+4) / (pi/6 * 1000 * 210 * 1e8)^(1/3) * (rho*qc)^(1/3) = 157.4e-6 * (rho*qc)^(1/3) m.
+            sub_cmask = (batch.arrays["qc"] <= xp.float32(1.0e-12)) & (f["tempo_subgrid_qc"] > xp.float32(1.0e-12))
+            rho_air = batch.arrays["p_full"] / (xp.float32(DRY_AIR_GAS_CONSTANT) * batch.arrays["temperature"])
+            rc_sub = xp.maximum(rho_air * f["tempo_subgrid_qc"], xp.float32(1.0e-12))
+            re_sub = xp.clip(xp.float32(157.4) * xp.cbrt(rc_sub), xp.float32(2.51), xp.float32(50.0))
+            f["effc"][...] = xp.where(sub_cmask, re_sub, f["effc"])
+            sub_imask = (batch.arrays["qi"] <= xp.float32(1.0e-12)) & (f["tempo_subgrid_qi"] > xp.float32(1.0e-12))
+            f["effi"][...] = xp.where(sub_imask, xp.float32(30.0), f["effi"])
+            self._tempo_detr_qc = None
+            self._tempo_detr_qi = None
+
+    def _trim_created_water(self, batch, water_in, frozen_in, total):
+        """Take the water a TEMPO call created back out of its snow and
+        graupel gains (tempo_water_closure = "trim"; native_options says
+        which upstream lines create it).
+
+        Per column: created = water after + reported precipitation - water
+        before.  Where it exceeds TEMPO_CREATED_WATER_TOLERANCE_* the excess
+        over the relative pricing gap is removed from the call's positive
+        snow and graupel increments, scaled by one factor per column, at most
+        all of them.  Every other column, and every other species, keeps the
+        kernel's bytes.  The heat the kernel released freezing that water is
+        left in place (an energy departure of at most L_f times the removed
+        water, booked by the suite's energy reading as any change is)."""
+        xp = batch.xp
+        precip = xp.asarray(total, dtype=xp.float64)
+        created = batch.atmospheric_water_kg_m2() + precip - water_in
+        excess = created - TEMPO_CREATED_WATER_TOLERANCE_RELATIVE * precip
+        gains = {
+            name: xp.maximum(batch.arrays[name] - frozen_in[name], xp.float32(0.0))
+            for name in ("qs", "qg")
+        }
+        gain = (batch.column_integral_kg_m2(gains["qs"])
+                + batch.column_integral_kg_m2(gains["qg"]))
+        fix = (excess > TEMPO_CREATED_WATER_TOLERANCE_ABSOLUTE_KG_M2) & (gain > 0.0)
+        removed = xp.where(fix, xp.minimum(excess, gain), 0.0)
+        keep = xp.where(fix, 1.0 - removed / xp.where(fix, gain, 1.0), 1.0)
+        keep = keep.astype(xp.float32)[None]
+        for name in ("qs", "qg"):
+            field = batch.arrays[name]
+            trimmed = frozen_in[name] + keep * gains[name] + xp.minimum(
+                field - frozen_in[name], xp.float32(0.0))
+            field[...] = xp.where(fix[None] & (gains[name] > 0.0), trimmed, field)
+        readings = xp.stack([xp.max(removed), xp.sum(fix, dtype=xp.float64)])
+        readings = np.asarray(
+            xp.asnumpy(readings) if hasattr(xp, "asnumpy") else readings)
+        self._tempo_trim = {
+            "maximum_tempo_water_trimmed_kg_m2": float(readings[0]),
+            "tempo_water_trimmed_columns": int(readings[1]),
+        }
 
     def _microphysics_kernel(self, batch, persistent):
         """The Morrison launch alone: the batch's theta, water species and
@@ -2527,6 +3189,7 @@ class NativePhysicsRuntime:
         """
         offered, self._offered_water = self._offered_water, None
         self._in_call = True
+        self._tempo_trim = None
         self._call_dz = None
         self._held_water = (
             offered if offered is not None and offered[0] is batch else None)
@@ -2615,6 +3278,9 @@ class NativePhysicsRuntime:
                 f"cumulus_{name}": float(value)
                 for name, value in self._cumulus_diagnostics.items()
             },
+            # tempo_water_closure = "trim" only: the call's largest column
+            # trim and how many columns it trimmed (absent otherwise).
+            **(self._tempo_trim or {}),
         }
 
 

@@ -1,5 +1,96 @@
 # Changelog
 
+## 0.5.0
+
+Needs `gpuwm>=3.0.8,<3.1` and `gpuwm-data>=3.0.8,<3.1`.  The companion
+bundle carries ten Rust doors (v0.1.3).
+
+### Added
+
+- The adjoint of the full-physics step (experimental, opt-in;
+  `arwen_global.ad`, `gpuwm-global adjoint-test`, `gpuwm-global sensitivity`):
+  window gradients for one physics suite on the semi-Lagrangian core, sea ice,
+  land ice and lakes included, checkpointed by segment; one-step windows open,
+  longer windows refused by name.  `docs/adjoint.md`.
+- Derivative-only options for the adjoint (experimental, opt-in;
+  `--cloud-fraction held`, `--pbl-top-width`, `--convection-trigger-width`,
+  `--freeze-width-k`, `--microphysics-threshold`).
+- `arwen_global_adjoint_t42_l40`: an analytic case for the adjoint's doors.
+- The `tempo_edmf` physics suite (experimental, opt-in; `suite =
+  "tempo_edmf"`): RRTMGP, revised MM5 surface layer, Noah-MP, SA-TKE-EDMF with
+  GSL orographic drag, SAS, NSCV and TEMPO, with the days
+  `arwen_global_gdas_t127_tempo_edmf_24h` and
+  `arwen_global_gdas_t255_tempo_edmf_24h`.  `docs/arwen-global-tempo-edmf.md`.
+- The suite's members as options of their own (experimental, opt-in):
+  `land_surface = "noahmp"`, `cumulus = "gfs_sas"`, `shallow_cumulus =
+  "nscv"`, `orographic_drag = "gsl"`, `tempo_cloud_optics = "thompson"`.
+- `tempo_water_closure = "trim"`, `radiation_cloud_fraction = "thompson2016"`
+  (WRF's `icloud = 3`) and `tempo_subgrid_cloud_s` (experimental, opt-in).
+- The `tempo_edmf` suite's derivatives in `adjoint-test` (experimental,
+  opt-in); its gradient door (`Adjoint.gradient`, `sensitivity`) is refused
+  by name.
+- NOAA's GFS 127-level grid (experimental, opt-in; `[vertical] coordinate =
+  "gfs_l127"`), with the days `arwen_global_gdas_t255_l127_24h`,
+  `arwen_global_gdas_t255_l127_tempo_edmf_24h` and
+  `arwen_global_gdas_t383_l127_24h`.  `docs/arwen-global-l127.md`.
+- `arwen_global_gdas_t383_l127_tempo_edmf_24h` and
+  `arwen_global_gdas_t574_l127_tempo_edmf_24h` (experimental, opt-in):
+  configuration rows, not yet run on a card.
+- A scale-selective top diffusion (experimental, opt-in; `[diffusion]
+  top_base_pa`, `top_order`, `top_e_folding_time_s_at_truncation`).
+- The orography filter at any truncation, with `terrain_sampling =
+  "area_mean"` and `orography_filter_drag_variance` (experimental, opt-in).
+- Retained Legendre bands (experimental, opt-in; `--retain-legendre-bands
+  on`): the same bytes with each band's expansion kept on the card.
+- A coupled ocean and sea ice (experimental, opt-in; `[ocean] mode =
+  "coupled_ocean"`, `run --coupled-ocean CASE_DIR`): gpuwm-ocean's ocean and
+  ice under the atmosphere, installed as `gpuwm-global[ocean]` (which pulls
+  `recast-woof-ocean`), with a choice
+  of river water (`coupled_ocean_rivers`).  `docs/ARWEN_GLOBAL_COUPLED_OCEAN.md`.
+- The dynamic ocean's GFSv17-class configuration (experimental, opt-in;
+  `ocean run --preset gfsv17`): a 1/4 degree tripolar grid, mEVP sea ice,
+  stage-2 mixing and biharmonic Smagorinsky viscosity; its ocean-only run
+  restores the top level toward observed SST (`--sst-restore-days`).
+- A tripolar ocean start from NOAA's RTOFS nowcast (experimental, opt-in;
+  `ocean build-init --start rtofs`).
+- One conservative ocean exchange for any atmosphere mesh (experimental,
+  opt-in; `arwen_global.ocean_dyn.exchange`).  `docs/OCEAN_EXCHANGE.md`.
+- A launch-observer slot in the kernel loaders, empty by default.
+- `tools/pin_config_hashes.py`: every 0.4.0 config hash, held by a CPU test.
+
+### Changed
+
+- The engine floor moves to gpuwm 3.0.8; the engine seam is re-pinned there.
+- A native suite's component order names the land model, boundary layer and
+  microphysics that run.
+- The run door prices 127-level plans and named suites from completed runs.
+- The `[vertical] nlev` cap is the radiation column's own limit; a refusal
+  names the count that fits.
+- The `tempo_edmf` suite holds less card memory, with the same bytes.
+- Faster with the same bytes: the IMEX stages, the first Legendre band, the
+  periodic tracer sweep, the dynamic ocean's column solver, the tripolar
+  ocean's barotropic substeps (`ARWEN_OCEAN_BAROTROPIC_CUDA=0` runs the
+  loop) and the mEVP ice transport.
+
+### Fixed
+
+- The top absorber no longer erases the stratosphere's planetary waves
+  (`[sponge] absorber_ramp = "log_pressure"`, the new default; the default
+  forecast and the hash of every config without its own absorber change;
+  `"pressure"` runs the old one).
+- The spectral top-decile wire warns only when one level holds the growth
+  over two successive samples.
+- The dynamic ocean no longer runs fast jets near the floor of deep basins;
+  grids and starts built by 0.4.0 or earlier are refused by name.
+- The dynamic ocean's thin bottom faces move with the face above them.
+- The ocean's 2-D source fields come from the source's own sea, never across
+  land.
+- The cumulus rain check no longer refuses a step for the rounding of its
+  own update.
+- A run whose physics carries an integer plane restarts from its checkpoint.
+- A correct two-card run on a slow link no longer ends `fail`.
+- A default two-host run no longer dies in NCCL with the other rank waiting.
+
 ## 0.4.0
 
 Needs `gpuwm>=3.0.5,<3.1` and `gpuwm-data>=3.0.5,<3.1` (0.3.0:

@@ -419,6 +419,25 @@ class NativeColumnBatch:
         dp = xp.asarray(self.arrays["dp"], dtype=xp.float64)
         return (total * dry * dp / GRAVITY_M_S2).sum(axis=0)
 
+    def absolute_water_kg_m2(self):
+        """``sum_k (sum_x |r_x|) d_in dp_k / g`` per column in float64: the
+        water of either sign in the column, priced as
+        :meth:`atmospheric_water_kg_m2` prices the net.  The two are the
+        same number while every species is non-negative.  Where a species
+        sits below zero at some levels the net cancels and this does not,
+        and it is this water an update of the species rounds: float32
+        rounds each level's new value by at most 2^-24 of its magnitude.
+        Read only where a rounding bound needs it (the cumulus rain guard's
+        second look), so it is the plain chain, one species at a time, and
+        not a fused kernel."""
+        xp = self.xp
+        total = 0
+        for name in WATER_SPECIES:
+            total = total + xp.abs(xp.asarray(self.arrays[name], dtype=xp.float64))
+        dry = xp.asarray(self.dry_fraction, dtype=xp.float64)
+        dp = xp.asarray(self.arrays["dp"], dtype=xp.float64)
+        return (total * dry * dp / GRAVITY_M_S2).sum(axis=0)
+
     def column_integral_kg_m2(self, increment):
         """``sum_k increment_k d_in dp_k / g`` per column in float64: one
         water species' float32 increment (native order) priced on the
