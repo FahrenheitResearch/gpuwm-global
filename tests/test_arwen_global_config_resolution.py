@@ -89,7 +89,7 @@ def test_the_module_docstring_counts_the_configs_that_ship():
              62: "sixty-two", 63: "sixty-three",
              64: "sixty-four", 65: "sixty-five", 66: "sixty-six",
              67: "sixty-seven", 68: "sixty-eight", 69: "sixty-nine",
-             70: "seventy", 71: "seventy-one"}
+             70: "seventy", 71: "seventy-one", 72: "seventy-two"}
     shipped = configs_dir.list_configs()
     spectral = [name for name in shipped if name.startswith("global_spectral_")]
     globals_ = [name for name in shipped if name.startswith("arwen_global_")]

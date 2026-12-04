@@ -478,6 +478,41 @@ its small array operations.  The whole step at this shape ran out of that
 card (32,606,813,696 bytes held when it asked for 933,120,000 more), so its
 time is not measured here.
 
+### Fused ocean kernels (experimental, off by default: `GPUWM_OCEAN_FAST_CUDA=1`)
+
+On a card, `GPUWM_OCEAN_FAST_CUDA=1` runs the tripolar ocean step through fused CUDA kernels: the equation
+of state and its derivatives, GM, the vertical continuity and the vertical Courant split, the tracer
+advection, the horizontal diffusion, the KPP column and the implicit vertical diffusion column, with the
+barotropic subcycles captured once in a CUDA graph and replayed (`GPUWM_OCEAN_CUDA_GRAPH=0` keeps the
+subcycles as plain launches). The sea ice's mEVP subcycles are replayed from a CUDA graph too; that replay
+gives the plain launches' bytes. The fused ocean kernels sum in other orders than the array code, so the
+ocean's values differ from the default at rounding level and grow apart over a run as any two orderings
+do; the heat, salt and volume books close to the same 1e-16. A regular (stage 1) grid keeps the array
+code even with the switch on. Unset, nothing of it is imported or built and the step is the default's,
+byte for byte.
+
+Ported onto 0.5.0 from a fused-kernel branch of 2 December 2026. Not taken: that branch's fused sea-ice
+advection, ridging and thermodynamics kernels, which carry the sea ice of an older tree (they do not keep
+0.5.0's stray-contents repair of the rebinning); 0.5.0 already shares the ice advection's velocity
+geometry across every advected field, which is what a separate transport-plan hoist proposed.
+
+Measured on 2026-12-03 on the 1 degree x 30 tripolar grid (`build_tripolar_grid(nx=360, ny_south=31,
+ny_merc=172, ny_bipolar=67, nlev=30)`, sha256 68c539ec...), ten ocean steps of 720 s and five sea-ice steps
+from a fixed start (`tools/ocean_step_identity.py`), on a 32 GB sm_120 card that other leases were using
+(so the times are not a benchmark):
+
+- **Unset is the default.** 15 of 15 ocean arrays and 14 of 14 sea-ice arrays byte-identical to 0.5.0, on
+  the card and on the CPU (three ocean and two ice steps there).
+- **On**, the ocean step's median: 46.14 ms against 94.38 ms unset in one pair of runs, 25.55 ms against
+  130.64 ms in another. Books: heat 8.9e-17, salt 7.6e-24, volume 0; the north-fold velocity asymmetry 0.
+  After ten steps theta is within 1.4e-9 of the default (relative to its largest value), u within 1.6e-7.
+- **Quarter degree x 75** (`build-grid --kind tripolar_025` from the ETOPO 2022 bed and surface, ten steps of
+  900 s and five sea-ice steps, a 96 GB sm_120 card alone): unset, 15 of 15 ocean and 14 of 14
+  sea-ice arrays byte-identical to 0.5.0; the ocean step's median 2069.68 ms on 0.5.0, 2065.35 ms unset and
+  1047.21 ms with the switch (1.97x); the sea-ice step 188.31, 193.82 and 194.54 ms (the graph replay gains
+  nothing at this size); books 6.6e-17 (heat), 1.8e-16 (salt), 1.9e-16 (volume) with the switch; theta within
+  1.9e-9 of the default after ten steps; the card memory pool 30.8 GiB at its largest.
+
 ### Measured at the fold (2026-11-27)
 
 On a 32 GB sm_120 card shared with another lease, and its host's CPU, 2026-11-27. Every number was read in

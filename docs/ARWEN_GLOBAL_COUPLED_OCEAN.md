@@ -44,8 +44,10 @@ gpuwm-global run CONFIG.toml --coupled-ocean cases/ocean-1deg --outdir out/coupl
 ```
 
 The same at 0.25 degree, from the RTOFS analysis, on a 16 GB card (measured 2026-12-01 with a
-T127 day: 253 s, 10.70 GiB of card at the peak; the door's memory price leaves out the ocean, so
-give the card that room):
+T127 day: 253 s, a 10.70 GiB live peak). Since 0.5.1 the run door prices the ocean with the
+atmosphere (`sizing.coupled_ocean_phase_bytes`): 136 bytes a cell held and 218 more in the coupling
+call, so this day is priced at 12.21 GiB of card at eight bands (0.5.0 priced it at 6.43, the
+atmosphere alone) and a card with less free is refused before the run starts rather than partway:
 
 ```bash
 gpuwm-ocean fetch --date 2026-11-08 --ocean-only --analysis rtofs

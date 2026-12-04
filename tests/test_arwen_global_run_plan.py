@@ -1484,11 +1484,11 @@ def test_the_pages_that_count_the_shipped_experiments_count_them_right():
              62: "sixty-two", 63: "sixty-three", 64: "sixty-four",
              65: "sixty-five", 66: "sixty-six", 67: "sixty-seven",
              68: "sixty-eight", 69: "sixty-nine", 70: "seventy",
-             71: "seventy-one"}
+             71: "seventy-one", 72: "seventy-two"}
     total = len(list_configs())
     arwen = sum(1 for name in list_configs() if name.startswith("arwen_global_"))
     assert total in words and arwen in words, (
-        "this gate's number-word table stops at seventy-one; extend it")
+        "this gate's number-word table stops at seventy-two; extend it")
     repo = Path(__file__).resolve().parents[1]
     readme = (repo / "README.md").read_text(encoding="utf-8")
     assert f"{words[total].capitalize()} experiments ship inside" in readme

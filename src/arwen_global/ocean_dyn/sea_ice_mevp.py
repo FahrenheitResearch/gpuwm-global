@@ -39,6 +39,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, asdict
 import math
+import os
+import threading
 
 import numpy as np
 
@@ -462,6 +464,12 @@ class SeaIceMEVP:
         self.u_partner = u_fold_indices(self.nx, xp) if self.tripolar else None
         self.sal_layers = xp.asarray(S_ICE_LAYERS[: self.p.nlay], dtype=xp.float64)
         self._kernels = None
+        #: GPUWM_OCEAN_FAST_CUDA=1 (experimental, off by default): the mEVP subcycles of the CUDA path are
+        #: captured once per stream and parameter set and replayed as one CUDA graph; the same kernels in the
+        #: same order on the same inputs, so the same bytes.  ``mevp_graph_used`` counts the replays.
+        self._mevp_graphs = {}
+        self._mevp_graph_lock = threading.Lock()
+        self.mevp_graph_used = 0
         if xp.__name__ == "cupy" and self.p.use_cuda_kernel:
             self._compile_cuda(xp)
 
@@ -471,6 +479,90 @@ class SeaIceMEVP:
             cp.RawKernel(_MEVP_VEL_SRC, "mevp_vel_step"),
             cp.RawKernel(_MEVP_FOLD_V_SRC, "mevp_fold_v_q"),
         )
+
+    def _mevp_graph_solve(self, cp, static, P, mass_u, mass_v, rhs_u, rhs_v, u_o, v_o, u_n, v_n,
+                          s1, s2, s12, consts):
+        """The CUDA path's subcycle loop as one captured graph (opt-in).  Returns None, and the caller runs the
+        loop, when the capture is refused by the driver (a stream that cannot capture)."""
+        p = self.p
+        ny, nx = self.ny, self.nx
+        inv_e2, dmin2, dmin, inv_alpha, rho_cio = consts
+        key = (int(cp.cuda.Device().id), int(cp.cuda.get_current_stream().ptr), int(p.n_subcycles),
+               float(p.dt), float(p.beta_evp), float(rho_cio), float(p.min_ice_mass), inv_e2, dmin2, dmin,
+               inv_alpha)
+        with self._mevp_graph_lock:
+            entry = self._mevp_graphs.get(key)
+        if entry is None:
+            dxt, dyt, dxu, dyu, dxv, dyv, dxq, dyq, fu, fv, wet, um, vm, qmask = static
+            st = {name: cp.ascontiguousarray(a) for name, a in (
+                ("dxt", dxt), ("dyt", dyt), ("dxu", dxu), ("dyu", dyu), ("dxv", dxv), ("dyv", dyv),
+                ("dxq", dxq), ("dyq", dyq), ("fu", fu), ("fv", fv))}
+            st.update(wet_u8=cp.ascontiguousarray(wet.astype(cp.uint8)),
+                      um_u8=cp.ascontiguousarray(um.astype(cp.uint8)),
+                      vm_u8=cp.ascontiguousarray(vm.astype(cp.uint8)),
+                      qm_u8=cp.ascontiguousarray(qmask.astype(cp.uint8)))
+            ws = {name: cp.empty((ny, nx), dtype=cp.float64)
+                  for name in ("P", "mu", "mv", "ru", "rv", "uo", "vo", "u_n", "v_n", "u_a", "v_a", "u_b", "v_b",
+                               "s1", "s2", "s12")}
+            k_stress, k_vel, k_fold = self._kernels
+            threads = 256
+            blocks = (ny * nx + threads - 1) // threads
+            blocks_x = (nx + threads - 1) // threads
+            trip_i = 1 if self.tripolar else 0
+            cp.cuda.get_current_stream().synchronize()
+            cap = cp.cuda.Stream(non_blocking=True)
+            graph, capturing = None, False
+            try:
+                with cap:
+                    cap.begin_capture()
+                    capturing = True
+                    u_cur, u_nxt, v_cur, v_nxt = ws["u_a"], ws["u_b"], ws["v_a"], ws["v_b"]
+                    for _ in range(int(p.n_subcycles)):
+                        k_stress((blocks,), (threads,),
+                                 (u_cur, v_cur, ws["P"], st["dxt"], st["dyt"], st["dxq"], st["dyq"], st["wet_u8"],
+                                  st["qm_u8"], ws["s1"], ws["s2"], ws["s12"], ny, nx, trip_i, inv_e2, dmin2, dmin,
+                                  inv_alpha))
+                        if self.tripolar:
+                            k_fold((blocks_x,), (threads,), (v_cur, ws["s12"], ny, nx))
+                        k_vel((blocks,), (threads,),
+                              (u_cur, v_cur, ws["u_n"], ws["v_n"], ws["uo"], ws["vo"], ws["s1"], ws["s2"],
+                               ws["s12"], ws["mu"], ws["mv"], st["fu"], st["fv"], ws["ru"], ws["rv"], st["dxu"],
+                               st["dyu"], st["dxv"], st["dyv"], st["um_u8"], st["vm_u8"], u_nxt, v_nxt, ny, nx,
+                               trip_i, float(p.dt), float(p.beta_evp), rho_cio, float(p.min_ice_mass)))
+                        if self.tripolar:
+                            k_fold((blocks_x,), (threads,), (v_nxt, ws["s12"], ny, nx))
+                        u_cur, u_nxt = u_nxt, u_cur
+                        v_cur, v_nxt = v_nxt, v_cur
+                    graph = cap.end_capture()
+                    capturing = False
+            except cp.cuda.runtime.CUDARuntimeError:
+                graph = None
+            finally:
+                if capturing:
+                    try:
+                        cap.end_capture()
+                    except Exception:
+                        pass
+            if graph is None:
+                return None
+            entry = {"ws": ws, "st": st, "graph": graph, "lock": threading.Lock(),
+                     "final_b": int(p.n_subcycles) % 2 == 1}
+            with self._mevp_graph_lock:
+                if len(self._mevp_graphs) >= 8:
+                    self._mevp_graphs.clear()
+                self._mevp_graphs[key] = entry
+        ws = entry["ws"]
+        with entry["lock"]:
+            for name, a in (("P", P), ("mu", mass_u), ("mv", mass_v), ("ru", rhs_u), ("rv", rhs_v), ("uo", u_o),
+                            ("vo", v_o), ("u_n", u_n), ("v_n", v_n), ("u_a", u_n), ("v_a", v_n), ("s1", s1),
+                            ("s2", s2), ("s12", s12)):
+                cp.copyto(ws[name], a)
+            entry["graph"].launch(cp.cuda.get_current_stream())
+            b = entry["final_b"]
+            out = (ws["u_b"] if b else ws["u_a"]).copy(), (ws["v_b"] if b else ws["v_a"]).copy(), \
+                ws["s1"].copy(), ws["s2"].copy(), ws["s12"].copy()
+        self.mevp_graph_used += 1
+        return out
 
     # -- grid shifts (automatically tripolar-aware!) --------------------------
     def _ex(self, a):
@@ -686,6 +778,14 @@ class SeaIceMEVP:
         rho_cio = float(RHO0 * p.c_io)
 
         # Fast GPU path: fused CUDA C++ RawKernel (zero Python overhead inside 120 subcycles!)
+        if (self._kernels is not None and xp.__name__ == "cupy"
+                and os.environ.get("GPUWM_OCEAN_FAST_CUDA", "0").strip() == "1"):
+            got = self._mevp_graph_solve(
+                xp, (dxt, dyt, dxu, dyu, dxv, dyv, dxq, dyq, fu, fv, wet, um, vm, qmask),
+                P, mass_u, mass_v, rhs_u, rhs_v, u_o, v_o, u_n, v_n, s1, s2, s12,
+                (inv_e2, dmin2, dmin, inv_alpha, rho_cio))
+            if got is not None:
+                return got
         if self._kernels is not None and xp.__name__ == "cupy":
             k_stress, k_vel, k_fold = self._kernels
             dxt_c = xp.ascontiguousarray(dxt)
@@ -835,8 +935,14 @@ class SeaIceMEVP:
         if self.tripolar:
             Ty = project_v_fold(Ty, xp)
 
-        # Sub-step if horizontal ice CFL > 0.45
-        cfl = float(xp.max((xp.abs(Tx) + xp.abs(Ty)) * dt / xp.maximum(area, 1.0)))
+        # Sub-step if the ice CFL > 0.45, counted from every face's OUTgoing transport (east, west, north,
+        # south): a cell must not export more than it holds (with the east and north faces alone a cell draining
+        # through all four went negative).  A non-finite CFL stops here, by name.
+        outflow = (xp.maximum(Tx, 0.0) + xp.maximum(-self._wx(Tx), 0.0)
+                   + xp.maximum(Ty, 0.0) + xp.maximum(-self._sj(Ty), 0.0))
+        cfl = float(xp.max(xp.where(g["wet"], outflow * dt / xp.maximum(area, 1.0), 0.0)))
+        if not math.isfinite(cfl):
+            raise ValueError(f"sea-ice advection: non-finite ice CFL ({cfl})")
         nsub = max(1, int(math.ceil(cfl / 0.45)))
         dts = dt / nsub
         pos_x, pos_y = Tx >= 0.0, Ty >= 0.0
@@ -895,7 +1001,7 @@ class SeaIceMEVP:
         return out
 
     # -- 3. Mechanical Ridging & Category Rebinning --------------------------
-    def _ridge_and_rebin(self, a_cat, v_cat, vs_cat, e_ice, e_snow, a_pond, h_pond):
+    def _ridge_and_rebin(self, a_cat, v_cat, vs_cat, e_ice, e_snow, a_pond, h_pond, *, t_sf=None):
         """Mechanical ridging (Thorndike et al. 1975 / Lipscomb et al. 2007)
         followed by exact category thickness rebinning.
 
@@ -909,6 +1015,7 @@ class SeaIceMEVP:
         vs = xp.maximum(vs_cat, 0.0)
         ei = e_ice.copy()
         es = e_snow.copy()
+        tsf = xp.zeros_like(a) if t_sf is None else t_sf.copy()
         ap = a_pond.copy()
         hp = h_pond.copy()
 
@@ -933,6 +1040,12 @@ class SeaIceMEVP:
                 frac = xp.where(a[n] > 1.0e-15, xp.clip(da_src / xp.maximum(a[n], 1.0e-15), 0.0, 1.0), 0.0)
                 # Move fraction `frac` of category n into destination category (n+2 or thickest)
                 dst = min(n + 2, nc - 1)
+                a_dst_old, da_dst = a[dst], da_src / k_ridge
+                a_dst_new = a_dst_old + da_dst
+                # (only where ice was moved: elsewhere the value is kept bit for bit)
+                tsf[dst] = xp.where((da_dst > 0.0) & (a_dst_new > 1.0e-15),
+                                    (tsf[dst] * a_dst_old + tsf[n] * da_dst) / xp.maximum(a_dst_new, 1.0e-15),
+                                    tsf[dst])
                 dv = frac * v[n]
                 dvs = frac * vs[n]
                 dei = frac[None] * ei[n]
@@ -988,6 +1101,9 @@ class SeaIceMEVP:
         vs_new = xp.zeros_like(vs)
         ei_new = xp.zeros_like(ei)
         es_new = xp.zeros_like(es)
+        tsf_new = xp.zeros_like(tsf)
+        tsf_one = xp.zeros_like(tsf)
+        n_in = xp.zeros(a.shape, dtype=xp.int32)
         ap_new = xp.zeros_like(ap)
         hp_new = xp.zeros_like(hp)
 
@@ -1007,12 +1123,21 @@ class SeaIceMEVP:
                 vs_new[m] = vs_new[m] + xp.where(in_bin, vs[n], 0.0)
                 ei_new[m] = ei_new[m] + xp.where(in_bin[None], ei[n], 0.0)
                 es_new[m] = es_new[m] + xp.where(in_bin, es[n], 0.0)
+                tsf_new[m] = tsf_new[m] + xp.where(in_bin, tsf[n] * a[n], 0.0)
+                tsf_one[m] = xp.where(in_bin, tsf[n], tsf_one[m])
+                n_in[m] = n_in[m] + in_bin
                 ap_new[m] = ap_new[m] + xp.where(in_bin, ap[n] * a[n], 0.0)
                 hp_new[m] = hp_new[m] + xp.where(in_bin, hp[n] * a[n], 0.0)
 
         ap_new = xp.where(a_new > 1.0e-15, ap_new / xp.maximum(a_new, 1.0e-15), 0.0)
         hp_new = xp.where(a_new > 1.0e-15, hp_new / xp.maximum(a_new, 1.0e-15), 0.0)
-        return a_new, v_new, vs_new, ei_new, es_new, ap_new, hp_new, n_ridged
+        if t_sf is None:
+            return a_new, v_new, vs_new, ei_new, es_new, ap_new, hp_new, n_ridged
+        # a bin that took one category keeps that category's value bit for bit; a bin that took several takes
+        # their area-weighted mean; an emptied bin has none
+        tsf_new = xp.where(n_in == 1, tsf_one,
+                           xp.where(a_new > 1.0e-15, tsf_new / xp.maximum(a_new, 1.0e-15), 0.0))
+        return a_new, v_new, vs_new, ei_new, es_new, tsf_new, ap_new, hp_new, n_ridged
 
     # -- 4. 5-Category 4-Layer Bitz-Lipscomb Thermodynamics ------------------
     def _thermodynamics(
@@ -1048,7 +1173,7 @@ class SeaIceMEVP:
 
         q_ocn_delta = xp.zeros((self.ny, self.nx), dtype=xp.float64)
         atm_energy_in = xp.zeros((self.ny, self.nx), dtype=xp.float64)
-        fw_to_ocn = xp.zeros((self.ny, self.nx), dtype=xp.float64)
+        snow_dep_kg_m2 = xp.zeros((self.ny, self.nx), dtype=xp.float64)
         v_before = v.sum(axis=0)
         vs_before = vs.sum(axis=0)
 
@@ -1060,11 +1185,14 @@ class SeaIceMEVP:
 
             # Snowfall deposition onto ice-covered fraction a[n]
             dhs_fall = xp.where(has, xp.maximum(snowfall_kg_m2_s, 0.0) * dt / RHO_SNOW, 0.0)
-            t_fall = xp.minimum(t_air_c, 0.0)
+            t_fall = xp.minimum(xp.where(has, t_air_c, 0.0), 0.0)
             q_fall = snow_specific_enthalpy(t_fall, xp)
-            vs[n] = vs[n] + a[n] * dhs_fall
-            es[n] = es[n] + a[n] * dhs_fall * q_fall
-            atm_energy_in = atm_energy_in + a[n] * dhs_fall * q_fall
+            dvs_fall = xp.where(has, a[n] * dhs_fall, 0.0)
+            vs[n] = vs[n] + dvs_fall
+            snow_dep_kg_m2 = snow_dep_kg_m2 + RHO_SNOW * dvs_fall
+            e_snow_fall = xp.where(has, dvs_fall * q_fall, 0.0)
+            es[n] = es[n] + e_snow_fall
+            atm_energy_in = atm_energy_in + e_snow_fall
             h_s = xp.where(has, vs[n] / a_safe, 0.0)
 
             # Layer temperatures from Bitz-Lipscomb enthalpy
@@ -1182,13 +1310,16 @@ class SeaIceMEVP:
 
             # Melting of ice layers (from total enthalpy pool; exact conservation!)
             e_ice_pool = -ei[n].sum(axis=0)  # >= 0 energy required to melt all ice in cat n
-            e_melt_used = xp.minimum(e_total_melt, e_ice_pool)
-            e_surplus = e_total_melt - e_melt_used  # leftover heat if whole cat melted -> ocean!
-            frac_im = xp.where(e_ice_pool > 0.0, e_melt_used / xp.maximum(e_ice_pool, 1.0e-30), 0.0)
-            dv_melt = frac_im * v[n]
-            v[n] = xp.maximum(v[n] - dv_melt, 0.0)
-            ei[n] = ei[n] * (1.0 - frac_im)[None]
-            gone = has & (v[n] <= 0.0)
+            # warm saline ice at its liquidus has a pool <= 0: it melts whole, the melt energy goes to the ocean
+            pos_pool = has & (e_ice_pool > 0.0)
+            warm_melt = has & (e_ice_pool <= 0.0) & (e_total_melt > 0.0)
+            e_melt_used = xp.where(pos_pool, xp.minimum(e_total_melt, e_ice_pool), 0.0)
+            e_surplus = xp.where(pos_pool, e_total_melt - e_melt_used, xp.where(warm_melt, e_total_melt, 0.0))
+            frac_im = xp.where(pos_pool, e_melt_used / xp.maximum(e_ice_pool, 1.0e-30), 0.0)
+            dv_melt = xp.where(pos_pool, frac_im * v[n], xp.where(warm_melt, v[n], 0.0))
+            v[n] = xp.where(warm_melt, 0.0, xp.maximum(v[n] - dv_melt, 0.0))
+            ei[n] = xp.where(pos_pool[None], ei[n] * (1.0 - frac_im)[None], ei[n])
+            gone = has & ((v[n] <= 0.0) | warm_melt)
             # Release any leftover snow or sub-machine-precision ice enthalpy to ocean (exact 0-loss conservation!)
             e_rem = xp.where(gone, es[n] + ei[n].sum(axis=0), 0.0)
             q_ocn_delta = q_ocn_delta + e_surplus + e_rem
@@ -1197,6 +1328,7 @@ class SeaIceMEVP:
             vs[n] = xp.where(gone, 0.0, vs[n])
             ei[n] = xp.where(gone[None], 0.0, ei[n])
             es[n] = xp.where(gone, 0.0, es[n])
+            tsf[n] = xp.where(gone, 0.0, tsf[n])
 
             # Lateral melt (Maykut & Perovich 1987): w_lat = m1 * (T_ocn - T_f)^m2
             alive = has & ~gone
@@ -1238,10 +1370,9 @@ class SeaIceMEVP:
         vs_after = vs.sum(axis=0)
         ice_vol_change = v_after - v_before
         snow_vol_change = vs_after - vs_before
-        # Freshwater into ocean (kg m-2): snowfall + ice/snow melt = -rho_i dV_i - rho_s dV_s + snowfall*dt
-        fw_to_ocn = -(RHO_ICE * ice_vol_change + RHO_SNOW * snow_vol_change) + xp.where(
-            wet, xp.maximum(snowfall_kg_m2_s, 0.0) * dt * a.sum(axis=0), 0.0
-        )
+        # Freshwater into the ocean (kg m-2): -rho_i dV_i - rho_s dV_s + the snow that fell on the ice this step
+        # (the mass laid down above, on the area it fell on: the post-melt area under- or over-counted it)
+        fw_to_ocn = -(RHO_ICE * ice_vol_change + RHO_SNOW * snow_vol_change) + snow_dep_kg_m2
 
         return (
             a, v, vs, ei, es, tsf, ap, hp,
@@ -1271,19 +1402,29 @@ class SeaIceMEVP:
         dt = p.dt
         zero2 = xp.zeros((ny, nx), dtype=xp.float64)
 
-        taux_air = xp.asarray(fc.get("taux_air", zero2), dtype=xp.float64)
-        tauy_air = xp.asarray(fc.get("tauy_air", zero2), dtype=xp.float64)
-        u_ocn = xp.asarray(fc.get("u_ocn", zero2), dtype=xp.float64)
-        v_ocn = xp.asarray(fc.get("v_ocn", zero2), dtype=xp.float64)
-        eta = xp.asarray(fc.get("eta", zero2), dtype=xp.float64)
-        t_ocn_c = xp.asarray(fc.get("t_ocn_c", xp.full((ny, nx), -1.8)), dtype=xp.float64)
-        s_ocn = xp.asarray(fc.get("s_ocn", xp.full((ny, nx), 34.0)), dtype=xp.float64)
-        f_sw_down = xp.asarray(fc.get("f_sw_down", zero2), dtype=xp.float64)
-        f_lw_down = xp.asarray(fc.get("f_lw_down", xp.full((ny, nx), 220.0)), dtype=xp.float64)
-        t_air_c = xp.asarray(fc.get("t_air_c", xp.full((ny, nx), -10.0)), dtype=xp.float64)
-        q_sl = xp.asarray(fc.get("q_sens_lat_up", zero2), dtype=xp.float64)
-        snowfall = xp.asarray(fc.get("snowfall_kg_m2_s", zero2), dtype=xp.float64)
-        frazil = xp.asarray(fc.get("frazil_j_m2", zero2), dtype=xp.float64)
+        # forcing over dry cells never reaches the ice (a NaN over land made the books NaN): each field is
+        # taken on wet cells (u, v points on their own masks) and a fixed value elsewhere
+        wet2, um0, vm0 = g["wet"], g["umask"][0], g["vmask"][0]
+
+        def _fc2(key, default, mask, fill):
+            if key not in fc:
+                return xp.full((ny, nx), default, dtype=xp.float64) if default != 0.0 else zero2
+            arr = xp.broadcast_to(xp.asarray(fc[key], dtype=xp.float64), (ny, nx))
+            return xp.where(mask, arr, fill)
+
+        taux_air = _fc2("taux_air", 0.0, wet2, 0.0)
+        tauy_air = _fc2("tauy_air", 0.0, wet2, 0.0)
+        u_ocn = _fc2("u_ocn", 0.0, um0, 0.0)
+        v_ocn = _fc2("v_ocn", 0.0, vm0, 0.0)
+        eta = _fc2("eta", 0.0, wet2, 0.0)
+        t_ocn_c = _fc2("t_ocn_c", -1.8, wet2, -1.8)
+        s_ocn = _fc2("s_ocn", 34.0, wet2, 34.0)
+        f_sw_down = _fc2("f_sw_down", 0.0, wet2, 0.0)
+        f_lw_down = _fc2("f_lw_down", 220.0, wet2, 0.0)
+        t_air_c = _fc2("t_air_c", -10.0, wet2, 0.0)
+        q_sl = _fc2("q_sens_lat_up", 0.0, wet2, 0.0)
+        snowfall = _fc2("snowfall_kg_m2_s", 0.0, wet2, 0.0)
+        frazil = _fc2("frazil_j_m2", 0.0, wet2, 0.0)
 
         # 1. mEVP Dynamics
         if p.dynamics:
@@ -1307,8 +1448,8 @@ class SeaIceMEVP:
             )
 
         # 3. Mechanical ridging & category rebinning (caps sum(a) <= 1, exact conservation)
-        a, v, vs, ei, es, ap, hp, n_ridged = self._ridge_and_rebin(
-            a, v, vs, ei, es, ap, hp
+        a, v, vs, ei, es, tsf, ap, hp, n_ridged = self._ridge_and_rebin(
+            a, v, vs, ei, es, ap, hp, t_sf=tsf
         )
 
         # 4. 5-category 4-layer Bitz-Lipscomb thermodynamics
@@ -1327,8 +1468,8 @@ class SeaIceMEVP:
                 snowfall_kg_m2_s=snowfall, frazil_j_m2=frazil, u_rel=u_rel_t, dt=dt,
             )
             # Rebin after thermodynamic thickness changes
-            a, v, vs, ei, es, ap, hp, n_ridged2 = self._ridge_and_rebin(
-                a, v, vs, ei, es, ap, hp
+            a, v, vs, ei, es, tsf, ap, hp, n_ridged2 = self._ridge_and_rebin(
+                a, v, vs, ei, es, ap, hp, t_sf=tsf
             )
             n_ridged += n_ridged2
         else:

@@ -256,11 +256,13 @@ def test_the_configs_that_ship_are_the_ones_that_were_carved():
     tempo_edmf and T383 default days on NOAA's GFS 127-level grid.  The
     seventieth and seventy-first are the T383 and T574 tempo_edmf days on
     that grid: the T255 tempo_edmf day at those truncations, with the
-    departure-point extrapolation every day from T383 up takes.
+    departure-point extrapolation every day from T383 up takes.  The
+    seventy-second is 0.5.1's experimental T639 day: the T533
+    semi-Lagrangian day at truncation 639.
     """
 
     configs = sorted((SRC / "configs").glob("*.toml"))
-    assert len(configs) == 71, [path.name for path in configs]
+    assert len(configs) == 72, [path.name for path in configs]
     families = {path.name.split("_")[0] for path in configs}
     assert families == {"arwen", "global"}, families
     for path in configs:

@@ -49,6 +49,8 @@ DRAG_AFTER_THE_PINS = {
 GF_SINCE_THE_PINS = {
     "arwen_global_gdas_t255_l127_24h",
     "arwen_global_gdas_t383_l127_24h",
+    # 0.5.1's experimental T639 day: the T533 day at truncation 639.
+    "arwen_global_gdas_t639_native_sl_si_24h",
 }
 
 

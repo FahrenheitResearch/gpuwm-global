@@ -10,8 +10,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import os
 
 import numpy as np
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 from .constants import (
     DRY_AIR_CP,
@@ -355,6 +360,38 @@ class PrimitiveDryModel:
 
     def cfl(self, state: PrimitiveDryState, dt_s: float) -> float:
         g = self.grid_state(state)
+        if _env_flag("ARWEN_SPECTRAL_COMPACT_GUARDS"):
+            xp = self.transform.backend.xp
+            u_d, v_d, temp_d, ps_d = g["u"], g["v"], g["temperature"], g["ps"]
+            if (
+                int(u_d.size) > 0
+                and int(v_d.size) > 0
+                and int(temp_d.size) > 0
+                and int(ps_d.size) > 0
+                and np.dtype(u_d.dtype) == np.dtype(temp_d.dtype) == np.dtype(ps_d.dtype)
+            ):
+                speed_max_d = xp.max(xp.sqrt(u_d ** 2 + v_d ** 2))
+                t_max_d = xp.max(temp_d)
+                ps_max_d = xp.max(ps_d)
+                # Pack in native dtype (zero device float cast / zero FTZ), widen on host.
+                packed = self.transform.backend.to_numpy(
+                    xp.stack([speed_max_d, t_max_d, ps_max_d])
+                )
+                speed_max = float(packed[0])
+                tmax = float(packed[1])
+                psmax = float(packed[2])
+                if (
+                    math.isfinite(speed_max)
+                    and math.isfinite(tmax)
+                    and math.isfinite(psmax)
+                    and psmax > 0.0
+                ):
+                    ptop = max(1.0, float(self.sigma.full_levels[0]) * psmax)
+                    external = math.sqrt(max(1.0, self.gas_constant * tmax * math.log(psmax / ptop)))
+                    characteristic = speed_max + external
+                    return float(dt_s) * characteristic * math.sqrt(
+                        self.transform.truncation * (self.transform.truncation + 1.0)
+                    ) / self.transform.grid.radius_m
         speed = self.transform.backend.to_numpy(
             self.transform.backend.xp.sqrt(g["u"] ** 2 + g["v"] ** 2)
         )
@@ -368,6 +405,67 @@ class PrimitiveDryModel:
         ) / self.transform.grid.radius_m
 
     def enforce(self, state: PrimitiveDryState) -> None:
+        if _env_flag("ARWEN_SPECTRAL_COMPACT_GUARDS"):
+            xp = self.transform.backend.xp
+            field_flags = []
+            for x in state.fields():
+                if np.issubdtype(np.dtype(x.dtype), np.complexfloating):
+                    ok = xp.all(xp.isfinite(x.real) & xp.isfinite(x.imag))
+                else:
+                    ok = xp.all(xp.isfinite(x))
+                field_flags.append(xp.asarray(ok, dtype=xp.bool_))
+            all_finite = bool(
+                np.asarray(self.transform.backend.to_numpy(xp.all(xp.stack(field_flags)))).item()
+            )
+            if not all_finite:
+                raise FloatingPointError("primitive spectral state contains non-finite values")
+            g = self.grid_state(state)
+            temp_d = g["temperature"]
+            ps_d = g["ps"]
+            if (
+                int(temp_d.size) > 0
+                and int(ps_d.size) > 0
+                and np.dtype(temp_d.dtype) == np.dtype(ps_d.dtype)
+            ):
+                # Pack in native dtype (zero device float cast / zero FTZ), widen on host.
+                bounds = self.transform.backend.to_numpy(
+                    xp.stack([xp.min(temp_d), xp.max(temp_d), xp.min(ps_d), xp.max(ps_d)])
+                )
+                t_min_f = float(bounds[0])
+                t_max_f = float(bounds[1])
+                ps_min_f = float(bounds[2])
+                ps_max_f = float(bounds[3])
+                floor = EVOLVED_SURFACE_PRESSURE_FLOOR_PA * (1.0 - _PRESSURE_ROUNDTRIP_SLACK)
+                ceiling = SURFACE_PRESSURE_CEILING_PA * (1.0 + _PRESSURE_ROUNDTRIP_SLACK)
+                if (
+                    math.isfinite(t_min_f)
+                    and math.isfinite(t_max_f)
+                    and math.isfinite(ps_min_f)
+                    and math.isfinite(ps_max_f)
+                    and not (t_min_f < 120.0 or t_max_f > 450.0)
+                    and not (ps_min_f < floor or ps_max_f > ceiling)
+                ):
+                    return
+            # Exceptional/out-of-bounds/empty case: delegate to exact host checks for identical error text.
+            temp = self.transform.backend.to_numpy(temp_d)
+            ps = self.transform.backend.to_numpy(ps_d)
+            if float(temp.min()) < 120.0 or float(temp.max()) > 450.0:
+                raise FloatingPointError(
+                    f"temperature outside research bounds: {temp.min():g}..{temp.max():g} K"
+                )
+            floor = EVOLVED_SURFACE_PRESSURE_FLOOR_PA * (1.0 - _PRESSURE_ROUNDTRIP_SLACK)
+            ceiling = SURFACE_PRESSURE_CEILING_PA * (1.0 + _PRESSURE_ROUNDTRIP_SLACK)
+            if float(ps.min()) < floor or float(ps.max()) > ceiling:
+                raise FloatingPointError(
+                    f"surface pressure outside research bounds: {ps.min():g}..{ps.max():g} Pa "
+                    f"(admitted {EVOLVED_SURFACE_PRESSURE_FLOOR_PA:g}.."
+                    f"{SURFACE_PRESSURE_CEILING_PA:g} Pa); the explicit integration has "
+                    "left the terrestrial column this sigma discretization, its CFL "
+                    "estimate and its hydrostatic integral were written for, and every "
+                    "later diagnostic and gate value would be computed from a diverged "
+                    "state"
+                )
+            return
         arrays = [self.transform.backend.to_numpy(x) for x in state.fields()]
         if not all(np.isfinite(x).all() for x in arrays):
             raise FloatingPointError("primitive spectral state contains non-finite values")

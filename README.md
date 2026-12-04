@@ -37,8 +37,10 @@ card figures on this page came off. Either line also resolves the engine
 `gpuwm>=3.0.8,<3.1`, its data companion `gpuwm-data` beside it,
 numpy, scipy and netCDF4. Against `gpuwm 3.0.8`,
 `tools/measure_boundary.py` (in the source tree: the repository and the
-sdist carry `tools/` and `tests/`, the wheel does not) reads 270 symbols
-across 83 modules with no gap (Linux, 2026-11-28). Without either extra the package installs and
+sdist carry `tools/` and `tests/`, the wheel does not) reads 273 symbols
+across 85 modules with no gap (Linux, 2026-12-03, against gpuwm 3.0.9; `gpuwm.ad.torch.registry`
+among them, which only the optional PyTorch front reaches, and which gpuwm 3.0.9 is the first
+release to carry). Without either extra the package installs and
 every CPU door runs; the forecast needs the card. It installs in one
 environment beside `gpuwm-hex` 0.6, which needs the same engine line.
 
@@ -95,7 +97,7 @@ release's test suite ran on, and the first that carries what the
 a boundary-layer launch that narrows when the card cannot give its workspace
 in one piece. The ceiling is not
 decoration: the engine's own trees are not supersets of each other across
-minors, and this package imports 270 symbols across that boundary.
+minors, and this package imports 273 symbols across that boundary.
 `python tools/measure_boundary.py`, run from the source tree, regenerates the measurement rather than
 trusting a table, and names the symbols it could not check on a host without
 a CUDA runtime instead of counting them clean. The physics used in the
@@ -159,7 +161,7 @@ naming the stage it is in while the detail goes to the run's log.
 | Time | `fetch-analysis` 42 s, `fetch-geog` 92 s, `go` 7.5 min the first time (the forecast 3.2 min by its receipt, with the statics before it and the tapes and pictures after) |
 | Network | besides the install: the geography 2.75 GB, the analysis 0.47 GB and the bridges 0.19 GB |
 
-Seventy-one experiments ship inside the package and resolve by bare name from
+Seventy-two experiments ship inside the package and resolve by bare name from
 any directory (`gpuwm-global configs` lists them); a path that exists always
 wins over a shipped name, so an edited copy runs.
 

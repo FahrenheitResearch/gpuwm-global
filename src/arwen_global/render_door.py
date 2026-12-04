@@ -59,9 +59,12 @@ def map_source_label(tapes=()) -> str:
     carried it too).  That number is right for the renderer's derivatives
     and is the spacing the picture is drawn at, so it stays; this line adds
     the model's own grid beside it, read from the tapes
-    (``wrfout_export.TRUNCATION_ATTR``): "ArWen Global 0.4.0, T255 52.1 km
-    grid, drawn at 0.5°".  Tapes of different grids, or tapes written
-    before the attributes existed, get the plain name and version.
+    (``wrfout_export.TRUNCATION_ATTR``): "ArWen Global 0.5.1, T255 52.1 km
+    grid".  The renderer's subtitle on the same line already gives the
+    spacing it draws at ("render grid 0.5°"), so the source line does not
+    repeat it (0.5.0 added ", drawn at 0.5°").  Tapes of different grids, or
+    tapes written before the attributes existed, get the plain name and
+    version.
     """
     from . import __version__
     from .wrfout_export import MODEL_LABEL
@@ -73,16 +76,13 @@ def map_source_label(tapes=()) -> str:
     grid = grids.pop()
     if grid is None:
         return plain
-    truncation, spacing_km, tape_deg = grid
-    label = f"{plain}, T{truncation} {spacing_km:.1f} km grid"
-    if tape_deg is not None:
-        label += f", drawn at {tape_deg:g}°"
-    return label
+    truncation, spacing_km = grid
+    return f"{plain}, T{truncation} {spacing_km:.1f} km grid"
 
 
-def _tape_grid(path) -> tuple[int, float, float | None] | None:
-    """``(truncation, model spacing km, tape spacing degrees)`` of one tape,
-    or None when it does not carry the model grid."""
+def _tape_grid(path) -> tuple[int, float] | None:
+    """``(truncation, model spacing km)`` of one tape, or None when it does
+    not carry the model grid."""
     from .wrfout_export import GRID_SPACING_ATTR, TRUNCATION_ATTR
 
     try:
@@ -96,14 +96,7 @@ def _tape_grid(path) -> tuple[int, float, float | None] | None:
                 return None
             truncation = int(tape.getncattr(TRUNCATION_ATTR))
             spacing = round(float(tape.getncattr(GRID_SPACING_ATTR)), 1)
-            tape_deg = None
-            if "west_east" in tape.dimensions:
-                columns = len(tape.dimensions["west_east"])
-                lon = tape.variables.get("XLONG")
-                if lon is not None and columns > 1:
-                    row = lon[0, 0, :] if lon.ndim == 3 else lon[0, :]
-                    tape_deg = round(abs(float(row[1]) - float(row[0])), 4)
-            return truncation, spacing, tape_deg
+            return truncation, spacing
     except (OSError, ValueError, TypeError, IndexError):
         return None
 

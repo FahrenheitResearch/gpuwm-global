@@ -69,11 +69,21 @@ def collect(root: Path) -> dict[str, dict[str, list[str]]]:
 #: Import failures that mean "this machine has no card", not "the engine
 #: moved".  Listed rather than sniffed from the message shape, so a genuinely
 #: missing engine module can never hide behind the same sentence.
-_OPTIONAL_BACKENDS = ("cupy", "cupyx")
+_OPTIONAL_BACKENDS = ("cupy", "cupyx", "torch")
 
 
 def _is_optional_backend(verdict: str) -> bool:
     return any(f"'{name}'" in verdict for name in _OPTIONAL_BACKENDS)
+
+
+def _lazy_attribute(module, symbol: str):
+    """True if ``module`` has ``symbol``, False if not, or the import failure (with its
+    cause) that a lazy attribute raised when looked up."""
+    try:
+        return hasattr(module, symbol)
+    except ImportError as exc:
+        cause = exc.__cause__ or exc.__context__
+        return f"{type(exc).__name__}: {exc}" + (f" ({type(cause).__name__}: {cause})" if cause else "")
 
 
 def _is_engine(name: str) -> bool:
@@ -102,8 +112,15 @@ def resolve(found: dict) -> list[dict]:
                            else "module absent")
             elif symbol == "<module>":
                 verdict = "present"
-            elif hasattr(loaded, symbol):
+            elif _lazy_attribute(loaded, symbol) is True:
                 verdict = "present"
+            elif isinstance(_lazy_attribute(loaded, symbol), str):
+                # A lazy attribute (gpuwm.ad.torch.EngineModel) that raises an ImportError
+                # because PyTorch, the front's optional extra, is not installed: hasattr()
+                # lets that through and the measurement stopped on every host without it.
+                detail = _lazy_attribute(loaded, symbol)
+                verdict = ("optional backend absent"
+                           if _is_optional_backend(detail) else "ABSENT")
             else:
                 # `from gpuwm.x import y` also succeeds when y is a SUBMODULE
                 # that has not been imported yet, so a missing attribute is

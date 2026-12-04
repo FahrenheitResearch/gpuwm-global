@@ -74,8 +74,8 @@ OBJ_KEYS = ("atm_vorticity", "atm_divergence", "atm_theta", "atm_log_surface_pre
 
 #: What of the whole-model gradient is refused in this release, in the words the refusal prints.
 WHOLE_MODEL_GRADIENT_REFUSED = (
-    "the whole-model gradient is refused in gpuwm-global 0.5.0 for windows of more than one step and for "
-    "cotangents on cloud water or rain (atm_qc, atm_qr); both are planned for 0.5.1. Longer windows: the "
+    "the whole-model gradient is refused in gpuwm-global 0.5.0 and 0.5.1 for windows of more than one step and "
+    "for cotangents on cloud water or rain (atm_qc, atm_qr); both are planned for a later release. Longer windows: the "
     "checkpointed reverse runs them in the card memory of one step and bounded host memory (or files, "
     "GPUWM_GLOBAL_AD_SPILL_DIR), but the gradient leaves the engine's as the window grows: on the shipped T42 "
     "case a large-scale surface response agrees to 1 % up to 48 steps and is 28 times too large at 72, the "

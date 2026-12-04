@@ -56,6 +56,8 @@ DRAG_ON = {
     # day at those truncations, with its drag.
     "arwen_global_gdas_t383_l127_tempo_edmf_24h",
     "arwen_global_gdas_t574_l127_tempo_edmf_24h",
+    # 0.5.1's experimental T639 day: the T533 day at truncation 639, with its drag.
+    "arwen_global_gdas_t639_native_sl_si_24h",
 }
 
 

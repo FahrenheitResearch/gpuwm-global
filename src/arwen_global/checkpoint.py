@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import inspect
 from types import SimpleNamespace
 import json
 import math
@@ -325,6 +326,71 @@ class PinnedSnapshot:
             offset += -(-nbytes // _SNAPSHOT_ALIGN) * _SNAPSHOT_ALIGN
         self._ensure(max(offset, 1))
         arrays: dict[str, np.ndarray] = {}
+        batched = (
+            os.environ.get("ARWEN_CHECKPOINT_BATCHED_D2H", "").strip().lower()
+            in {"1", "true", "yes", "on"}
+        )
+        if batched:
+            cuda_mod = getattr(self.xp, "cuda", None)
+            get_stream = getattr(cuda_mod, "get_current_stream", None) if cuda_mod is not None else None
+            stream = get_stream() if callable(get_stream) else None
+            # If any host source aliases our destination pinned arena, fall back
+            # to the exact sequential ordered loop so deferred host copies never
+            # race with asynchronous DMA writing into the same arena.
+            has_arena_alias = any(
+                kind == "host" and nbytes and np.shares_memory(source, self._bytes)
+                for _, kind, source, _, _, _, nbytes in layout
+            )
+            if stream is not None and not has_arena_alias:
+                enqueued = False
+                keepalive = []
+                host_copies = []
+                try:
+                    for name, kind, source, shape, dtype, start, nbytes in layout:
+                        view = np.ndarray(shape, dtype=dtype, buffer=self._bytes,
+                                          offset=start)
+                        if nbytes:
+                            if kind == "device":
+                                src_c = source
+                                flags = getattr(source, "flags", None)
+                                if flags is not None and not getattr(flags, "c_contiguous", True):
+                                    ascontig = getattr(self.xp, "ascontiguousarray", None)
+                                    if callable(ascontig):
+                                        src_c = ascontig(source)
+                                xp_ndarray = getattr(self.xp, "ndarray", None)
+                                if xp_ndarray is not None and type(src_c) is xp_ndarray:
+                                    supports_async = True
+                                else:
+                                    supports_async = False
+                                    try:
+                                        sig = inspect.signature(src_c.get)
+                                        params = sig.parameters
+                                        has_kw = any(
+                                            p.kind == inspect.Parameter.VAR_KEYWORD
+                                            for p in params.values()
+                                        )
+                                        supports_async = has_kw or (
+                                            "stream" in params and "blocking" in params
+                                        )
+                                    except (TypeError, ValueError):
+                                        supports_async = False
+                                if supports_async:
+                                    # Retain source and arm fence BEFORE issuing async DMA so
+                                    # a failure mid-call still fences the stream in finally.
+                                    keepalive.append(src_c)
+                                    enqueued = True
+                                    src_c.get(stream=stream, out=view, blocking=False)
+                                else:
+                                    src_c.get(out=view)
+                            else:
+                                host_copies.append((view, source))
+                        arrays[name] = view
+                    for view, source in host_copies:
+                        np.copyto(view, source, casting="no")
+                finally:
+                    if enqueued:
+                        stream.synchronize()
+                return arrays
         for name, kind, source, shape, dtype, start, nbytes in layout:
             view = np.ndarray(shape, dtype=dtype, buffer=self._bytes,
                               offset=start)

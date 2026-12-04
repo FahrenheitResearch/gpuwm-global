@@ -293,7 +293,7 @@ def test_the_sensitivity_door_refuses_with_its_reason_and_exit_2(capsys, tmp_pat
                               "--response", "sfc_temperature_k", "--out", str(tmp_path / "sens.npz")])
     rc = cli.sensitivity_main(args)
     err = capsys.readouterr().err
-    assert rc == 2 and "is refused in gpuwm-global 0.5.0" in err, err
+    assert rc == 2 and "is refused in gpuwm-global 0.5.0 and 0.5.1" in err, err
     assert not (tmp_path / "sens.npz").exists()
 
 

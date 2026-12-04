@@ -79,6 +79,10 @@ BOOKS = ("steps", "heat_content0_j", "heat_sources_j", "salt_content0", "salt_so
          "volume0_m3", "frazil_j", "sponge_heat_j", "restoring_heat_j", "sss_salt",
          "salt_flux_removed", "remap_residual_heat_j", "ab_steps", "sponge_salt", "spare2", "spare3")
 FREEZING_C = -1.8  # 271.35 K, the slab's and the ice code's freezing point
+#: OceanModel.step takes fc "ice_u" / "ice_v" (the moving sea ice's velocity at the U and V points) and applies the
+#: ice-ocean drag implicitly in the vertical momentum solve; couplers that hand those over leave the ice stress out
+#: of taux/tauy (gpuwm-global 0.5.1).
+ICE_DRAG_IMPLICIT = True
 #: Above this Courant number the vertical tracer transport through an
 #: interface is advected implicitly (upwind) for the excess.
 VERTICAL_COURANT_MAX = 0.5
@@ -148,6 +152,12 @@ def _f32(x):
     return np.float32(x)
 
 
+def fast_switch_on() -> bool:
+    """``GPUWM_OCEAN_FAST_CUDA=1`` (experimental, off by default): the fused ocean and
+    sea-ice kernels and CUDA graphs.  Unset or any other value: the 0.5.0 code path."""
+    return os.environ.get("GPUWM_OCEAN_FAST_CUDA", "0").strip() == "1"
+
+
 class OceanModel:
     def __init__(self, grid, params: OceanParams | None = None, xp=np, targets=None):
         self.grid = grid
@@ -207,6 +217,25 @@ class OceanModel:
         if self.p.sea_ice == "mevp_5cat":
             from .sea_ice_mevp import SeaIceMEVP, SeaIceMEVPParams
             self.sea_ice_model = SeaIceMEVP(grid, SeaIceMEVPParams(dt=self.p.dt), xp=xp)
+        #: Experimental, opt-in (``GPUWM_OCEAN_FAST_CUDA=1``; off by default): fused CUDA kernels for
+        #: the equation of state, GM, the vertical continuity, the tracer advection and horizontal
+        #: diffusion, and a CUDA-graph capture of the barotropic subcycles.  Off, nothing of it is
+        #: imported or built and every array of the step is the referee's (the code below the
+        #: ``if self._bt_runner is not None`` branches).  A regular grid with every Stage-2 knob off
+        #: keeps the referee even when it is on.
+        self._stage1_default = (
+            not self.tripolar
+            and not self.p.mixing_stage2
+            and self.p.visc_biharmonic == 0.0
+            and self.p.visc_biharmonic_min == 0.0
+            and self.p.sea_ice == "none"
+        )
+        self._bt_runner = None
+        if xp.__name__ == "cupy" and not self._stage1_default and fast_switch_on():
+            from ._cuda_kernels import BarotropicGraphRunner
+            self._bt_runner = BarotropicGraphRunner(
+                grid, self.g, self.tripolar, float(self.p.dt), self.nsub, float(self.p.bebt), xp
+            )
 
     # -- shifts (x periodic; y walls) ----------------------------------------
     # -- shifts (x periodic; y walls OR exact tripolar north fold) ------------
@@ -369,7 +398,11 @@ class OceanModel:
 
     # -- pieces --------------------------------------------------------------
     def _density(self, theta, salt, rho_ref):
-        rho, r_t, r_s = eos.density_derivatives(theta, salt, self.p_ref)
+        if self._bt_runner is not None:
+            from ._cuda_kernels import eos_density_derivatives_cuda
+            rho, r_t, r_s = eos_density_derivatives_cuda(theta, salt, self.p_ref, self.xp)
+        else:
+            rho, r_t, r_s = eos.density_derivatives(theta, salt, self.p_ref)
         tm = self.g["tmask"]
         rhop = self.xp.where(tm, rho - rho_ref.reshape(-1, 1, 1), 0.0)
         return rhop, r_t, r_s
@@ -433,25 +466,51 @@ class OceanModel:
         # the GODAS spin-up before this).  The free surface acts through the
         # barotropic -g D grad(eta) alone; the error is O(eta / H).
         # 2. forcing at T, surface stress magnitude, KPP
+        # Forcing over dry cells never reaches the ocean: each field is taken on wet cells only (a NaN over
+        # land spread into the wet velocities, salinity and books through the stencils and the global mean).
         zero2 = xp.zeros_like(eta)
-        taux = fc.get("taux", zero2)
-        tauy = fc.get("tauy", zero2)
-        ice = xp.clip(fc.get("ice", zero2), 0.0, 1.0)
-        q_ns = fc.get("q_ns", zero2) if p.surface_fluxes else zero2
-        q_sw = fc.get("q_sw", zero2) if p.surface_fluxes else zero2
-        fw = fc.get("fw", zero2) if p.surface_fluxes else zero2
+
+        def _fc_wet(key):
+            return xp.where(wet, xp.asarray(fc[key]), 0.0) if key in fc else zero2
+
+        taux = _fc_wet("taux")
+        tauy = _fc_wet("tauy")
+        ice = xp.where(wet, xp.clip(fc["ice"], 0.0, 1.0), 0.0) if "ice" in fc else xp.clip(zero2, 0.0, 1.0)
+        q_ns = _fc_wet("q_ns") if p.surface_fluxes else zero2
+        q_sw = _fc_wet("q_sw") if p.surface_fluxes else zero2
+        fw = _fc_wet("fw") if p.surface_fluxes else zero2
         uT = 0.5 * (u + wx(u))
         vT = 0.5 * (v + sj(v))
         u1 = xp.sqrt(uT[0].astype(xp.float64) ** 2 + vT[0].astype(xp.float64) ** 2)
         tau_io = RHO0 * p.c_io * ice * u1 * u1
+        # Moving sea ice's drag on the ocean, taken implicitly (fc "ice_u", "ice_v": the ice velocity at the U and V
+        # points, m s-1; the caller then leaves the ice-ocean stress out of taux/tauy).  THE BREAKAGE IT PREVENTS: the
+        # stress handed over in taux/tauy is computed from the ocean velocity before the step and acts on the 2 m top
+        # layer explicitly; past a relative speed of about h_top / (c_io dt) (0.5 m s-1 at a quarter degree, 720 s)
+        # the top layer overshoots the ice and the overshoot grows each step (1.65 m s-1 under ice moving at 1 m s-1
+        # after one 720 s step, tests/test_ocean_dyn_ice_drag_implicit.py).  The drag coefficient
+        # r = c_io a |u_ice - u_ocean| (m s-1) is taken from the start of the step; the velocity it acts on is the new one.
+        ice_vel = p.sea_ice != "none" and "ice_u" in fc and "ice_v" in fc
+        if ice_vel:
+            iu = xp.where(g["umask"][0], xp.asarray(fc["ice_u"], dtype=xp.float64), 0.0)
+            iv = xp.where(g["vmask"][0], xp.asarray(fc["ice_v"], dtype=xp.float64), 0.0)
+            du0 = iu - u[0].astype(xp.float64)
+            dv0 = iv - v[0].astype(xp.float64)
+            s_rel = xp.sqrt((0.5 * (du0 + wx(du0))) ** 2 + (0.5 * (dv0 + sj(dv0))) ** 2)
+            ice_drag_t = xp.where(wet, p.c_io * ice * s_rel, 0.0)
+            tau_io = RHO0 * ice_drag_t * s_rel
+            del du0, dv0, s_rel
         ustar = xp.sqrt((xp.sqrt(taux ** 2 + tauy ** 2) + tau_io) / RHO0)
         # salt flux (virtual), global mean removed
         sflux = -p.s_ref * fw / RHO0
         if p.surface_fluxes and "salt_flux" in fc:  # a given salt flux (psu m s-1)
-            sflux = sflux + fc["salt_flux"]
-        sflux = sflux + (p.s_ref - p.s_ice) * (p.rho_ice / RHO0) * fc.get("ice_growth_m", zero2) / dt
+            sflux = sflux + xp.where(wet, xp.asarray(fc["salt_flux"]), 0.0)
+        sflux = sflux + (p.s_ref - p.s_ice) * (p.rho_ice / RHO0) * xp.where(
+            wet, xp.asarray(fc.get("ice_growth_m", zero2)), 0.0) / dt
         area2 = g["area"] * wet
-        mean_s = (sflux * area2).sum() / area2.sum()
+        # (a grid with no wet cell has no mean to remove: 0, not 0/0)
+        area2_sum = area2.sum()
+        mean_s = xp.where(area2_sum > 0.0, (sflux * area2).sum() / xp.where(area2_sum > 0.0, area2_sum, 1.0), 0.0)
         sflux = xp.where(wet, sflux - mean_s, 0.0)
         depth_w = self.zw * s[None]
         depth_t = self.zc * s[None]
@@ -467,7 +526,7 @@ class OceanModel:
                     h_rough_m=g.get("h_rough_m", None),
                 )
             else:
-                kpp_extra = {}
+                kpp_extra = {"_allow_cuda_fused": True} if self._bt_runner is not None else {}
             mix = by_rows(kpp_scheme, self.chunks, self.grid.ny, xp,
                           theta=theta, salt=salt, uT=uT, vT=vT, h=h, depth_t=depth_t, depth_w=depth_w,
                           n2=n2, drho_dt=r_t, drho_ds=r_s, ustar=ustar, q_ns=q_ns, q_sw=q_sw,
@@ -643,7 +702,14 @@ class OceanModel:
         r_bv = f32(p.cd_bottom) * xp.sqrt(vb * vb + f32(p.u_tide ** 2))
         r_iu = f32(p.c_io) * ice_u * xp.abs(u[0])
         r_iv = f32(p.c_io) * ice_v * xp.abs(v[0])
-        if p.sea_ice != "none":
+        if p.sea_ice != "none" and ice_vel:
+            # the moving ice's drag, implicit: flux r (u_ice - u_new) = r u_ice (explicit) - r u_new (implicit)
+            r_iu = xp.where(um[0], f32(0.5) * (ice_drag_t + ex(ice_drag_t)).astype(f32), f32(0.0))
+            r_iv = xp.where(vm[0], f32(0.5) * (ice_drag_t + nj(ice_drag_t)).astype(f32), f32(0.0))
+            taux_u = taux_u + (f32(RHO0) * r_iu * iu.astype(f32))
+            tauy_v = tauy_v + (f32(RHO0) * r_iv * iv.astype(f32))
+            del ice_drag_t, iu, iv
+        elif p.sea_ice != "none":
             # The moving mEVP ice's stress on the ocean (relative to the ice) arrives in
             # taux/tauy; the drag of motionless ice would count the ice-ocean drag twice.
             r_iu = xp.zeros_like(r_iu)
@@ -709,7 +775,11 @@ class OceanModel:
         dtb = dt / M
         area, dxv64, dyu64 = g["area"], g["dxv"], g["dyu"]
         fast_mode = None
-        if self.tripolar and self.barotropic_cuda and xp.__name__ == "cupy":
+        if self._bt_runner is not None:
+            fast_mode = self._bt_runner.run(
+                U0, V0, eta, Du, Dv, q_bt, GU, GV, M=M, dt=dt, bebt=p.bebt,
+            )
+        elif self.tripolar and self.barotropic_cuda and xp.__name__ == "cupy":
             # Fused FP64 substep kernels, the same bits as the loop below
             # (tests/test_arwen_global_ocean_barotropic_cuda.py).
             from .barotropic_cuda import barotropic_subcycle
@@ -798,32 +868,39 @@ class OceanModel:
         if self.tripolar:
             Ty = self._fold_v(Ty)
         del vh
-        divh = (Tx - wx(Tx) + Ty - sj(Ty)) / area
-        dh = (h_new - h) / dt
-        # W at the bottom interface of each level, upward, from the floor up.
-        wb = xp.zeros_like(h)
-        acc = xp.zeros_like(eta)
-        for k in range(nz - 1, -1, -1):
-            wb[k] = acc
-            acc = xp.where(tm[k], acc - divh[k] - dh[k], 0.0)
-        w_store = wb.astype(f32)
-        # Adaptive implicit vertical advection: up to a Courant number of
-        # VERTICAL_COURANT_MAX through an interface the transport is
-        # advected explicitly (flux-limited, below); the excess is implicit
-        # upwind in the vertical solve, so steep topography under strong
-        # flow (w dt / h of several) stays stable.  After Shchepetkin
-        # (2015), in the simplest split.
-        vol_res = acc
-        h_below = xp.concatenate([h_new[1:], xp.zeros_like(h_new[:1])])
-        thin = xp.minimum(h_new, h_below)
-        cour = xp.abs(wb) * dt / xp.maximum(thin, 1.0e-6)
-        frac = xp.where(cour > VERTICAL_COURANT_MAX, VERTICAL_COURANT_MAX / xp.maximum(cour, 1e-30), 1.0)
-        w_imp = wb * (1.0 - frac)
-        Tz = wb * frac * area
-        self.last_vertical_courant_max = cour.max()
-        if not p.tracer_advection:
-            w_imp = xp.zeros_like(w_imp)
-        del divh, dh, wb, h, h_below, thin, frac, cour
+        if self._bt_runner is not None:
+            from ._cuda_kernels import vertical_continuity_cuda
+            w_store, w_imp, Tz, vol_res, self.last_vertical_courant_max = vertical_continuity_cuda(
+                Tx, Ty, h, h_new, area, tm, dt, VERTICAL_COURANT_MAX, p.tracer_advection, xp
+            )
+            del h
+        else:
+            divh = (Tx - wx(Tx) + Ty - sj(Ty)) / area
+            dh = (h_new - h) / dt
+            # W at the bottom interface of each level, upward, from the floor up.
+            wb = xp.zeros_like(h)
+            acc = xp.zeros_like(eta)
+            for k in range(nz - 1, -1, -1):
+                wb[k] = acc
+                acc = xp.where(tm[k], acc - divh[k] - dh[k], 0.0)
+            w_store = wb.astype(f32)
+            # Adaptive implicit vertical advection: up to a Courant number of
+            # VERTICAL_COURANT_MAX through an interface the transport is
+            # advected explicitly (flux-limited, below); the excess is implicit
+            # upwind in the vertical solve, so steep topography under strong
+            # flow (w dt / h of several) stays stable.  After Shchepetkin
+            # (2015), in the simplest split.
+            vol_res = acc
+            h_below = xp.concatenate([h_new[1:], xp.zeros_like(h_new[:1])])
+            thin = xp.minimum(h_new, h_below)
+            cour = xp.abs(wb) * dt / xp.maximum(thin, 1.0e-6)
+            frac = xp.where(cour > VERTICAL_COURANT_MAX, VERTICAL_COURANT_MAX / xp.maximum(cour, 1e-30), 1.0)
+            w_imp = wb * (1.0 - frac)
+            Tz = wb * frac * area
+            self.last_vertical_courant_max = cour.max()
+            if not p.tracer_advection:
+                w_imp = xp.zeros_like(w_imp)
+            del divh, dh, wb, h, h_below, thin, frac, cour
         if p.tracer_advection:
             order = int(round(float(st["books"][0]))) % 2
             # the start volume goes in a holder, so _advect drops it once it has its masked copies
@@ -845,26 +922,34 @@ class OceanModel:
         vol_a = xp.where(tm, vol_a, 1.0)
         # horizontal diffusion
         if p.kappa_h > 0:
-            hu_n = g["dzu"].astype(xp.float64) * su_n[None]
-            hv_n = g["dzv"].astype(xp.float64) * sv_n[None]
-            heat_th = theta_a * vol_a
-            heat_s = salt_a * vol_a
-            for name in ("theta", "salt"):
-                q = theta_a if name == "theta" else salt_a
-                fxd = -p.kappa_h * (hu_n * dyu64) * (ex(q) - q) / g["dxu"]
-                fxd = xp.where(um, fxd, 0.0)
-                fyd = -p.kappa_h * (hv_n * dxv64) * (nj(q) - q) / g["dyv"]
-                fyd = xp.where(vm, fyd, 0.0)
-                if self.tripolar:
-                    fyd = self._fold_v(fyd)
-                d = -dt * (fxd - wx(fxd) + fyd - sj(fyd))
-                if name == "theta":
-                    heat_th = heat_th + d
-                else:
-                    heat_s = heat_s + d
-            theta_a = xp.where(tm, heat_th / vol_a, 0.0)
-            salt_a = xp.where(tm, heat_s / vol_a, 0.0)
-            del heat_th, heat_s, fxd, fyd, d, q, hu_n, hv_n
+            if self._bt_runner is not None:
+                from ._cuda_kernels import ocean_hdiff_cuda
+                theta_a, salt_a = ocean_hdiff_cuda(
+                    theta_a, salt_a, vol_a, g["dzu"], g["dzv"], su_n, sv_n,
+                    dyu64, g["dxu"], dxv64, g["dyv"], um, vm, tm,
+                    self.tripolar, float(p.kappa_h), float(dt), xp,
+                )
+            else:
+                hu_n = g["dzu"].astype(xp.float64) * su_n[None]
+                hv_n = g["dzv"].astype(xp.float64) * sv_n[None]
+                heat_th = theta_a * vol_a
+                heat_s = salt_a * vol_a
+                for name in ("theta", "salt"):
+                    q = theta_a if name == "theta" else salt_a
+                    fxd = -p.kappa_h * (hu_n * dyu64) * (ex(q) - q) / g["dxu"]
+                    fxd = xp.where(um, fxd, 0.0)
+                    fyd = -p.kappa_h * (hv_n * dxv64) * (nj(q) - q) / g["dyv"]
+                    fyd = xp.where(vm, fyd, 0.0)
+                    if self.tripolar:
+                        fyd = self._fold_v(fyd)
+                    d = -dt * (fxd - wx(fxd) + fyd - sj(fyd))
+                    if name == "theta":
+                        heat_th = heat_th + d
+                    else:
+                        heat_s = heat_s + d
+                theta_a = xp.where(tm, heat_th / vol_a, 0.0)
+                salt_a = xp.where(tm, heat_s / vol_a, 0.0)
+                del heat_th, heat_s, fxd, fyd, d, q, hu_n, hv_n
         hh = xp.where(tm, vol_a / area, 0.0)
         del vol_a
         # surface heat: non-SW in the top cell, SW by the two bands
@@ -1166,6 +1251,13 @@ class OceanModel:
         # float64 and their running sums telescope).
         xp, p, g = self.xp, self.p, self.g
         f32 = xp.float32
+        if self._bt_runner is not None:
+            from ._cuda_kernels import gm_cuda
+            dist = self.g32["dxu"] if direction == "x" else self.g32["dyv"]
+            return gm_cuda(
+                r_t, r_s, theta, salt, n2, hf, fmask, dist, direction,
+                self.tripolar, float(p.gm_kappa), float(p.gm_slope_max), xp,
+            )
         if direction == "x":
             nb = self.ex
             dist = g["dxu"].astype(f32)
@@ -1243,6 +1335,11 @@ class OceanModel:
     def _advect(self, theta, salt, vol, Tx, Ty, Tz, um, vm, tm, order):
         xp = self.xp
         dt = self.p.dt
+        if self._bt_runner is not None:
+            from ._cuda_kernels import ocean_advect_cuda
+            if isinstance(vol, list):  # a holder (step): its volume is dropped here
+                vol = vol.pop()
+            return ocean_advect_cuda(theta, salt, vol, Tx, Ty, Tz, um, vm, tm, self.tripolar, float(dt), xp)
         ex, wx, nj, sj = self.ex, self.wx, self.nj, self.sj
 
         def up_k(a):
@@ -1323,5 +1420,5 @@ def vertical_modes(grid, n2_profile, nmodes=2):
     return [float(1.0 / math.sqrt(-x)) for x in lam[:nmodes]]
 
 
-__all__ = ["BOOKS", "FREEZING_C", "KELVIN", "OceanModel", "OceanParams", "STATE_ARRAYS",
+__all__ = ["BOOKS", "FREEZING_C", "ICE_DRAG_IMPLICIT", "KELVIN", "OceanModel", "OceanParams", "STATE_ARRAYS",
            "STATE_DTYPES", "vertical_modes"]

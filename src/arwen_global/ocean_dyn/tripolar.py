@@ -77,6 +77,11 @@ GFSV17_JOIN_LAT_DEG = 65.0
 GFSV17_MERC_SOUTH_DEG = -65.0
 GFSV17_SOUTH_DEG = -78.0
 GFSV17_LON0_DEG = 80.0  # Pole 1: 65N 80E (Siberia), Pole 2: 65N 260E (Canada)
+#: The same tripolar grid at 1 degree (``ocean build-grid --kind tripolar_1deg``, experimental): 360 columns,
+#: 31 rows from 78S to 65S, 172 Mercator rows to 65N and 67 bipolar rows (270 in all), the 75 levels, the
+#: same poles, depth floor and channel rules.  It is the grid the coupled hex runs beside a 60 km atmosphere
+#: on a 32 GB card were built on (byte for byte, tests/test_ocean_dyn_tripolar_1deg.py).
+TRIPOLAR_1DEG = {"nx": 360, "ny_south": 31, "ny_merc": 172, "ny_bipolar": 67}
 
 #: Additional high-latitude Arctic straits opened when resolving to 90 N.
 ARCTIC_STRAITS = (

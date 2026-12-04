@@ -39,6 +39,9 @@ SETS_THE_FILTER = {
     "arwen_global_gdas_t533_native_sl_si_24h",
     "arwen_global_gdas_t533_native_sl_si_wall",
 }
+#: Configs that state the filter and came after the 0.2.5 hashes, so they have none to go back to:
+#: 0.5.1's experimental T639 day (the T533 day at truncation 639).
+SETS_THE_FILTER_SINCE = {"arwen_global_gdas_t639_native_sl_si_24h"}
 _KEY_LINE = re.compile(rf"^\s*{KEY}\s*=")
 #: The days 0.2.5 also gives the orographic drag after these hashes
 #: (tests/test_arwen_global_drag_default.py): it is taken back out too.
@@ -101,6 +104,8 @@ NEW_SINCE_0_2_5 = {
     "arwen_global_gdas_t383_l127_24h",
     "arwen_global_gdas_t383_l127_tempo_edmf_24h",
     "arwen_global_gdas_t574_l127_tempo_edmf_24h",
+    # 0.5.1's experimental T639 day (the T533 day at truncation 639); it states the key, as the T533 day does.
+    "arwen_global_gdas_t639_native_sl_si_24h",
 }
 
 
@@ -111,12 +116,12 @@ def test_the_fixture_covers_every_shipped_config():
 
 
 def test_the_configs_that_state_the_key_are_exactly_the_listed_ones():
-    assert {name for name in _names() if _states_the_key(name)} == SETS_THE_FILTER
+    assert {name for name in _names() if _states_the_key(name)} == SETS_THE_FILTER | SETS_THE_FILTER_SINCE
     for name in _names():
         if name in DO_NOT_LOAD:
             continue
         value = getattr(load_config(config_root() / f"{name}.toml"), KEY)
-        assert (value > 0.0) == (name in SETS_THE_FILTER), (name, value)
+        assert (value > 0.0) == (name in SETS_THE_FILTER | SETS_THE_FILTER_SINCE), (name, value)
 
 
 def test_the_t1023_day_filters_at_degree_350():

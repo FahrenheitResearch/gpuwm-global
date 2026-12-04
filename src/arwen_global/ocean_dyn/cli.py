@@ -1,7 +1,8 @@
 """``gpuwm-global ocean ...``: the dynamic ocean's files and its ocean-only run.
 
 * ``build-grid --etopo-bed BED [--etopo-surface SURF] --out ocean-grid-v1.npz``
-  (``--kind tripolar_025``: the opt-in GFSv17-class 1/4 degree x 75 tripolar grid)
+  (``--kind tripolar_025``: the opt-in GFSv17-class 1/4 degree x 75 tripolar grid; ``--kind
+  tripolar_1deg``: the same grid at 1 degree, 360 x 270 x 75)
 * ``build-init --grid G --valid YYYYMMDDHH --godas-dir D --woa-dir W --out F``
 * ``init-from-state --grid G --base-init F --state S --out F2``: an initial
   file from an ocean-only run's state (a spun-up start), the targets kept
@@ -25,8 +26,10 @@ def add_arguments(parser) -> None:
     grid.add_argument("--etopo-bed", type=Path, required=True)
     grid.add_argument("--etopo-surface", type=Path, default=None)
     grid.add_argument("--out", type=Path, required=True)
-    grid.add_argument("--kind", choices=("regular_1deg", "tripolar_025"), default="regular_1deg",
-                      help="tripolar_025: the opt-in GFSv17-class grid (experimental)")
+    grid.add_argument("--kind", choices=("regular_1deg", "tripolar_025", "tripolar_1deg"), default="regular_1deg",
+                      help="tripolar_025: the opt-in GFSv17-class grid; tripolar_1deg: the same grid at 1 degree "
+                           "(360 x 270 x 75, the one that fits beside a 60 km atmosphere on a 32 GB card) "
+                           "(both experimental)")
     init = legs.add_parser("build-init", help="an initial state from GODAS pentads and WOA23")
     init.add_argument("--grid", type=Path, required=True)
     init.add_argument("--valid", required=True, help="YYYYMMDDHH")
@@ -73,10 +76,11 @@ def main(args) -> int:
     from .grid import OceanGrid, build_grid
 
     if args.ocean_command == "build-grid":
-        if args.kind == "tripolar_025":
-            from .tripolar import build_tripolar_grid
+        if args.kind in ("tripolar_025", "tripolar_1deg"):
+            from .tripolar import TRIPOLAR_1DEG, build_tripolar_grid
 
-            grid, report = build_tripolar_grid(args.etopo_bed, args.etopo_surface)
+            kw = TRIPOLAR_1DEG if args.kind == "tripolar_1deg" else {}
+            grid, report = build_tripolar_grid(args.etopo_bed, args.etopo_surface, **kw)
         else:
             grid, report = build_grid(args.etopo_bed, args.etopo_surface)
         report["sha256"] = grid.write(args.out)

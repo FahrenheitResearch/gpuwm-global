@@ -2,7 +2,7 @@
   "schema": "gpuwm.arwen-global-engine-seam/v1",
   "engine": {
     "distribution": "gpuwm",
-    "version": "3.0.8"
+    "version": "3.0.9"
   },
   "files": [
     {
@@ -37,8 +37,8 @@
     },
     {
       "path": "gpuwm/core/preflight.py",
-      "size": 905602,
-      "sha256": "f2e0e72480413b22ac5e591a97c07a8391b2f0ccf83506c4c0e5d5f13f3b32f6",
+      "size": 906392,
+      "sha256": "51fa2334dbf561b5d46a13504153ef6c2622dc7679494bb1959f655eaad6c8bf",
       "reached": "EXTERNAL_MARGIN_BYTES, device_memory_probe_reason, device_memory_probe_subprocess and MEASURED_LOCAL_MEMORY_PROFILE, which carried ntiedtke reads for its SM count"
     },
     {
@@ -169,8 +169,8 @@
     },
     {
       "path": "gpuwm/core/mynn_pbl_runtime.py",
-      "size": 27542,
-      "sha256": "90a9aebd4e3787c8ab60e9a67eb969a186162a2ec890a3a8b8d1ad332cf90ee9",
+      "size": 28482,
+      "sha256": "071f6a6efae6bb5a1cc04fbf02fcfc29c48a8d712d944102ebafd8b0e1ea113c",
       "reached": "the MYNN PBL inventories, mynn_pbl_step and validate_mynn_tendencies.  This model runs YSU, so they are bound at import and never called"
     },
     {

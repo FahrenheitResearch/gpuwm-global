@@ -241,8 +241,11 @@ def test_the_map_source_line_names_the_model_grid(tmp_path):
                                     GRID_SPACING_ATTR: np.float32(208.5)})
     old = _tape(tmp_path / "c.nc", {})
     plain = f"ArWen Global {__version__}"
-    assert map_source_label([t255]) == f"{plain}, T255 52.1 km grid, drawn at 0.5°"
-    assert map_source_label([t63]).startswith(f"{plain}, T63 208.5 km grid")
+    # the renderer's own subtitle already says "render grid 0.5°" on the same line: the source line
+    # names the model grid only, so the map does not say the tape spacing twice
+    assert map_source_label([t255]) == f"{plain}, T255 52.1 km grid"
+    assert map_source_label([t63]) == f"{plain}, T63 208.5 km grid"
+    assert "drawn at" not in map_source_label([t255])
     assert map_source_label([old]) == plain
     assert map_source_label([t255, t63]) == plain
     assert map_source_label() == plain

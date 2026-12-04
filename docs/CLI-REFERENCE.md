@@ -296,7 +296,7 @@ the tool after changing an option and commit what it writes.
 | `--etopo-bed` `ETOPO_BED` | _(the parser declares no help text for this option)_ |  |
 | `--etopo-surface` `ETOPO_SURFACE` | _(the parser declares no help text for this option)_ |  |
 | `--out` `OUT` | _(the parser declares no help text for this option)_ |  |
-| `--kind` `{regular_1deg,tripolar_025}` | tripolar_025: the opt-in GFSv17-class grid (experimental) | `regular_1deg` |
+| `--kind` `{regular_1deg,tripolar_025,tripolar_1deg}` | tripolar_025: the opt-in GFSv17-class grid; tripolar_1deg: the same grid at 1 degree (360 x 270 x 75, the one that fits beside a 60 km atmosphere on a 32 GB card) (both experimental) | `regular_1deg` |
 
 ### `gpuwm-global ocean build-init`
 

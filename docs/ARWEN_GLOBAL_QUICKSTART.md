@@ -177,7 +177,7 @@ unrotated global frames, so the pictures land in the ordinary layout,
 `out/pictures/<domain>/<product>/<valid-day>/`. Each map's title gives the
 tape's spacing (`Δx 55.589 km` on the 0.5 degree tape, whatever the
 truncation) and its source line names the model grid it was drawn from
-(`T255 52.1 km grid, drawn at 0.5°`). `gpuwm render TAPE --list-products`
+(`T255 52.1 km grid`; the subtitle beside it gives the render grid, `render grid 0.5°`). `gpuwm render TAPE --list-products`
 prints the catalogue for a tape and says which entries the tape can
 actually fill; `--products all` draws every renderable one.
 

@@ -7,7 +7,7 @@ changes a forecast, including a forecast continued on a model the adjoint
 has just run on (check G1 below).
 
 **The whole-model gradient: one step is open (experimental); what is not
-ready is refused by name and planned for 0.5.1.** `gpuwm-global sensitivity`,
+ready is refused by name and planned for a later release.** `gpuwm-global sensitivity`,
 `arwen_global.ad.sensitivity` and `Adjoint.gradient` run a one-step window. A
 longer window, or a cotangent on cloud water or rain (`atm_qc`, `atm_qr`),
 stops at once (exit 2 at the command line) and prints why.
@@ -140,9 +140,9 @@ wind changes of about 0.1 m/s and less. A sensitivity of cloud water or rain to
 the wind is therefore a statement about a very small neighbourhood of the start,
 and `adjoint-test` still classes cloud water `fail` against the first-order rule
 (large-scale response, FD/AD 1.063, 1.078, 0.975, 1.015, 1.011, 1.052 at sizes 1 to
-3e-3). They open when that holds on a real analysis; planned for 0.5.1.
+3e-3). They open when that holds on a real analysis; planned for a later release.
 
-**Windows of more than one step stay refused** (planned for 0.5.1). They now
+**Windows of more than one step stay refused** (planned for a later release). They now
 run at the working shape: T127 L40 from GDAS 2026-11-08 00Z (12 steps in), 6 h
 (72 steps), float32 derivative kernels, on a 16 GB sm_120 card with 30 GB of
 host memory and the copies in files: 2,806 s (2,375 s reverse), card pool peak
@@ -171,7 +171,7 @@ option `convection_trigger_width` (0.1 K or 1.0 K; New Tiedtke's derivative
 tapered in weakly convecting columns, below) the same 72-step T42 gradient agrees
 with the engine's finite differences: surface direction 0.9999, 0.9990, 0.9902,
 1.0107, 0.9989 at sizes 0.1 to 1e-3, whole state 0.9999 to 0.9983. That is the
-route for 0.5.1; the same check at T127 L40 over 6 h was not run for this
+route for a later release; the same check at T127 L40 over 6 h was not run for this
 release, nor was the float64 6 h window without the option.
 
 The check on a real analysis, before these fixes: GDAS 2026-11-08 00Z, T127 L40,
@@ -793,6 +793,103 @@ no parity test with this adjoint was run.
 
 Rerun: `gpuwm-global adjoint-test --config arwen_global_adjoint_t42_l40 --steps 1 --spinup 36 --cloud-fraction held`
 (and each width), and `--steps 6` with all five on.
+
+## Through PyTorch (experimental, opt-in)
+
+gpuwm's PyTorch front (`gpuwm.ad.torch`, gpuwm's `docs/ad-torch.md`) drives this
+adjoint as the engine `arwen-global`: `torch.autograd` sees a window of
+engine steps as one function, whose forward is the engine's own `model.step`
+and whose backward is `Adjoint.gradient`, unchanged. This package registers
+the engine by an entry point and imports no PyTorch; PyTorch comes with
+gpuwm's `torch` extra, and gpuwm 3.0.9 is the first release that carries the front:
+
+```
+pip install "gpuwm[gpu-cu13,torch]" "gpuwm-global[gpu-cu13]"      # CUDA 13
+pip install "gpuwm[gpu-cu12,torch-cu12]" "gpuwm-global[gpu-cu12]"  # CUDA 12
+```
+
+```python
+from gpuwm.ad.torch import EngineModel
+
+model = EngineModel.from_case("arwen-global", "t42", inputs=("sfc_soil_temperature_k",),
+                              outputs=("sfc_temperature_k",), steps=1)
+x = model.initial(requires_grad=True)
+y = model(x)
+loss = (y["sfc_temperature_k"] ** 2).mean()
+loss.backward()                     # Adjoint.gradient: x["sfc_soil_temperature_k"].grad
+```
+
+Built-in cases: `t42` (the shipped `arwen_global_adjoint_t42_l40`, one
+engine step after its cold start) and `t127` (the same analytic planet at
+T127 L40, written from the T42 file with the truncation and `dx_m`
+changed). For a model of your own:
+`EngineModel("arwen-global", state, arwen_global.ad.torch_adapter.window(model, cfg), ...)`.
+
+**Fields.** Every field the adjoint differentiates can be an input. The
+spectral fields (vorticity, divergence, theta, log surface pressure, water
+vapour) are complex coefficients; they cross as real tensors of shape
+`(..., 2)` (real part, imaginary part) over the engine's own arrays, and
+their gradients are the adjoint's complex gradients seen the same way. A
+write into soil temperature or soil water moves the land model's soil state
+with it, as the adjoint's input does (above).
+
+**Refused, by name:** everything `Adjoint` refuses (a physics option outside
+the differentiated suites, the float64 mode, the integrator, an unstepped
+start, the `tempo_edmf` gradient door); what the package's own gradient door
+refuses, in its words: a window of more than one step, and a loss on cloud
+water or rain (`atm_qc`, `atm_qr`); and `slots=` (the adjoint checkpoints its
+one-step window by segment itself). Every other output can carry a loss, and
+every differentiated field can be an input, as through `Adjoint.gradient`.
+Starts with sea ice, land ice and lakes are taken (above). The seeds enter
+the adjoint in the engine's float32 and complex64, so the front's linearity
+check uses its float32 tolerance; the derivative kernels run in float64 about
+the float32 trajectory, the package's default.
+
+Until 0.5.1 (the measurements of 26 Nov below) the front took losses on the
+surface fields and log surface pressure only, and windows of more than one
+step; 0.5.0 closed those windows in the package's own door, and the front now
+follows that door.
+
+**What was run** (26 Nov 2026, one 96 GB sm_120 card, gpuwm
+with the front, PyTorch 2.15.0, CuPy 14.2.0, NVRTC 13.4.92 in both
+environments; the released reference is `gpuwm-global[gpu-cu13]==0.4.0` and
+`gpuwm[gpu-cu13]==3.0.6` from PyPI, run in its own process with `python -I`,
+which loads neither PyTorch nor any derivative code), at T42 L40 (1 and 6
+steps) and T127 L40 (1 step):
+
+- the forward through the front, with PyTorch and the front loaded, ends in
+  the released wheel's bytes: 0 bytes differ in all 22 fields at T42 and T127;
+  it is also the window the adjoint records, byte for byte;
+- `x.grad` after `loss.backward()` equals `Adjoint.gradient` for the same
+  seeds byte for byte in all 22 fields (T42 at 1 and 6 steps, T127 at 1); two
+  backward passes give the same bytes, and a zero seed gives zero;
+- tensors cross at the same card address on both sides (DLPack), and a
+  PyTorch write into an input or an output after the call changes neither the
+  module's base state nor the next forward's bytes; a write into an input
+  between the forward and `backward()` is refused by PyTorch;
+- card memory (CuPy's pool, after a first call): T42 one step 3,456 MiB for
+  the adjoint alone and 3,474 MiB through the front; T127 one step 19,823 and
+  19,572 MiB. The backward of one T127 step took 15.5 s. The first gradient in
+  a fresh environment compiles the derivative kernels (about 8 minutes on
+  this card);
+- central differences of the forward through the front against the
+  gradient, for the area mean of skin temperature after one step and a 1 K
+  smooth warming of the skin and every soil layer: 0.992, 1.007 and 1.009 at
+  sizes 1, 0.3 and 0.1 (T42); 0.991, 1.002 and 1.004 (T127).
+
+**The worked example**, `python -m arwen_global.ad.torch_example`:
+one uniform offset added to every soil-temperature layer
+at the start is fitted with L-BFGS so that the skin temperature after one
+step matches the same engine run with an offset of +0.5 K (0.5.1; the
+numbers that follow were measured on 26 Nov at two steps, which the door now
+refuses; the one-step run on 0.5.1 is not recorded on this page yet). On T42 it found
++0.49993 K in 5 evaluations; the loss fell from 3.55e-3 to 6.7e-10 K^2 on
+the start it was fitted on, and from 4.17e-3 to 5.1e-10 K^2 on a start three
+engine steps later that the fit never saw. On T127, +0.49996 K in 5
+evaluations; 3.64e-3 to 1.3e-9 K^2, and 4.32e-3 to 2.5e-9 K^2 on the later
+start. The target is made by the model itself, so this shows that a
+parameter can be fitted through the front with the adjoint's gradient; it
+says nothing about how well the model fits the real atmosphere.
 
 ## What it does not do
 

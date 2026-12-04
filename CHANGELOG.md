@@ -1,5 +1,88 @@
 # Changelog
 
+## 0.5.1 (unreleased)
+
+Needs `gpuwm>=3.0.8,<3.1` and `gpuwm-data>=3.0.8,<3.1` (the PyTorch front
+needs gpuwm 3.0.9).  The companion bundle carries ten Rust doors (v0.1.3),
+unchanged.
+
+### Added (experimental, opt-in; no default changed)
+
+- **ArWen Global through gpuwm's PyTorch front** (`gpuwm.ad.torch`, the
+  engine `arwen-global`, gpuwm 3.0.9 or later with its `torch` extra;
+  `docs/adjoint.md`, "Through PyTorch"): an entry point and
+  `arwen_global/ad/torch_adapter.py`, so `torch.autograd` drives a window of
+  engine steps whose backward is `Adjoint.gradient`, unchanged.  Nothing
+  imports PyTorch unless the front is used.  Built-in cases `t42` and `t127`
+  (the T42 adjoint case at T127).  The front takes what the package's own
+  gradient door takes: one-step windows, a loss on any output but cloud water
+  and rain, refused by name in the door's words, as are checkpoint slots.
+  Example: `python -m arwen_global.ad.torch_example`.
+- `gpuwm-global ocean build-grid --kind tripolar_1deg`: the GFSv17-class
+  tripolar grid at 1 degree (360 x 270 x 75), the one that fits beside a 60 km
+  atmosphere on a 32 GB card; it builds, byte for byte, the grid the coupled
+  hex runs so far were made on.
+- `arwen_global_gdas_t639_native_sl_si_24h`: the T533 day at T639 (960 x 1920,
+  about 21 km), a configuration row not yet run on a card; the door prices it
+  at 31.10 GiB of card at 16 bands with the host tier on a 32 GB card and
+  50.67 GiB at one band on a 96 GB card.
+- Experimental, off by default: `GPUWM_OCEAN_FAST_CUDA=1` runs the dynamic
+  tripolar ocean (`ocean_dyn`) through fused CUDA kernels for the equation of
+  state, GM, the vertical continuity, the tracer advection, the horizontal
+  diffusion, the KPP column and the implicit vertical diffusion, and captures
+  the barotropic subcycles in a CUDA graph.  Its values differ from the default
+  at rounding level; the books close to the same 1e-16.  Unset, nothing of it is
+  imported.  The sea ice's mEVP subcycles replay from one CUDA graph under the
+  switch, with the same bytes.  On the quarter-degree x 75 tripolar grid the
+  ocean step took 1047 ms against 2065 ms unset (a 96 GB sm_120 card alone, 3
+  December 2026); the sea-ice step did not change.  `docs/ARWEN_GLOBAL_DYNAMIC_OCEAN.md`.
+- Experimental, off by default, each by its own word and each giving the same
+  bytes as off: `ARWEN_SPECTRAL_COMPACT_GUARDS=1` (the dry spectral core's CFL
+  and bounds checks read back a few bytes instead of whole fields),
+  `ARWEN_CHECKPOINT_BATCHED_D2H=1` (checkpoint copies to the host queued on the
+  producing stream and waited for once), `ARWEN_OCEAN_TAPE_SURFACE_CAST=1` (the
+  coupled ocean's tape widens only the surface currents) and
+  `ARWEN_ORDERED_DEVICE_RUNOFF=1` (the gfs_v17-class ocean's runoff route summed
+  on the card in a fixed order; a route that does not cover every donor is
+  refused before the launch).
+
+### Fixed
+
+- The run door prices the coupled ocean (`[ocean] mode = "coupled_ocean"`,
+  `--coupled-ocean`): the ocean's held bytes under the atmosphere's peak, and
+  its coupling call over the atmosphere's resident bytes, from the case's grid
+  (136 and 218 bytes a cell, measured).  0.5.0 priced the T127 day coupled to
+  the 0.25 degree ocean at 6.43 GiB of card, the atmosphere alone, against a
+  10.70 GiB live peak; 0.5.1 prices it at 12.21 GiB (8 bands) and holds the
+  pool there.  A run without the coupled ocean is priced as before.
+- A map's source line no longer repeats the render grid (`, drawn at 0.5°`)
+  that the renderer's subtitle on the same line already gives; it names the
+  model grid only (`ArWen Global 0.5.1, T255 52.1 km grid`).
+- Moving sea ice drags the ocean implicitly.  The ice-ocean stress used to
+  reach the ocean as an explicit surface stress computed from the currents
+  before the step, acting on the 2 m top layer of the quarter-degree grid; past
+  a relative speed of about 0.5 m/s (720 s step) the top layer overshot the ice
+  (1.65 m/s under ice moving at 1 m/s in one step).  `OceanModel.step` now
+  takes the ice velocity (`ice_u`, `ice_v`) and applies the drag in its implicit vertical solve; the ArWen coupled ocean
+  and the ocean-only driver with mEVP sea ice hand it over; in the same step
+  the top layer reaches 0.62 m/s.  Runs without mEVP sea ice are unchanged.
+- Sea-ice advection counts every face's outgoing transport when it chooses its
+  substeps; a cell draining through four faces no longer goes negative, and a
+  non-finite ice CFL is refused by name.
+- Warm saline sea ice at its melting point melts whole with its heat to the
+  ocean; the ice energy books held 95 % of an error in that case.
+- Snowfall: the freshwater handed to the ocean takes the snow laid on the ice
+  where it fell, and cells without ice no longer turn a missing air temperature
+  into non-finite books.
+- The ice surface temperature moves with the ice when ridging or rebinning
+  moves it to another category, and is cleared where a category empties (new
+  ice formed there took the old value).
+- Forcing over dry cells cannot reach wet cells of the ocean or the ice (a
+  non-finite value over land made the wet currents non-finite).
+- A grid with no wet cell gives finite books; the implicit vertical diffusion
+  masks dry levels before its solve, and a layer thickness given as one row for
+  every level still diffuses.
+
 ## 0.5.0
 
 Needs `gpuwm>=3.0.8,<3.1` and `gpuwm-data>=3.0.8,<3.1`.  The companion

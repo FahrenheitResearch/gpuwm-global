@@ -38,9 +38,90 @@ middle of an hour continues the partial sums bit for bit.
 from __future__ import annotations
 
 from datetime import timedelta
+import hashlib
 import math
+import os
 
 import numpy as np
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+_ORDERED_RUNOFF_GATHER_SRC = r'''
+extern "C" __global__ void ocean_dyn_ordered_runoff_f64(
+    const double* __restrict__ inc,
+    const double* __restrict__ area,
+    const long long* __restrict__ dest_ids,
+    const long long* __restrict__ row_ptr,
+    const long long* __restrict__ src_ids,
+    double* __restrict__ mass_out,
+    long long n_dest,
+    int inc_is_scalar)
+{
+    const double kDblMax = 1.7976931348623157e+308;
+    long long k = (long long)blockIdx.x * (long long)blockDim.x + (long long)threadIdx.x;
+    if (k >= n_dest) return;
+    long long d = dest_ids[k];
+    long long p0 = row_ptr[k];
+    long long p1 = row_ptr[k + 1];
+    double acc = 0.0;
+    for (long long p = p0; p < p1; ++p) {
+        long long s = src_ids[p];
+        double v = inc[inc_is_scalar ? 0LL : s];
+        if (isnan(v)) {
+            v = 0.0;
+        } else if (isinf(v)) {
+            v = (v > 0.0) ? kDblMax : -kDblMax;
+        }
+        double prod = __dmul_rn(v, area[s]);
+        acc = __dadd_rn(acc, prod);
+    }
+    mass_out[d] = acc;
+}
+
+extern "C" __global__ void ocean_dyn_ordered_runoff_f32_to_f64(
+    const float* __restrict__ inc,
+    const double* __restrict__ area,
+    const long long* __restrict__ dest_ids,
+    const long long* __restrict__ row_ptr,
+    const long long* __restrict__ src_ids,
+    double* __restrict__ mass_out,
+    long long n_dest,
+    int inc_is_scalar)
+{
+    const double kDblMax = 1.7976931348623157e+308;
+    long long k = (long long)blockIdx.x * (long long)blockDim.x + (long long)threadIdx.x;
+    if (k >= n_dest) return;
+    long long d = dest_ids[k];
+    long long p0 = row_ptr[k];
+    long long p1 = row_ptr[k + 1];
+    double acc = 0.0;
+    for (long long p = p0; p < p1; ++p) {
+        long long s = src_ids[p];
+        float vf = inc[inc_is_scalar ? 0LL : s];
+        unsigned int u = __float_as_uint(vf);
+        unsigned int exp_f = (u >> 23) & 0xFFu;
+        unsigned int mant_f = u & 0x7FFFFFu;
+        double v;
+        if (exp_f == 0u && mant_f != 0u) {
+            v = ldexp((double)mant_f, -149);
+            if (u >> 31) v = -v;
+        } else {
+            v = (double)vf;
+        }
+        if (isnan(v)) {
+            v = 0.0;
+        } else if (isinf(v)) {
+            v = (v > 0.0) ? kDblMax : -kDblMax;
+        }
+        double prod = __dmul_rn(v, area[s]);
+        acc = __dadd_rn(acc, prod);
+    }
+    mass_out[d] = acc;
+}
+'''
 
 from ..ocean_coupler import (ICE_FRACTION, ICE_VOLUME, SLAB_TEMPERATURE, SlabProvider,
                              _module_of, _put_array, _resident, _host, LEAD_ALBEDO, ENERGY_SOURCES,
@@ -140,6 +221,10 @@ class DynamicOceanProvider(SlabProvider):
                            radius_m=float(grid.radius_m))
         self.owned = self.remap.owned
         self._route = None
+        self._route_csr = None
+        self._route_csr_key = None
+        self._route_csr_dev = {}
+        self._route_kernels = None
         self._model = {}
         self.stats.update({"owned_columns": int(self.owned.sum()), "ocean_steps_this_segment": 0,
                            "ocean_seconds_this_segment": 0.0, **self.remap.stats()})
@@ -403,8 +488,11 @@ class DynamicOceanProvider(SlabProvider):
             ice_st, ice_diag = m.sea_ice_model.step(ice_st, ice_fc)
             self._mevp_state = ice_st
             fc["ice"] = ice_diag["ice_fraction"]
-            fc["taux"] = taux * (1.0 - ice_diag["ice_fraction"]) + ice_diag["tau_io_x"]
-            fc["tauy"] = tauy * (1.0 - ice_diag["ice_fraction"]) + ice_diag["tau_io_y"]
+            # the ice's drag on the ocean acts implicitly from the ice velocity (model.ICE_DRAG_IMPLICIT): an
+            # explicit tau_io here overshoots the ice in the 2 m top layer under strong drift
+            fc["taux"] = taux * (1.0 - ice_diag["ice_fraction"])
+            fc["tauy"] = tauy * (1.0 - ice_diag["ice_fraction"])
+            fc["ice_u"], fc["ice_v"] = ice_st["u_ice"], ice_st["v_ice"]
             fc["q_ns"] = q_ns + ice_diag["q_ocn_delta_j_m2"] / acc_s
             fc["ice_growth_m"] = ice_diag["ice_vol_change_m"]
         books_res = float(r_ns + r_sw) * acc_s
@@ -455,10 +543,135 @@ class DynamicOceanProvider(SlabProvider):
             route[owned] = owned
             self._route = route
             self._area_flat = self.remap.area_a.ravel()
+        if _env_flag("ARWEN_ORDERED_DEVICE_RUNOFF") and getattr(xp, "__name__", "") == "cupy":
+            return self._routed_ordered(increment, xp)
         inc = np.nan_to_num(_host(increment).astype(np.float64).ravel())
         mass = np.bincount(self._route, weights=inc * self._area_flat,
                            minlength=self._area_flat.size)
         return xp.asarray((mass / self._area_flat).reshape(self.ocean.shape))
+
+    def _route_fingerprint(self):
+        route_c = np.ascontiguousarray(self._route, dtype=np.int64)
+        area_c = np.ascontiguousarray(self._area_flat, dtype=np.float64)
+        h = hashlib.blake2b(digest_size=16)
+        h.update(route_c.tobytes())
+        h.update(area_c.tobytes())
+        return (route_c.shape, area_c.shape, h.digest())
+
+    def _build_route_csr(self):
+        """Precompute destination-grouped CSR donor lists in exact ascending source order.
+
+        Matches ``np.bincount(self._route, weights=...)`` accumulation order
+        without unordered floating-point atomics. Rebuilds automatically if
+        ``self._route`` or ``self._area_flat`` changes in place.
+        """
+        fp = self._route_fingerprint()
+        if getattr(self, "_route_csr", None) is None or getattr(self, "_route_csr_key", None) != fp:
+            route = np.asarray(self._route, dtype=np.int64)
+            order = np.argsort(route, kind="mergesort")
+            sorted_dest = route[order]
+            dest_ids, counts = np.unique(sorted_dest, return_counts=True)
+            row_ptr = np.empty(dest_ids.size + 1, dtype=np.int64)
+            row_ptr[0] = 0
+            np.cumsum(counts, out=row_ptr[1:])
+            self._route_csr = (
+                dest_ids.astype(np.int64),
+                row_ptr,
+                order.astype(np.int64),
+            )
+            self._route_csr_key = fp
+            self._route_csr_dev = {}
+        return self._route_csr, fp
+
+    def _routed_ordered(self, increment, xp):
+        n_total = int(self._area_flat.size)
+        route_arr = np.asarray(self._route)
+        if route_arr.ndim != 1 or int(route_arr.size) != n_total:
+            raise ValueError(
+                f"route length {int(route_arr.size)} does not match area length {n_total}"
+            )
+        (dest_ids, row_ptr, src_ids), fp = self._build_route_csr()
+
+        # Match HEAD broadcast/rejection semantics before launching:
+        # HEAD computes `inc.ravel() * self._area_flat`, which broadcasts a 1-element
+        # array and raises ValueError on any other size mismatch.
+        inc_raw = xp.asarray(increment)
+        inc_flat = inc_raw.ravel()
+        if int(inc_flat.size) == 1:
+            inc_is_scalar = 1
+        elif int(inc_flat.size) == n_total:
+            inc_is_scalar = 0
+        else:
+            raise ValueError(
+                f"operands could not be broadcast together with shapes "
+                f"{(int(inc_flat.size),)} {(n_total,)}"
+            )
+
+        # Preserve IEEE-754 subnormals on FP32->FP64 widening via -ftz=false in-kernel;
+        # fall back to HEAD for uncommon dtypes (e.g. float16/int/bool).
+        inc_dt = np.dtype(inc_flat.dtype)
+        bad_dest = dest_ids.size > 0 and (int(dest_ids[0]) < 0 or int(dest_ids[-1]) >= n_total)
+        if bad_dest or inc_dt not in (np.float64, np.float32):
+            inc = np.nan_to_num(_host(increment).astype(np.float64).ravel())
+            mass = np.bincount(self._route, weights=inc * self._area_flat,
+                               minlength=n_total)
+            return xp.asarray((mass / self._area_flat).reshape(self.ocean.shape))
+
+        dev_id = int(xp.cuda.Device().id) if hasattr(xp, "cuda") and hasattr(xp.cuda, "Device") else 0
+        cur_stream = xp.cuda.get_current_stream() if hasattr(xp, "cuda") else None
+        cached = getattr(self, "_route_csr_dev", {}).get(dev_id)
+        if cached is None or cached["fp"] != fp:
+            d_dest = xp.asarray(dest_ids, dtype=xp.int64)
+            d_ptr = xp.asarray(row_ptr, dtype=xp.int64)
+            d_src = xp.asarray(src_ids, dtype=xp.int64)
+            d_area = xp.asarray(self._area_flat, dtype=xp.float64)
+            up_ev = None
+            if cur_stream is not None and hasattr(xp.cuda, "Event"):
+                up_ev = xp.cuda.Event(disable_timing=True)
+                up_ev.record(cur_stream)
+            cached = {
+                "fp": fp,
+                "d_dest": d_dest,
+                "d_ptr": d_ptr,
+                "d_src": d_src,
+                "d_area": d_area,
+                "upload_event": up_ev,
+                "upload_stream": cur_stream,
+            }
+            if not hasattr(self, "_route_csr_dev") or self._route_csr_dev is None:
+                self._route_csr_dev = {}
+            self._route_csr_dev[dev_id] = cached
+        elif (
+            cached["upload_event"] is not None
+            and cur_stream is not None
+            and cur_stream is not cached["upload_stream"]
+        ):
+            cur_stream.wait_event(cached["upload_event"])
+
+        if getattr(self, "_route_kernels", None) is None:
+            opts = ("--fmad=false", "-ftz=false")
+            self._route_kernels = (
+                xp.RawKernel(_ORDERED_RUNOFF_GATHER_SRC, "ocean_dyn_ordered_runoff_f64", options=opts),
+                xp.RawKernel(_ORDERED_RUNOFF_GATHER_SRC, "ocean_dyn_ordered_runoff_f32_to_f64", options=opts),
+            )
+        k_f64, k_f32 = self._route_kernels
+        kern = k_f64 if inc_dt == np.float64 else k_f32
+
+        inc_d = xp.ascontiguousarray(inc_flat)
+        mass_d = xp.zeros((n_total,), dtype=xp.float64)
+        n_dest = int(dest_ids.size)
+        if n_dest > 0:
+            threads = 256
+            blocks = (n_dest + threads - 1) // threads
+            kern(
+                (blocks,), (threads,),
+                (
+                    inc_d, cached["d_area"], cached["d_dest"], cached["d_ptr"],
+                    cached["d_src"], mass_d, np.int64(n_dest), np.int32(inc_is_scalar),
+                ),
+            )
+        # Divide entire plane (including zero-donor cells) to match HEAD mass / area_flat bit-for-bit.
+        return (mass_d / cached["d_area"]).reshape(self.ocean.shape)
 
     def _tape_planes(self, ost: dict, xp) -> dict:
         """The tape's ocean planes on the atmosphere grid (float32, 0 off the
@@ -466,11 +679,18 @@ class DynamicOceanProvider(SlabProvider):
         the T points, the KPP depth, D20 and the 0-300 m heat content."""
         g = self.model(xp).g
         th = xp.asarray(ost["theta"])
-        u = xp.asarray(ost["u"], dtype=xp.float64)
-        v = xp.asarray(ost["v"], dtype=xp.float64)
-        uT = 0.5 * (u[0] + xp.roll(u[0], 1, axis=-1))
-        vT = v[0].copy()
-        vT[1:] = 0.5 * (v[0][1:] + v[0][:-1])
+        if _env_flag("ARWEN_OCEAN_TAPE_SURFACE_CAST"):
+            u0 = xp.asarray(ost["u"][0], dtype=xp.float64)
+            v0 = xp.asarray(ost["v"][0], dtype=xp.float64)
+            uT = 0.5 * (u0 + xp.roll(u0, 1, axis=-1))
+            vT = v0.copy()
+            vT[1:] = 0.5 * (v0[1:] + v0[:-1])
+        else:
+            u = xp.asarray(ost["u"], dtype=xp.float64)
+            v = xp.asarray(ost["v"], dtype=xp.float64)
+            uT = 0.5 * (u[0] + xp.roll(u[0], 1, axis=-1))
+            vT = v[0].copy()
+            vT[1:] = 0.5 * (v[0][1:] + v[0][:-1])
         if getattr(self.ogrid, "tripolar", False):
             from .tripolar import rotate_grid_to_geo
             uT, vT = rotate_grid_to_geo(uT, vT, g["cos_rot"], g["sin_rot"])

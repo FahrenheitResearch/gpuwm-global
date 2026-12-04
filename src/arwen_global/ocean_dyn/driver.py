@@ -304,8 +304,10 @@ def run(*, grid_path, init_path, godas_dir, start: datetime, days: float, out_di
                 ice_st, idg = ice_model.step(ice_st, ice_fc)
                 a_i = idg["ice_fraction"]
                 fc["ice"] = a_i
-                fc["taux"] = fc["taux"] * (1.0 - a_i) + idg["tau_io_x"]
-                fc["tauy"] = fc["tauy"] * (1.0 - a_i) + idg["tau_io_y"]
+                # the ice's drag acts implicitly from the ice velocity (model.ICE_DRAG_IMPLICIT)
+                fc["taux"] = fc["taux"] * (1.0 - a_i)
+                fc["tauy"] = fc["tauy"] * (1.0 - a_i)
+                fc["ice_u"], fc["ice_v"] = ice_st["u_ice"], ice_st["v_ice"]
                 fc["q_ns"] = fc["q_ns"] + idg["q_ocn_delta_j_m2"] / dt
                 fc["ice_growth_m"] = idg["ice_vol_change_m"]
                 if timed and xp is not np:

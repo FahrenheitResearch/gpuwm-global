@@ -1238,6 +1238,17 @@ class GlobalMemoryEstimate:
     #: band count: the suite's state and workspaces do not band.  Zero with
     #: no suite.  Appended last.
     physics_suite_bytes: int = 0
+    #: The coupled ocean's held bytes ([ocean] mode = "coupled_ocean": gpuwm-ocean's ocean and sea
+    #: ice through its coupling interface, on the same card and the same pool as the atmosphere),
+    #: :data:`COUPLED_OCEAN_HELD_BYTES_PER_CELL` per ocean grid cell (counted off the case's grid
+    #: header, MEASURED per cell).  Held between steps, so it sits under the atmosphere's own peak.
+    #: Zero for every other run.  Appended last.
+    coupled_ocean_bytes: int = 0
+    #: The coupled ocean's coupling-call transient above what it holds
+    #: (:data:`COUPLED_OCEAN_STEP_BYTES_PER_CELL` per cell): live while the atmosphere holds only its
+    #: resident bytes, so it is priced as a second phase (:func:`coupled_ocean_phase_bytes`), not on
+    #: top of the atmosphere's peak.  Appended last.
+    coupled_ocean_step_bytes: int = 0
 
     @property
     def resident_bytes(self) -> int:
@@ -1370,6 +1381,13 @@ class GlobalMemoryEstimate:
                  "float64 planes on the atmosphere grid, held between steps (counted, not "
                  "fitted); its step's 0.77 GiB transient is freed before the atmosphere "
                  "steps and is not added"))
+        if self.coupled_ocean_bytes:
+            rows.append(
+                ("coupled ocean", self.coupled_ocean_bytes,
+                 f"gpuwm-ocean's ocean and sea ice, {COUPLED_OCEAN_HELD_BYTES_PER_CELL} bytes per ocean "
+                 "cell, held between steps (counted off the case's grid, measured per cell); its "
+                 f"coupling call adds {self.coupled_ocean_step_bytes / 2**30:.2f} GiB while the "
+                 "atmosphere holds only its resident bytes, priced as its own phase"))
         if self.trajectory_bytes:
             rows.append(
                 ("semi-Lagrangian trajectory state", self.trajectory_bytes,
@@ -1420,6 +1438,79 @@ def _dynamic_ocean_bytes(cfg, nlat: int, nlon: int) -> int:
                + DYNAMIC_OCEAN_ATMOSPHERE_PLANES * 8 * nlat * nlon)
 
 
+#: THE COUPLED OCEAN'S CARD BYTES ([ocean] mode = "coupled_ocean"), per ocean grid cell (ny x nx x nz
+#: of the gpuwm-ocean case, land cells included: its arrays are whole grids).  Before 0.5.1 the door
+#: priced a coupled run as the atmosphere alone: the T127 day coupled to the 0.25 degree ocean
+#: (1440 x 720 x 30, 31,104,000 cells) was priced at 6.43 GiB of card and held a 10.70 GiB live peak,
+#: its pool raised 43 times past the price (RTX 5070 Ti, 8 bands, host tier off, 2026-12-01,
+#: gl-cplq3.log).  MEASURED, each pair the same plan with and without the ocean, gpuwm-global 0.5.0
+#: candidates on the 16 GB RTX 5070 Ti (band-invariance runs, 2026-11-30):
+#:
+#: - held, where the atmosphere's own peak binds: 0.25 degree, tempo_edmf T127 one band, 13.18 GiB
+#:   live against 9.26 alone (3.92 GiB, 135.3 bytes a cell); 1 degree (360 x 180 x 30), four pairs,
+#:   0.16 to 0.17 GiB (default and tempo_edmf, one band and eight; at most 94 bytes a cell).  The
+#:   larger figure is taken.
+#: - the coupling call's transient, where the ocean's step binds: 0.25 degree at eight bands, the
+#:   default suite 10.70 GiB live against 1.65 alone and tempo_edmf 10.63 against 3.43, so the peak is
+#:   the ocean's step over the atmosphere's resident bytes, not over its peak.  Solved on the larger,
+#:   with the atmosphere's resident figure of this estimate (0.46 GiB at T127 L40) and the held bytes
+#:   above: 6.30 GiB, 218 bytes a cell.
+COUPLED_OCEAN_HELD_BYTES_PER_CELL = 136
+COUPLED_OCEAN_STEP_BYTES_PER_CELL = 218
+#: The pool's held over live in the coupled runs (11.43 / 10.70 and 11.17 / 10.70 GiB measured): the
+#: larger, rounded up.
+COUPLED_OCEAN_FRAGMENTATION = 1.07
+#: The grid a coupled case's shape is taken as when its grid.bin cannot be read: the largest
+#: gpuwm-ocean init builds (0.25 degree, 30 levels), so an unreadable case is never priced low.
+COUPLED_OCEAN_FALLBACK_SHAPE = (720, 1440, 30)
+
+
+def coupled_ocean_shape(cfg) -> tuple[int, int, int] | None:
+    """``(ny, nx, nz)`` of a coupled run's ocean, read off its case's grid.bin header (8 bytes of
+    magic, then three little-endian uint32: gpuwm_ocean.grid.load_real); None unless
+    ``[ocean] mode = "coupled_ocean"``."""
+    ocean = getattr(cfg, "ocean", None)
+    if getattr(ocean, "mode", None) != "coupled_ocean":
+        return None
+    import struct
+    from pathlib import Path
+
+    try:
+        with open(Path(str(ocean.coupled_case)) / "grid.bin", "rb") as f:
+            f.read(8)
+            ny, nx, nz = struct.unpack("<III", f.read(12))
+        if min(ny, nx, nz) <= 0:
+            raise ValueError("an empty grid")
+        return int(ny), int(nx), int(nz)
+    except (OSError, ValueError, TypeError, struct.error):
+        return COUPLED_OCEAN_FALLBACK_SHAPE
+
+
+def coupled_ocean_held_bytes(shape) -> int:
+    ny, nx, nz = (int(v) for v in shape)
+    return COUPLED_OCEAN_HELD_BYTES_PER_CELL * ny * nx * nz
+
+
+def coupled_ocean_step_bytes(shape) -> int:
+    ny, nx, nz = (int(v) for v in shape)
+    return COUPLED_OCEAN_STEP_BYTES_PER_CELL * ny * nx * nz
+
+
+def coupled_ocean_phase_bytes(estimate, live: int, card: int) -> tuple[int, int]:
+    """``(live, card)`` of a plan whose atmosphere alone reads ``live`` and ``card``, with the coupled
+    ocean added: the larger of the atmosphere's peak with the ocean's held bytes under it, and the
+    ocean's coupling call over the atmosphere's resident bytes (both priced at the coupled runs'
+    measured fragmentation).  Unchanged without a coupled ocean."""
+    held = int(getattr(estimate, "coupled_ocean_bytes", 0) or 0)
+    if not held or not live:
+        return live, card
+    step = int(getattr(estimate, "coupled_ocean_step_bytes", 0) or 0)
+    ocean_live = int(estimate.resident_bytes) + held + step
+    ocean_card = card_required_bytes(ocean_live, fragmentation=COUPLED_OCEAN_FRAGMENTATION, margin=1.0)
+    atmosphere_card = card + int(math.ceil(held * COUPLED_OCEAN_FRAGMENTATION))
+    return max(live + held, ocean_live), max(atmosphere_card, ocean_card)
+
+
 def estimate_global_memory(cfg) -> GlobalMemoryEstimate:
     """Price one :class:`~arwen_global.config.ArwenGlobalConfig`.
 
@@ -1441,6 +1532,7 @@ def estimate_global_memory(cfg) -> GlobalMemoryEstimate:
     coefficients = (int(cfg.truncation) + 1) ** 2
     points = nlat * nlon
     cupy = cfg.backend == "cupy"
+    _ocean_shape = coupled_ocean_shape(cfg)
     working_arrays = (CUPY_WORKING_GRID_ARRAYS if cupy
                       else NUMPY_WORKING_GRID_ARRAYS)
     chunk = _radiation_column_chunk(cfg)
@@ -1534,6 +1626,8 @@ def estimate_global_memory(cfg) -> GlobalMemoryEstimate:
                     SEMILAG_DEFAULT_GATHER_BATCH)
             or SEMILAG_DEFAULT_GATHER_BATCH),
         physics_suite_bytes=(_physics_suite_bytes(cfg, nlev, points) if cupy else 0),
+        coupled_ocean_bytes=(coupled_ocean_held_bytes(_ocean_shape) if cupy and _ocean_shape else 0),
+        coupled_ocean_step_bytes=(coupled_ocean_step_bytes(_ocean_shape) if cupy and _ocean_shape else 0),
     )
 
 
@@ -3044,6 +3138,12 @@ def plan_run_memory(cfg, free_bytes: int | None, estimate=None,
                                      or row["held_bytes"]) + suite_bytes)
         if suite_floor is not None:
             card = max(card, int(suite_floor["card_bytes_at_least"]))
+        # THE COUPLED OCEAN SHARES THE CARD AND THE POOL (coupled_ocean_phase_bytes): every figure
+        # above, fitted or measured, is the atmosphere's alone.  0.5.0 left it out and priced the
+        # 0.25 degree coupled day at 6.43 GiB against a 10.70 GiB live peak.
+        if int(getattr(estimate, "coupled_ocean_bytes", 0) or 0):
+            live, card = coupled_ocean_phase_bytes(estimate, live, card)
+            pool = max(pool, card - OUT_OF_POOL_BYTES)
         # The kept cuFFT plans, charged on top of every figure (fitted or
         # measured), at what they were measured to add at this size.
         kept_plans = fft_plan_cache_bytes(estimate.truncation)

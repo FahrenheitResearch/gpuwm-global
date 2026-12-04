@@ -7,6 +7,10 @@ solved in the same pass."""
 from __future__ import annotations
 
 from functools import lru_cache
+import os
+import threading
+
+import numpy as np
 
 
 @lru_cache(maxsize=2)
@@ -51,6 +55,163 @@ def _thomas_cuda(dtype_name):
     # ulp (measured on a 16 GB sm_120 card, CuPy 14.2, NVRTC 13.4).
     return cupy.RawKernel(source, "solve_columns",
                           options=("--fmad=false", "--prec-div=true", "--ftz=false"))
+
+
+
+# Maximum horizontal columns per tile for the Thomas workspace scratch so peak
+# transient VRAM stays bounded even on 75 x 1080 x 1440 (1/4-deg) grids.
+_TILE_COLS_MAX = 262144
+# Thread-local scratch cache prevents cross-thread collisions including under
+# CUDA per-thread default streams (PTDS, where every thread sees handle 2).
+_SCRATCH_TLS = threading.local()
+
+
+def _use_cuda_column(xp) -> bool:
+    """Experimental, opt-in: the fused implicit-diffusion column under
+    ``GPUWM_OCEAN_FAST_CUDA=1`` (off by default)."""
+    return xp.__name__ == "cupy" and os.environ.get("GPUWM_OCEAN_FAST_CUDA", "0").strip() == "1"
+
+
+def _get_scratch(cp, dtype_str: str, nz: int, ncols: int):
+    cache = getattr(_SCRATCH_TLS, "cache", None)
+    if cache is None:
+        cache = _SCRATCH_TLS.cache = {}
+    dev = int(cp.cuda.Device().id)
+    stream_ptr = int(cp.cuda.get_current_stream().ptr)
+    key = (dev, stream_ptr, dtype_str, int(nz), int(ncols))
+    buf = cache.get(key)
+    if buf is None:
+        if len(cache) > 16:
+            cache.clear()
+        buf = cp.empty((int(nz), int(ncols)), dtype=np.dtype(dtype_str), order="C")
+        cache[key] = buf
+    return buf
+
+
+@lru_cache(maxsize=4)
+def _implicit_diff_kernel(dtype_str: str):
+    import cupy as cp
+
+    is_f32 = np.dtype(dtype_str) == np.float32
+    real = "float" if is_f32 else "double"
+    zero = "0.0f" if is_f32 else "0.0"
+    one = "1.0f" if is_f32 else "1.0"
+    half = "0.5f" if is_f32 else "0.5"
+    code = f"""
+    // Propagate NaN like NumPy/CuPy maximum(val, 0): returns 0 only for finite val < 0.
+    __device__ __forceinline__ {real} _pos_part_{real}({real} v) {{
+        return (v < {zero}) ? {zero} : v;
+    }}
+
+    extern "C" __global__ void implicit_diff_col_{real}(
+        const {real}* __restrict__ phi,
+        const {real}* __restrict__ h,
+        const {real}* __restrict__ kappa,
+        const {real}* __restrict__ top_flux,
+        const {real}* __restrict__ bottom_drag,
+        const {real}* __restrict__ top_drag,
+        const {real}* __restrict__ w_adv,
+        const {real}* __restrict__ h_old,
+        const {real}* __restrict__ w_flux,
+        {real}* __restrict__ cp_buf,
+        {real}* __restrict__ out,
+        {real} dt,
+        int has_top_flux, int has_bottom_drag, int has_top_drag,
+        int has_w_adv, int has_w_flux,
+        int nz, long long total_cols, long long col_off, long long tile_cols
+    ) {{
+        long long lc = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+        if (lc >= tile_cols) return;
+        long long col = col_off + lc;
+        if (col >= total_cols) return;
+
+        {real} cp_prev = {zero};
+        {real} dp_prev = {zero};
+        {real} A_prev = {zero};
+        {real} wb_prev = {zero};
+        {real} delta_prev = {one};
+        int wet_prev = 0;
+
+        for (int k = 0; k < nz; ++k) {{
+            long long idx = (long long)k * total_cols + col;
+            {real} hk = h[idx];
+            int wet = hk > {zero};
+            {real} hh = wet ? hk : {one};
+            {real} h_below = (k + 1 < nz) ? h[idx + total_cols] : {zero};
+            {real} delta = {half} * (hk + h_below);
+            int has_below = wet && (h_below > {zero});
+            {real} A = has_below ? (dt * kappa[idx] / delta) : {zero};
+
+            {real} ak = -A_prev;
+            {real} ck = -A;
+            {real} bk = hh + A_prev + A;
+
+            {real} hh_rhs = hh;
+            if (has_w_flux) {{
+                {real} wb = has_below ? w_flux[idx] : {zero};
+                {real} wt = wb_prev;
+                {real} wt_pos = _pos_part_{real}(wt);
+                {real} wt_neg = _pos_part_{real}(-wt);
+                {real} wb_pos = _pos_part_{real}(wb);
+                {real} wb_neg = _pos_part_{real}(-wb);
+                bk = bk + dt * (wt_pos + wb_neg);
+                ak = ak - dt * wt_neg;
+                ck = ck - dt * wb_pos;
+                hh_rhs = wet ? h_old[idx] : {one};
+                wb_prev = wb;
+            }}
+            if (has_w_adv) {{
+                {real} up = wet ? w_adv[idx] : {zero};
+                {real} d_dn = has_below ? delta : {one};
+                {real} d_up = wet_prev ? delta_prev : {one};
+                {real} up_pos = _pos_part_{real}(up);
+                {real} up_neg = _pos_part_{real}(-up);
+                {real} rise = has_below ? (dt * hh * up_pos / d_dn) : {zero};
+                {real} sink = wet_prev ? (dt * hh * up_neg / d_up) : {zero};
+                bk = bk + rise + sink;
+                ck = ck - rise;
+                ak = ak - sink;
+            }}
+
+            // Mask dry cells before elimination so a NaN in dry phi cannot contaminate wet neighbors.
+            {real} rhs = wet ? (hh_rhs * phi[idx]) : {zero};
+            if (k == 0 && has_top_flux) {{
+                rhs = rhs + dt * top_flux[col];
+            }}
+            if (k == 0 && has_top_drag) {{
+                bk = bk + dt * top_drag[col];
+            }}
+            if (has_bottom_drag && wet && !has_below) {{
+                bk = bk + dt * bottom_drag[col];
+            }}
+
+            if (k == 0) {{
+                cp_prev = ck / bk;
+                dp_prev = rhs / bk;
+            }} else {{
+                {real} m = bk - ak * cp_prev;
+                cp_prev = ck / m;
+                dp_prev = (rhs - ak * dp_prev) / m;
+            }}
+            cp_buf[(long long)k * tile_cols + lc] = cp_prev;
+            out[idx] = dp_prev;
+
+            A_prev = A;
+            delta_prev = delta;
+            wet_prev = wet;
+        }}
+
+        {real} x_next = dp_prev;
+        long long last_idx = (long long)(nz - 1) * total_cols + col;
+        out[last_idx] = (h[last_idx] > {zero}) ? x_next : {zero};
+        for (int k = nz - 2; k >= 0; --k) {{
+            long long idx = (long long)k * total_cols + col;
+            x_next = out[idx] - cp_buf[(long long)k * tile_cols + lc] * x_next;
+            out[idx] = (h[idx] > {zero}) ? x_next : {zero};
+        }}
+    }}
+    """
+    return cp.RawKernel(code, f"implicit_diff_col_{real}", options=("--fmad=false",))
 
 
 def thomas(a, b, c, d, xp):
@@ -106,7 +267,76 @@ def implicit_diffusion(phi, h, kappa, dt, xp, *, top_flux=None, bottom_drag=None
       before it acts (so ``h = h_old + dt (w_flux below - w_flux above)``):
       a field uniform in the vertical stays uniform and sum(h phi) is
       conserved (tracers)."""
-    nz = phi.shape[0]
+    if w_flux is not None and h_old is None:
+        raise ValueError("implicit_diffusion with w_flux requires h_old")
+    shape = np.broadcast_shapes(phi.shape, h.shape, kappa.shape)
+    if w_adv is not None:
+        shape = np.broadcast_shapes(shape, w_adv.shape)
+    if w_flux is not None:
+        shape = np.broadcast_shapes(shape, w_flux.shape, h_old.shape)
+    nz = shape[0]
+    if _use_cuda_column(xp):
+        # Match NumPy 2 / CuPy 14 NEP-50 scalar promotion: Python float with
+        # all-FP32 array operands preserves float32; explicit np.float64 dt promotes.
+        arrs = [a for a in (phi, h, kappa, top_flux, bottom_drag, top_drag, w_adv, h_old, w_flux) if a is not None]
+        is_dt_f64 = isinstance(dt, np.float64)
+        all_f32 = (not is_dt_f64) and all(getattr(a, "dtype", np.float32) == np.float32 for a in arrs)
+        all_f64 = all(getattr(a, "dtype", np.float64) == np.float64 for a in arrs)
+        if all_f32 or all_f64:
+            dtype = np.dtype(np.float32 if all_f32 else np.float64)
+            phi_c = xp.ascontiguousarray(xp.broadcast_to(phi, shape), dtype=dtype)
+            h_c = xp.ascontiguousarray(xp.broadcast_to(h, shape), dtype=dtype)
+            kap_c = xp.ascontiguousarray(xp.broadcast_to(kappa, shape), dtype=dtype)
+            out = xp.empty(shape, dtype=dtype, order="C")
+            total_cols = int(out.size // nz) if nz > 0 else 0
+            if total_cols == 0:
+                return out
+            col_shape = shape[1:]
+            dummy = xp.empty(1, dtype=dtype, order="C")
+
+            def _prep2d(arr):
+                if arr is None:
+                    return dummy
+                a = xp.asarray(arr, dtype=dtype)
+                if a.shape != col_shape:
+                    a = xp.broadcast_to(a, col_shape)
+                return xp.ascontiguousarray(a)
+
+            tf_c = _prep2d(top_flux)
+            bd_c = _prep2d(bottom_drag)
+            td_c = _prep2d(top_drag)
+            wa_c = xp.ascontiguousarray(xp.broadcast_to(w_adv, shape), dtype=dtype) if w_adv is not None else dummy
+            ho_c = xp.ascontiguousarray(xp.broadcast_to(h_old, shape), dtype=dtype) if w_flux is not None else dummy
+            wf_c = xp.ascontiguousarray(xp.broadcast_to(w_flux, shape), dtype=dtype) if w_flux is not None else dummy
+            dt_val = np.float32(dt) if dtype == np.float32 else np.float64(dt)
+            tile = min(total_cols, _TILE_COLS_MAX)
+            cp_buf = _get_scratch(xp, dtype.str, nz, tile)
+            kern = _implicit_diff_kernel(dtype.str)
+            threads = 256
+            for off in range(0, total_cols, tile):
+                cur = min(tile, total_cols - off)
+                blocks = (cur + threads - 1) // threads
+                kern(
+                    (blocks,), (threads,),
+                    (phi_c, h_c, kap_c, tf_c, bd_c, td_c, wa_c, ho_c, wf_c,
+                     cp_buf, out, dt_val,
+                     np.int32(top_flux is not None),
+                     np.int32(bottom_drag is not None),
+                     np.int32(top_drag is not None),
+                     np.int32(w_adv is not None),
+                     np.int32(w_flux is not None),
+                     np.int32(nz), np.int64(total_cols), np.int64(off), np.int64(cur)),
+                )
+            return out
+
+    phi = xp.broadcast_to(phi, shape)
+    h = xp.broadcast_to(h, shape)
+    kappa = xp.broadcast_to(kappa, shape)
+    if w_adv is not None:
+        w_adv = xp.broadcast_to(w_adv, shape)
+    if w_flux is not None:
+        w_flux = xp.broadcast_to(w_flux, shape)
+        h_old = xp.broadcast_to(h_old, shape)
     wet = h > 0.0
     hh = xp.where(wet, h, 1.0)
     below = xp.zeros_like(h)
@@ -144,7 +374,7 @@ def implicit_diffusion(phi, h, kappa, dt, xp, *, top_flux=None, bottom_drag=None
         c = c - rise
         a = a - sink
         del up, rise, sink, d_dn, d_up
-    rhs = hh_rhs * phi
+    rhs = xp.where(wet, hh_rhs * phi, 0.0)
     if top_flux is not None:
         rhs[0] = rhs[0] + dt * top_flux
     if top_drag is not None:
@@ -167,6 +397,11 @@ def by_rows(fn, nchunks: int, ny: int, _xp, *args, **kwargs):
     # independent solves the full workspace is modest and row splitting
     # just repeats each kernel launch. Keep the requested split for KPP,
     # which has level reductions, and for large ocean grids.
+    # Under GPUWM_OCEAN_FAST_CUDA=1 the fused column kernels tile internally with bounded
+    # scratch and write straight into the final output, so no row blocks are needed.
+    if (_use_cuda_column(_xp) and getattr(fn, "_cuda_fused_column", False)
+            and kwargs.get("_allow_cuda_fused", True)):
+        return fn(*args, **kwargs)
     if (nchunks <= 1 or
             (_xp.__name__ == "cupy" and fn in (thomas, implicit_diffusion)
              and args and args[0].size <= 262144)):
@@ -202,5 +437,7 @@ def by_rows(fn, nchunks: int, ny: int, _xp, *args, **kwargs):
         return tuple(out[i] for i in range(len(out)))
     return out[0]
 
+
+implicit_diffusion._cuda_fused_column = True
 
 __all__ = ["by_rows", "implicit_diffusion", "thomas"]

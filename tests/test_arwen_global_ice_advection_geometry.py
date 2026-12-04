@@ -2,8 +2,8 @@
 
 The velocity- and grid-only terms of the ice's flux-limited transport (face fluxes, upwind areas,
 Courant numbers, the sub-step count and the CFL read) are computed once per step and shared by
-the five transported fields.  ``_per_field_advect`` below is the form the package shipped before:
-each field recomputed them.  Both are run on the same tripolar grid, velocities and fields; the
+the five transported fields.  ``_per_field_advect`` below is the per-field form:
+each field recomputes them, with the sub-step count the package uses.  Both are run on the same tripolar grid, velocities and fields; the
 result must be the same bytes, field by field, on the CPU and on a card.
 """
 from __future__ import annotations
@@ -26,7 +26,12 @@ def _per_field_advect(ice, q, u_ice, v_ice, dt):
     Ty = xp.where(vm, v_ice * g["dxv"], 0.0)
     if ice.tripolar:
         Ty = project_v_fold(Ty, xp)
-    cfl = float(xp.max((xp.abs(Tx) + xp.abs(Ty)) * dt / xp.maximum(area, 1.0)))
+    # The sub-step count reads every face's outgoing transport (east, west, north, south), as the
+    # package has since 0.5.1: with |Tx| + |Ty| at the east and north faces alone, a cell draining
+    # through all four faces went negative.
+    outflow = (xp.maximum(Tx, 0.0) + xp.maximum(-ice._wx(Tx), 0.0)
+               + xp.maximum(Ty, 0.0) + xp.maximum(-ice._sj(Ty), 0.0))
+    cfl = float(xp.max(xp.where(wet, outflow * dt / xp.maximum(area, 1.0), 0.0)))
     nsub = max(1, int(math.ceil(cfl / 0.45)))
     dts = dt / nsub
     ex, wx, nj, sj, nj2 = ice._ex, ice._wx, ice._nj_t, ice._sj, ice._nj2_t
