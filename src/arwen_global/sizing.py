@@ -427,6 +427,30 @@ def legendre_runtime_bytes(truncation: int, nlat: int, itemsize: int,
     return DEVICE_LEGENDRE_TABLES * (packed + scratch) * itemsize
 
 
+#: Dense Legendre layouts the experimental ``ARWEN_GLOBAL_TURBO_SPECTRAL``
+#: contraction can hold (spectral.transform.BandedLegendreTable.
+#: dense_resident): the analysis table as read, the basis as read and
+#: transposed (synthesis and the vector analysis), the meridional
+#: derivative as read and transposed.
+TURBO_SPECTRAL_DENSE_LAYOUTS = 5
+
+
+def turbo_spectral_dense_bytes(truncation: int, nlat: int, itemsize: int,
+                               *, streaming: bool = False) -> int:
+    """What ``ARWEN_GLOBAL_TURBO_SPECTRAL`` holds beside the packed tables:
+    every dense layout it can read, ``(T+1)**2 x nlat`` elements each
+    (0.1 GB at T255 float32, 6.4 GB at T1023).  Zero when the part is not
+    asked for or the transform streams its tables (the part reads resident
+    tables only).  Priced in the run door's figure, not in the calibrated
+    fit: the fit's rows were measured without it."""
+    from .turbo import requested
+
+    if streaming or not requested("spectral"):
+        return 0
+    t1 = int(truncation) + 1
+    return TURBO_SPECTRAL_DENSE_LAYOUTS * t1 * t1 * int(nlat) * int(itemsize)
+
+
 def legendre_build_bytes(truncation: int, nlat: int, itemsize: int,
                          band: int = DEFAULT_BAND,
                          streaming: bool = False) -> int:
@@ -3151,6 +3175,17 @@ def plan_run_memory(cfg, free_bytes: int | None, estimate=None,
             card += kept_plans
         if pool:
             pool += kept_plans
+        # The experimental ARWEN_GLOBAL_TURBO_SPECTRAL part's dense tables,
+        # likewise on top of every figure: no row fitted or measured above
+        # held them.  Zero unless the part is asked for.
+        turbo_dense = turbo_spectral_dense_bytes(
+            int(estimate.truncation), int(estimate.nlat),
+            int(estimate.float_itemsize), streaming=bool(estimate.streaming))
+        live += turbo_dense
+        if card:
+            card += turbo_dense
+        if pool:
+            pool += turbo_dense
         return live, card, spilled, (
                 str(ceiling["label"]) if capped else None), pool
 

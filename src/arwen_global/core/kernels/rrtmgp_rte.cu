@@ -78,6 +78,42 @@ extern "C" __global__ void rrtmgp_delta_scale(
 __device__ __forceinline__ void rte_fold_emit(
     float* flux, int col, int nlev, int lev, float v, float scale,
     int gl, int gpt_tile, int gpt0, float* s_v) {
+#ifdef ARWEN_GLOBAL_TURBO_PHYSICS
+  // EXPERIMENTAL (ARWEN_GLOBAL_TURBO_PHYSICS): a warp-shuffle tree in
+  // place of lane 0's left-to-right sum, so the fold's addition order (and
+  // its bits) are not the default's.  The fold path runs only at tiles of
+  // 32 and up that divide the band (core/rrtmgp.py, warp_fold), so every
+  // warp of the block is full: one warp needs no barrier, wider tiles add
+  // the warps' sums in warp order.
+  const unsigned mask = 0xffffffffu;
+  float sum = v;
+  sum += __shfl_down_sync(mask, sum, 16);
+  sum += __shfl_down_sync(mask, sum, 8);
+  sum += __shfl_down_sync(mask, sum, 4);
+  sum += __shfl_down_sync(mask, sum, 2);
+  sum += __shfl_down_sync(mask, sum, 1);
+  if (gpt_tile == 32) {
+    if (gl == 0) {
+      const int o = col * nlev + lev;
+      float su = (gpt0 == 0) ? 0.0f : flux[o];
+      flux[o] = su + scale * sum;
+    }
+    return;
+  }
+  const int lane = gl & 31;
+  const int warp = gl >> 5;
+  const int nwarps = gpt_tile >> 5;
+  __syncthreads();
+  if (lane == 0) s_v[warp] = sum;
+  __syncthreads();
+  if (gl == 0) {
+    float tot = 0.0f;
+    for (int w = 0; w < nwarps; ++w) tot += s_v[w];
+    const int o = col * nlev + lev;
+    float su = (gpt0 == 0) ? 0.0f : flux[o];
+    flux[o] = su + scale * tot;
+  }
+#else
   __syncthreads();          // the previous fold has finished reading s_v
   s_v[gl] = v;
   __syncthreads();
@@ -93,6 +129,60 @@ __device__ __forceinline__ void rte_fold_emit(
     }
     flux[o] = su;
   }
+#endif
+}
+
+__device__ __forceinline__ void rte_fold_emit3(
+    float* f0, float* f1, float* f2,
+    int col, int nlev, int lev, float v0, float v1, float v2,
+    int gl, int gpt_tile, int gpt0, float* s_v) {
+#ifdef ARWEN_GLOBAL_TURBO_PHYSICS
+  const unsigned mask = 0xffffffffu;
+  float s0 = v0, s1 = v1, s2 = v2;
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    s0 += __shfl_down_sync(mask, s0, off);
+    s1 += __shfl_down_sync(mask, s1, off);
+    s2 += __shfl_down_sync(mask, s2, off);
+  }
+  if (gpt_tile == 32) {
+    if (gl == 0) {
+      const int o = col * nlev + lev;
+      if (gpt0 == 0) {
+        f0[o] = s0; f1[o] = s1; f2[o] = s2;
+      } else {
+        f0[o] += s0; f1[o] += s1; f2[o] += s2;
+      }
+    }
+    return;
+  }
+  const int lane = gl & 31;
+  const int warp = gl >> 5;
+  const int nwarps = gpt_tile >> 5;
+  __syncthreads();
+  if (lane == 0) {
+    s_v[warp] = s0;
+    s_v[nwarps + warp] = s1;
+    s_v[2 * nwarps + warp] = s2;
+  }
+  __syncthreads();
+  if (gl == 0) {
+    float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f;
+    for (int w = 0; w < nwarps; ++w) {
+      t0 += s_v[w]; t1 += s_v[nwarps + w]; t2 += s_v[2 * nwarps + w];
+    }
+    const int o = col * nlev + lev;
+    if (gpt0 == 0) {
+      f0[o] = t0; f1[o] = t1; f2[o] = t2;
+    } else {
+      f0[o] += t0; f1[o] += t1; f2[o] += t2;
+    }
+  }
+#else
+  rte_fold_emit(f0, col, nlev, lev, v0, 1.0f, gl, gpt_tile, gpt0, s_v);
+  rte_fold_emit(f1, col, nlev, lev, v1, 1.0f, gl, gpt_tile, gpt0, s_v);
+  rte_fold_emit(f2, col, nlev, lev, v2, 1.0f, gl, gpt_tile, gpt0, s_v);
+#endif
 }
 
 extern "C" __global__ void rrtmgp_lw_noscat(
@@ -523,12 +613,9 @@ extern "C" __global__ void rrtmgp_sw_2stream(
     dnv = 0.0f;
     upv = dnv * albedo[0] + source[0];
     if (warp_fold) {
-      rte_fold_emit(part_up, col, nlev, 0, upv, 1.0f,
-                    gl, gpt_tile, gpt0, s_fold);
-      rte_fold_emit(part_dn, col, nlev, 0, dnv + direct[0], 1.0f,
-                    gl, gpt_tile, gpt0, s_fold);
-      rte_fold_emit(part_dir, col, nlev, 0, direct[0], 1.0f,
-                    gl, gpt_tile, gpt0, s_fold);
+      rte_fold_emit3(part_up, part_dn, part_dir, col, nlev, 0,
+                     upv, dnv + direct[0], direct[0],
+                     gl, gpt_tile, gpt0, s_fold);
     } else {
       part_up[base * ncol + col] = upv;
       part_dn[base * ncol + col] = dnv + direct[0];
@@ -564,12 +651,9 @@ extern "C" __global__ void rrtmgp_sw_2stream(
     dnv = 0.0f;
     upv = dnv * albedo[nlay] + source[nlay];
     if (warp_fold) {
-      rte_fold_emit(part_up, col, nlev, nlay, upv, 1.0f,
-                    gl, gpt_tile, gpt0, s_fold);
-      rte_fold_emit(part_dn, col, nlev, nlay, dnv + direct[nlay], 1.0f,
-                    gl, gpt_tile, gpt0, s_fold);
-      rte_fold_emit(part_dir, col, nlev, nlay, direct[nlay], 1.0f,
-                    gl, gpt_tile, gpt0, s_fold);
+      rte_fold_emit3(part_up, part_dn, part_dir, col, nlev, nlay,
+                     upv, dnv + direct[nlay], direct[nlay],
+                     gl, gpt_tile, gpt0, s_fold);
     } else {
       part_up[(base + nlay) * ncol + col] = upv;
       part_dn[(base + nlay) * ncol + col] = dnv + direct[nlay];

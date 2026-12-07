@@ -230,6 +230,122 @@ def join_transposed(xp, re, im, complex_dtype, *, realify: bool):
     return out
 
 
+# ---------------------------------------------------------------------------
+# The experimental ARWEN_GLOBAL_TURBO_SPECTRAL contraction's operands
+# (arwen_global.turbo; transform.SphericalHarmonicTransform._batched_contract):
+# the real and imaginary parts in ONE (M, 2B, K) operand, so each order's
+# GEMM runs once over both.  Moves only, like the two-array forms above; the
+# GEMM over the stacked operand is what changes the arithmetic (cuBLAS picks
+# its kernel by the row count), which is why the part is opt-in.
+
+_TRANSPOSE_RI_SOURCE = r"""
+extern "C" __global__ void arwen_split_t_ri_@T@(
+    const @T2@* __restrict__ in, @T@* __restrict__ ri,
+    long long B, long long K, long long M)
+{
+    __shared__ @T2@ tile[32][33];
+    const long long m0 = (long long)blockIdx.x * 32;
+    const long long k0 = (long long)blockIdx.y * 32;
+    const long long B2 = 2 * B;
+    for (long long b = blockIdx.z; b < B; b += gridDim.z) {
+        for (int j = threadIdx.y; j < 32; j += blockDim.y) {
+            const long long k = k0 + j, m = m0 + threadIdx.x;
+            if (k < K && m < M) tile[j][threadIdx.x] = in[(b * K + k) * M + m];
+        }
+        __syncthreads();
+        for (int j = threadIdx.y; j < 32; j += blockDim.y) {
+            const long long m = m0 + j, k = k0 + threadIdx.x;
+            if (k < K && m < M) {
+                const @T2@ v = tile[threadIdx.x][j];
+                ri[(m * B2 + b) * K + k] = v.x;
+                ri[(m * B2 + (B + b)) * K + k] = v.y;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void arwen_join_t_ri_@T@(
+    const @T@* __restrict__ ri, @T2@* __restrict__ out,
+    long long B, long long N, long long M, int realify)
+{
+    __shared__ @T@ tr[32][33];
+    __shared__ @T@ ti[32][33];
+    const long long n0 = (long long)blockIdx.x * 32;
+    const long long m0 = (long long)blockIdx.y * 32;
+    const long long B2 = 2 * B;
+    for (long long b = blockIdx.z; b < B; b += gridDim.z) {
+        for (int j = threadIdx.y; j < 32; j += blockDim.y) {
+            const long long m = m0 + j, n = n0 + threadIdx.x;
+            if (m < M && n < N) {
+                tr[j][threadIdx.x] = ri[(m * B2 + b) * N + n];
+                ti[j][threadIdx.x] = (realify && m == 0)
+                    ? (@T@)0 : ri[(m * B2 + (B + b)) * N + n];
+            }
+        }
+        __syncthreads();
+        for (int j = threadIdx.y; j < 32; j += blockDim.y) {
+            const long long n = n0 + j, m = m0 + threadIdx.x;
+            if (m < M && n < N) {
+                @T2@ v;
+                v.x = tr[threadIdx.x][j];
+                v.y = ti[threadIdx.x][j];
+                out[(b * N + n) * M + m] = v;
+            }
+        }
+        __syncthreads();
+    }
+}
+"""
+
+
+def _transpose_ri_kernel(xp, which: str, dtype):
+    real = "float" if np.dtype(dtype) == np.float32 else "double"
+    key = (f"transpose_ri_{which}_{real}", *device_cache_key(xp))
+    kernel = _CACHE.get(key)
+    if kernel is None:
+        source = _TRANSPOSE_RI_SOURCE.replace("@T2@", real + "2").replace("@T@", real)
+        kernel = xp.RawKernel(source, f"arwen_{which}_t_ri_{real}")
+        _CACHE[key] = kernel
+    return kernel
+
+
+def split_transposed_ri(xp, values, real_dtype):
+    """``(B, K, M)`` C-contiguous complex -> one ``(M, 2B, K)`` real array,
+    the real parts in rows ``[0, B)`` and the imaginary parts in ``[B, 2B)``.
+
+    Specification: :func:`split_transposed`'s two arrays concatenated along
+    their second axis.  Moves only.
+    """
+    *lead, k, m = values.shape
+    b = 1
+    for size in lead:
+        b *= int(size)
+    ri = xp.empty((m, 2 * b, k), dtype=real_dtype)
+    if ri.size:
+        _transpose_ri_kernel(xp, "split", real_dtype)(
+            _tile_grid(m, k, b), (32, 8, 1),
+            (values, ri, xp.int64(b), xp.int64(k), xp.int64(m)))
+    return ri
+
+
+def join_transposed_ri(xp, ri, complex_dtype, *, realify: bool):
+    """One ``(M, 2B, N)`` real array -> ``(B, N, M)`` C-contiguous complex.
+
+    Specification: :func:`join_transposed` of ``ri[:, :B]`` and
+    ``ri[:, B:]``.  Moves only.
+    """
+    m, b2, n = ri.shape
+    b = b2 // 2
+    out = xp.empty((b, n, m), dtype=complex_dtype)
+    if out.size:
+        _transpose_ri_kernel(xp, "join", ri.dtype)(
+            _tile_grid(n, m, b), (32, 8, 1),
+            (ri, out, xp.int64(b), xp.int64(n), xp.int64(m),
+             xp.int32(1 if realify else 0)))
+    return out
+
+
 def momentum_bernoulli_kernel(xp):
     """RHS momentum-forcing pair and Bernoulli function in one launch.
 

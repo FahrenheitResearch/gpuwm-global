@@ -42,6 +42,7 @@ from typing import Any
 
 import numpy as np
 
+from ..turbo import enabled as _turbo_enabled
 from .interpolate import Stencil, _is_cupy
 from .tables import BandWindow, HaloEscape, SphericalGridTables
 
@@ -76,17 +77,57 @@ def _geometry(tables: SphericalGridTables, nlev: int, *, xp, dtype,
     sines and cosines, so a band reads the very values the whole-grid call
     reads at those rows rather than a second evaluation of them.
     """
-    nlat, nlon = tables.shape
-    lat = xp.asarray(tables.lat_ext_host[2:nlat + 2], dtype=dtype)
-    lon = xp.asarray(np.arange(nlon) * tables.dlam, dtype=dtype)
-    sin_lat = xp.sin(lat)[None, :, None]
-    cos_lat = xp.cos(lat)[None, :, None]
+    sin_lat, cos_lat, sin_lon, cos_lon = tables.trigonometry(xp=xp, dtype=dtype)
+    sin_lat = sin_lat[None, :, None]
+    cos_lat = cos_lat[None, :, None]
     if rows is not None:
         sin_lat = sin_lat[:, rows]
         cos_lat = cos_lat[:, rows]
-    sin_lon = xp.sin(lon)[None, None, :]
-    cos_lon = xp.cos(lon)[None, None, :]
-    return sin_lat, cos_lat, sin_lon, cos_lon
+    return sin_lat, cos_lat, sin_lon[None, None, :], cos_lon[None, None, :]
+
+
+_CARTESIAN_KERNEL_CACHE: dict = {}
+
+#: Each product and sum of :func:`cartesian_wind`'s array expression,
+#: rounded once and in the same order (``__fmul_rn`` and friends are never
+#: contracted into a multiply-add), so the one launch returns the bits the
+#: six elementwise passes and their temporaries returned.
+_CARTESIAN_PREAMBLE = """
+__device__ __forceinline__ float ag_mul(float a, float b) { return __fmul_rn(a, b); }
+__device__ __forceinline__ double ag_mul(double a, double b) { return __dmul_rn(a, b); }
+__device__ __forceinline__ float ag_add(float a, float b) { return __fadd_rn(a, b); }
+__device__ __forceinline__ double ag_add(double a, double b) { return __dadd_rn(a, b); }
+__device__ __forceinline__ float ag_sub(float a, float b) { return __fsub_rn(a, b); }
+__device__ __forceinline__ double ag_sub(double a, double b) { return __dsub_rn(a, b); }
+"""
+
+
+def _cartesian_kernel(xp):
+    """One launch for :func:`cartesian_wind`'s three components.
+
+    The array form, ``-u * sla - v * sph * cla``, ``u * cla - v * sph *
+    sla`` and ``v * cph + 0``, is six grid-sized passes and four grid-sized
+    temporaries per call; this kernel evaluates the same operations in the
+    same order with the same roundings (``+ 0`` included: it turns a -0.0
+    product into +0.0 as the array form's ``+ zeros_like(u)`` did).
+    """
+    key = getattr(xp, "__name__", "numpy")
+    kernel = _CARTESIAN_KERNEL_CACHE.get(key)
+    if kernel is None:
+        kernel = xp.ElementwiseKernel(
+            "T u, T v, T sph, T cph, T sla, T cla",
+            "T vx, T vy, T vz",
+            """
+            const T vs = ag_mul(v, sph);
+            vx = ag_sub(ag_mul(-u, sla), ag_mul(vs, cla));
+            vy = ag_sub(ag_mul(u, cla), ag_mul(vs, sla));
+            vz = ag_add(ag_mul(v, cph), (T)0);
+            """,
+            "arwen_semilag_cartesian_wind",
+            preamble=_CARTESIAN_PREAMBLE,
+        )
+        _CARTESIAN_KERNEL_CACHE[key] = kernel
+    return kernel
 
 
 def cartesian_wind(u, v, tables: SphericalGridTables, *, xp=None, dtype=None,
@@ -101,6 +142,12 @@ def cartesian_wind(u, v, tables: SphericalGridTables, *, xp=None, dtype=None,
     nlev = int(u.shape[0])
     sph, cph, sla, cla = _geometry(tables, nlev, xp=xp, dtype=dtype,
                                    rows=rows)
+    kind = np.dtype(dtype)
+    if (hasattr(xp, "ElementwiseKernel")
+            and kind in (np.dtype(np.float32), np.dtype(np.float64))
+            and np.dtype(u.dtype) == kind and np.dtype(v.dtype) == kind
+            and tuple(u.shape) == tuple(v.shape)):
+        return _cartesian_kernel(xp)(u, v, sph, cph, sla, cla)
     vx = -u * sla - v * sph * cla
     vy = u * cla - v * sph * sla
     vz = v * cph + xp.zeros_like(u)
@@ -1171,6 +1218,227 @@ def _fold_reference(xp, dv, ds, sph, cph, sla, cla, c):
 LIPSCHITZ_LEVEL_CHUNK = 8
 
 
+
+#: EXPERIMENTAL (ARWEN_GLOBAL_TURBO_LIPSCHITZ, arwen_global.turbo): the fold
+#: gate's derivatives, norms and determinants in one kernel per call,
+#: whole grid only.  The derivative stencils are :func:`lipschitz`'s
+#: (centred zonal difference, the three-point Gauss-row meridional
+#: difference across the poles by reflection, the level-index difference
+#: one-sided at the ends) evaluated in registers with their own contraction,
+#: so the readings differ from the default's at rounding level.
+_TURBO_LIPSCHITZ_CACHE: dict[str, object] = {}
+
+
+def _turbo_lipschitz_kernel(xp, dtype_str: str):
+    key = (getattr(xp, "__name__", "numpy"), dtype_str)
+    ker = _TURBO_LIPSCHITZ_CACHE.get(key)
+    if ker is not None:
+        return ker
+    T = "float" if dtype_str == "float32" else "double"
+    src = _NORM_PREAMBLE + """
+extern "C" __global__ void arwen_lipschitz_fused(
+    const REAL* __restrict__ vx, const REAL* __restrict__ vy,
+    const REAL* __restrict__ vz, const REAL* __restrict__ sr,
+    const REAL* __restrict__ evx, const REAL* __restrict__ evy,
+    const REAL* __restrict__ evz, const REAL* __restrict__ esr,
+    const REAL* __restrict__ lat_ext,
+    const REAL* __restrict__ sph, const REAL* __restrict__ cph,
+    const REAL* __restrict__ sla, const REAL* __restrict__ cla,
+    REAL* __restrict__ out_max5,
+    REAL* __restrict__ out_min_dep,
+    int*  __restrict__ out_arg_dep,
+    REAL* __restrict__ out_min_arr,
+    int*  __restrict__ out_arg_arr,
+    int nlev, int nlat, int nlon,
+    REAL inv_2dlam, REAL inv_radius, REAL lref, REAL half_dt, int has_ext)
+{
+    const int tid = threadIdx.x;
+    const int ntot = nlev * nlat * nlon;
+    const int stride_k = nlat * nlon;
+    const int half_lon = nlon >> 1;
+
+    REAL loc_sm = (REAL)0, loc_fm = (REAL)0, loc_hm = (REAL)0, loc_vm = (REAL)0, loc_bm = (REAL)0;
+    REAL loc_dmin = (REAL)1e30; int loc_darg = 0;
+    REAL loc_amin = (REAL)1e30; int loc_aarg = 0;
+
+    auto eval_derivs = [&](const REAL* fx, const REAL* fy, const REAL* fz, const REAL* fs,
+                           int k, int j, int i,
+                           REAL inv_x, REAL c0, REAL c1, REAL c2,
+                           REAL& dvxdx, REAL& dvydx, REAL& dvzdx, REAL& dsdx,
+                           REAL& dvxdy, REAL& dvydy, REAL& dvzdy, REAL& dsdy,
+                           REAL& dvxdk, REAL& dvydk, REAL& dvzdk, REAL& dsdk) {
+        const int row_base = k * stride_k + j * nlon;
+        const int ip = (i + 1 < nlon) ? (i + 1) : 0;
+        const int im = (i > 0) ? (i - 1) : (nlon - 1);
+        const int idx_p = row_base + ip;
+        const int idx_m = row_base + im;
+        const REAL sx = inv_x * inv_2dlam;
+        dvxdx = (fx[idx_p] - fx[idx_m]) * sx;
+        dvydx = (fy[idx_p] - fy[idx_m]) * sx;
+        dvzdx = (fz[idx_p] - fz[idx_m]) * sx;
+        dsdx  = (fs[idx_p] - fs[idx_m]) * sx;
+
+        const int i_opp = (i + half_lon < nlon) ? (i + half_lon) : (i - half_lon);
+        const int idx_s = (j > 0) ? (k * stride_k + (j - 1) * nlon + i) : (k * stride_k + i_opp);
+        const int idx_c = row_base + i;
+        const int idx_n = (j + 1 < nlat) ? (k * stride_k + (j + 1) * nlon + i) : (k * stride_k + (nlat - 1) * nlon + i_opp);
+        dvxdy = (c0 * fx[idx_s] + c1 * fx[idx_c] + c2 * fx[idx_n]) * inv_radius;
+        dvydy = (c0 * fy[idx_s] + c1 * fy[idx_c] + c2 * fy[idx_n]) * inv_radius;
+        dvzdy = (c0 * fz[idx_s] + c1 * fz[idx_c] + c2 * fz[idx_n]) * inv_radius;
+        dsdy  = (c0 * fs[idx_s] + c1 * fs[idx_c] + c2 * fs[idx_n]) * inv_radius;
+
+        if (k == 0) {
+            const int idx_up = stride_k + j * nlon + i;
+            dvxdk = fx[idx_up] - fx[idx_c];
+            dvydk = fy[idx_up] - fy[idx_c];
+            dvzdk = fz[idx_up] - fz[idx_c];
+            dsdk  = fs[idx_up] - fs[idx_c];
+        } else if (k == nlev - 1) {
+            const int idx_dn = (nlev - 2) * stride_k + j * nlon + i;
+            dvxdk = fx[idx_c] - fx[idx_dn];
+            dvydk = fy[idx_c] - fy[idx_dn];
+            dvzdk = fz[idx_c] - fz[idx_dn];
+            dsdk  = fs[idx_c] - fs[idx_dn];
+        } else {
+            const int idx_up = (k + 1) * stride_k + j * nlon + i;
+            const int idx_dn = (k - 1) * stride_k + j * nlon + i;
+            dvxdk = (REAL)0.5 * (fx[idx_up] - fx[idx_dn]);
+            dvydk = (REAL)0.5 * (fy[idx_up] - fy[idx_dn]);
+            dvzdk = (REAL)0.5 * (fz[idx_up] - fz[idx_dn]);
+            dsdk  = (REAL)0.5 * (fs[idx_up] - fs[idx_dn]);
+        }
+    };
+
+    auto eval_det = [](REAL dvxdx, REAL dvydx, REAL dvzdx, REAL dsdx,
+                       REAL dvxdy, REAL dvydy, REAL dvzdy, REAL dsdy,
+                       REAL dvxdk, REAL dvydk, REAL dvzdk, REAL dsdk,
+                       REAL exx, REAL exy, REAL eyx, REAL eyy, REAL eyz, REAL c) -> REAL {
+        const REAL j00 = exx * dvxdx + exy * dvydx;
+        const REAL j01 = exx * dvxdy + exy * dvydy;
+        const REAL j02 = exx * dvxdk + exy * dvydk;
+        const REAL j10 = eyx * dvxdx + eyy * dvydx + eyz * dvzdx;
+        const REAL j11 = eyx * dvxdy + eyy * dvydy + eyz * dvzdy;
+        const REAL j12 = eyx * dvxdk + eyy * dvydk + eyz * dvzdk;
+        const REAL a00 = (REAL)1 + c * j00, a01 = c * j01, a02 = c * j02;
+        const REAL a10 = c * j10, a11 = (REAL)1 + c * j11, a12 = c * j12;
+        const REAL a20 = c * dsdx, a21 = c * dsdy, a22 = (REAL)1 + c * dsdk;
+        return a00 * (a11 * a22 - a12 * a21)
+             - a01 * (a10 * a22 - a12 * a20)
+             + a02 * (a10 * a21 - a11 * a20);
+    };
+
+    for (int idx = blockIdx.x * blockDim.x + tid; idx < ntot; idx += gridDim.x * blockDim.x) {
+        const int k = idx / stride_k;
+        const int rem = idx - k * stride_k;
+        const int j = rem / nlon;
+        const int i = rem - j * nlon;
+
+        const REAL sp = sph[j], cp_ = cph[j];
+        const REAL sl = sla[i], cl = cla[i];
+        const REAL inv_x = inv_radius / (cp_ > (REAL)1e-12 ? cp_ : (REAL)1e-12);
+        const REAL x0 = lat_ext[j + 1], x1 = lat_ext[j + 2], x2 = lat_ext[j + 3];
+        const REAL c0 = (x1 - x2) / ((x0 - x1) * (x0 - x2));
+        const REAL c1 = ((REAL)2 * x1 - x0 - x2) / ((x1 - x0) * (x1 - x2));
+        const REAL c2 = (x1 - x0) / ((x2 - x0) * (x2 - x1));
+
+        REAL dvxdx, dvydx, dvzdx, dsdx, dvxdy, dvydy, dvzdy, dsdy, dvxdk, dvydk, dvzdk, dsdk;
+        eval_derivs(vx, vy, vz, sr, k, j, i, inv_x, c0, c1, c2,
+                    dvxdx, dvydx, dvzdx, dsdx, dvxdy, dvydy, dvzdy, dsdy, dvxdk, dvydk, dvzdk, dsdk);
+
+        const REAL exx = -sl, exy = cl;
+        const REAL eyx = -sp * cl, eyy = -sp * sl, eyz = cp_;
+        const REAL j00 = exx * dvxdx + exy * dvydx;
+        const REAL j01 = exx * dvxdy + exy * dvydy;
+        const REAL j02 = (exx * dvxdk + exy * dvydk) / lref;
+        const REAL j10 = eyx * dvxdx + eyy * dvydx + eyz * dvzdx;
+        const REAL j11 = eyx * dvxdy + eyy * dvydy + eyz * dvzdy;
+        const REAL j12 = (eyx * dvxdk + eyy * dvydk + eyz * dvzdk) / lref;
+        const REAL j20 = lref * dsdx, j21 = lref * dsdy, j22 = dsdk;
+
+        const REAL frob = sqrt(j00*j00 + j01*j01 + j02*j02
+                             + j10*j10 + j11*j11 + j12*j12
+                             + j20*j20 + j21*j21 + j22*j22);
+        const REAL h00 = j00*j00 + j10*j10;
+        const REAL h11 = j01*j01 + j11*j11;
+        const REAL h01 = j00*j01 + j10*j11;
+        const REAL half_h = (REAL)0.5 * (h00 + h11);
+        const REAL rad_h = sqrt(max((REAL)0.25 * (h00 - h11) * (h00 - h11) + h01 * h01, (REAL)0));
+        const REAL horiz = sqrt(max(half_h + rad_h, (REAL)0));
+        const REAL spec = sl_sym3_top<REAL>(h00 + j20*j20,
+                                            j00*j01 + j10*j11 + j20*j21,
+                                            j00*j02 + j10*j12 + j20*j22,
+                                            h11 + j21*j21,
+                                            j01*j02 + j11*j12 + j21*j22,
+                                            j02*j02 + j12*j12 + j22*j22);
+        const REAL e0 = j02 * lref, e1 = j12 * lref;
+        const REAL emag = sqrt(e0*e0 + e1*e1);
+        const REAL dmag = sqrt(dsdx*dsdx + dsdy*dsdy);
+        const REAL gmean = sqrt(emag * dmag);
+        const REAL se = emag > (REAL)0 ? gmean / emag : (REAL)0;
+        const REAL sd = dmag > (REAL)0 ? gmean / dmag : (REAL)0;
+        const REAL c02 = e0 * se, c12 = e1 * se;
+        const REAL c20 = dsdx * sd, c21 = dsdy * sd;
+        const REAL bal = sl_sym3_top<REAL>(h00 + c20*c20,
+                                           j00*j01 + j10*j11 + c20*c21,
+                                           j00*c02 + j10*c12 + c20*j22,
+                                           h11 + c21*c21,
+                                           j01*c02 + j11*c12 + c21*j22,
+                                           c02*c02 + c12*c12 + j22*j22);
+        const REAL vm = fabs(dsdk);
+        if (spec > loc_sm) loc_sm = spec;
+        if (frob > loc_fm) loc_fm = frob;
+        if (horiz > loc_hm) loc_hm = horiz;
+        if (vm > loc_vm) loc_vm = vm;
+        if (bal > loc_bm) loc_bm = bal;
+
+        const REAL d_dep = eval_det(dvxdx, dvydx, dvzdx, dsdx, dvxdy, dvydy, dvzdy, dsdy,
+                                    dvxdk, dvydk, dvzdk, dsdk, exx, exy, eyx, eyy, eyz, +half_dt);
+        if (d_dep < loc_dmin) { loc_dmin = d_dep; loc_darg = idx; }
+
+        REAL d_arr;
+        if (!has_ext) {
+            d_arr = eval_det(dvxdx, dvydx, dvzdx, dsdx, dvxdy, dvydy, dvzdy, dsdy,
+                             dvxdk, dvydk, dvzdk, dsdk, exx, exy, eyx, eyy, eyz, -half_dt);
+        } else {
+            eval_derivs(evx, evy, evz, esr, k, j, i, inv_x, c0, c1, c2,
+                        dvxdx, dvydx, dvzdx, dsdx, dvxdy, dvydy, dvzdy, dsdy, dvxdk, dvydk, dvzdk, dsdk);
+            d_arr = eval_det(dvxdx, dvydx, dvzdx, dsdx, dvxdy, dvydy, dvzdy, dsdy,
+                             dvxdk, dvydk, dvzdk, dsdk, exx, exy, eyx, eyy, eyz, -half_dt);
+        }
+        if (d_arr < loc_amin) { loc_amin = d_arr; loc_aarg = idx; }
+    }
+
+    __shared__ REAL s_m[5][256];
+    __shared__ REAL s_dm[256], s_am[256];
+    __shared__ int  s_da[256], s_aa[256];
+    s_m[0][tid] = loc_sm; s_m[1][tid] = loc_fm; s_m[2][tid] = loc_hm;
+    s_m[3][tid] = loc_vm; s_m[4][tid] = loc_bm;
+    s_dm[tid] = loc_dmin; s_da[tid] = loc_darg;
+    s_am[tid] = loc_amin; s_aa[tid] = loc_aarg;
+    __syncthreads();
+
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) {
+            for (int r = 0; r < 5; ++r)
+                if (s_m[r][tid + off] > s_m[r][tid]) s_m[r][tid] = s_m[r][tid + off];
+            if (s_dm[tid + off] < s_dm[tid]) { s_dm[tid] = s_dm[tid + off]; s_da[tid] = s_da[tid + off]; }
+            if (s_am[tid + off] < s_am[tid]) { s_am[tid] = s_am[tid + off]; s_aa[tid] = s_aa[tid + off]; }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        const int b = blockIdx.x;
+        for (int r = 0; r < 5; ++r) out_max5[r * gridDim.x + b] = s_m[r][0];
+        out_min_dep[b] = s_dm[0]; out_arg_dep[b] = s_da[0];
+        out_min_arr[b] = s_am[0]; out_arg_arr[b] = s_aa[0];
+    }
+}
+""".replace("REAL", T)
+    ker = xp.RawKernel(src, "arwen_lipschitz_fused", options=("-std=c++17",))
+    _TURBO_LIPSCHITZ_CACHE[key] = ker
+    return ker
+
+
 def lipschitz(
     wind: CartesianWind,
     tables: SphericalGridTables,
@@ -1262,6 +1530,11 @@ def lipschitz(
     inv_x = 1.0 / (radius * xp.maximum(cph, dtype.type(1e-12)))
     inv_y = dtype.type(1.0 / radius)
 
+    if (window is None and hasattr(xp, "RawKernel")
+            and _turbo_enabled("lipschitz")):
+        return _lipschitz_turbo(
+            wind, extrapolated, tables, dt_s, lref=lref, lat_ext=lat_ext,
+            sph=sph, cph=cph, sla=sla, cla=cla, dtype=dtype)
     if fused_norms and not hasattr(xp, "ElementwiseKernel"):
         fused_norms = False
     half = 0.5 * float(dt_s)
@@ -1417,6 +1690,69 @@ def lipschitz(
         fold_determinant_departure=departure,
         fold_where_arrival=where["arrival"][1],
         fold_where_departure=where["departure"][1],
+    )
+
+
+def _lipschitz_turbo(wind, extrapolated, tables, dt_s, *, lref, lat_ext,
+                     sph, cph, sla, cla, dtype):
+    """:func:`lipschitz` in one kernel (EXPERIMENTAL,
+    ``ARWEN_GLOBAL_TURBO_LIPSCHITZ``): the same readings, the fold
+    determinants capped at 1 and placed only below 2 as the default reports
+    them."""
+    xp = tables.xp
+    nlev, nlat, nlon = (int(s) for s in wind.shape)
+    radius = float(tables.radius_m)
+    kernel = _turbo_lipschitz_kernel(xp, dtype.name)
+    blocks = 512
+    out_max5 = xp.empty((5, blocks), dtype=dtype)
+    out_min_dep = xp.empty((blocks,), dtype=dtype)
+    out_arg_dep = xp.empty((blocks,), dtype=xp.int32)
+    out_min_arr = xp.empty((blocks,), dtype=dtype)
+    out_arg_arr = xp.empty((blocks,), dtype=xp.int32)
+    own = [xp.ascontiguousarray(a, dtype=dtype) for a in wind.arrays()]
+    has_ext = extrapolated is not None
+    ext = ([xp.ascontiguousarray(a, dtype=dtype) for a in extrapolated.arrays()]
+           if has_ext else own)
+    kernel((blocks,), (256,), (
+        *own, *ext, xp.ascontiguousarray(lat_ext, dtype=dtype),
+        xp.ascontiguousarray(sph.reshape(-1), dtype=dtype),
+        xp.ascontiguousarray(cph.reshape(-1), dtype=dtype),
+        xp.ascontiguousarray(sla.reshape(-1), dtype=dtype),
+        xp.ascontiguousarray(cla.reshape(-1), dtype=dtype),
+        out_max5, out_min_dep, out_arg_dep, out_min_arr, out_arg_arr,
+        np.int32(nlev), np.int32(nlat), np.int32(nlon),
+        dtype.type(1.0 / (2.0 * tables.dlam)), dtype.type(1.0 / radius),
+        dtype.type(lref), dtype.type(0.5 * float(dt_s)), np.int32(1 if has_ext else 0),
+    ))
+    maxima = out_max5.max(axis=1).get()
+    min_dep, arg_dep = out_min_dep.get(), out_arg_dep.get()
+    min_arr, arg_arr = out_min_arr.get(), out_arg_arr.get()
+    sm, fm, hm, vm, bm = (max(0.0, float(maxima[r])) for r in range(5))
+
+    def located(minima, args):
+        index = int(np.argmin(minima))
+        value = float(minima[index])
+        if not value < 2.0:
+            return min(1.0, value), ""
+        flat = int(args[index])
+        kk, jj, ii = flat // (nlat * nlon), (flat // nlon) % nlat, flat % nlon
+        lat_d = float(np.degrees(tables.lat_ext_host[jj + 2]))
+        lon_d = float(np.degrees(ii * tables.dlam))
+        return min(1.0, value), f"level {kk}, lat {lat_d:.2f}, lon {lon_d:.2f}"
+
+    departure, where_departure = located(min_dep, arg_dep)
+    arrival, where_arrival = located(min_arr, arg_arr)
+    dt = float(dt_s)
+    gated = max(hm, vm, bm)
+    return LipschitzDiagnostics(
+        dt_s=dt, reference_length_m=lref,
+        lipschitz=dt * gated, lipschitz_frobenius=dt * fm,
+        lipschitz_horizontal=dt * hm,
+        jacobian_spectral_s=sm, jacobian_frobenius_s=fm, jacobian_horizontal_s=hm,
+        lipschitz_vertical=dt * vm, jacobian_vertical_s=vm,
+        lipschitz_mixed=dt * sm, lipschitz_balanced=dt * bm, jacobian_balanced_s=bm,
+        fold_determinant_arrival=arrival, fold_determinant_departure=departure,
+        fold_where_arrival=where_arrival, fold_where_departure=where_departure,
     )
 
 

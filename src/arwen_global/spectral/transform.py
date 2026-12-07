@@ -9,6 +9,7 @@ import math
 
 import numpy as np
 
+from ..turbo import enabled as _turbo_enabled
 from .backend import Backend, get_backend
 from .fft_plans import kept as kept_fft_plan
 from .grid import GaussianGrid
@@ -166,6 +167,7 @@ class BandedLegendreTable:
         self.blocks: list[tuple[int, int, object]] = []
         self._scratch = None
         self._retained = None
+        self._resident_dense: dict[bool, object] = {}
 
     def append(self, m0: int, m1: int, block) -> None:
         expected = (
@@ -266,6 +268,42 @@ class BandedLegendreTable:
     def dense(self):
         """The whole dense table, assembled in host numpy.  Tests only."""
         return _assemble_dense(self)
+
+    def dense_resident(self, *, transposed: bool = False):
+        """The whole dense table on the table's device, assembled once and
+        held: ``(T+1, nlat, T+1)`` for ``'jn'``, ``(T+1, T+1, nlat)`` for
+        ``'nj'``, or that with its last two axes swapped (C-contiguous) when
+        ``transposed``.
+
+        EXPERIMENTAL: only the ``ARWEN_GLOBAL_TURBO_SPECTRAL`` contraction
+        reads it (arwen_global.turbo).  Each layout is assembled on the host
+        and held on the card only once it is read, ``(T+1)**2 x nlat``
+        elements per layout held (:meth:`dense_elements`; 0.1 GB at T255
+        float32, 6.4 GB at T1023); the run door prices the layouts the
+        transform can read (sizing.turbo_spectral_dense_bytes).
+        """
+        key = bool(transposed)
+        held = self._resident_dense.get(key)
+        if held is None:
+            dense = _assemble_dense(self)
+            if key:
+                dense = np.ascontiguousarray(dense.transpose(0, 2, 1))
+            held = self.xp.asarray(dense, dtype=self.dtype)
+            del dense
+            self._resident_dense[key] = held
+        return held
+
+    @property
+    def orders_held(self) -> int:
+        """How many orders the table holds (all ``T+1`` unless the
+        transform is split over cards by order)."""
+        return sum(int(m1) - int(m0) for m0, m1, _block in self.blocks)
+
+    @staticmethod
+    def dense_elements(truncation: int, nlat: int) -> int:
+        """Elements of one dense layout of a table: ``(T+1)**2 x nlat``."""
+        t1 = int(truncation) + 1
+        return t1 * t1 * int(nlat)
 
 
 def scratch_shape(layout: str, band: int, truncation: int, nlat: int) -> tuple[int, int, int]:
@@ -1283,6 +1321,37 @@ class SphericalHarmonicTransform:
         n_count = table.output_size(transposed=transposed)
         stacked = xp.moveaxis(values, -1, 0).reshape(m_count, -1, k)
         device = self.backend.name == "cupy"
+        if (device and isinstance(table, BandedLegendreTable)
+                and _turbo_enabled("spectral")):
+            # EXPERIMENTAL (ARWEN_GLOBAL_TURBO_SPECTRAL, arwen_global.turbo):
+            # one GEMM per order over the real and imaginary parts stacked
+            # in one operand, against the whole dense table held resident.
+            # The operands hold the same values; the GEMM's shape is not the
+            # default's (2B rows and every order in one strided batch, where
+            # the default runs B rows per part in bands of 32 orders), and
+            # cuBLAS picks its kernel by shape (see BandedLegendreTable), so
+            # the contraction's bits move.
+            from .fused import join_transposed_ri, split_transposed_ri
+            from ..turbo import TurboRefused
+
+            if table.orders_held != table.truncation + 1:
+                raise TurboRefused(
+                    "ARWEN_GLOBAL_TURBO_SPECTRAL contracts against whole "
+                    f"dense tables, and this transform holds {table.orders_held} "
+                    f"of the {table.truncation + 1} orders (split over cards "
+                    "by order); unset it for a run split that way")
+            del stacked
+            if not values.flags.c_contiguous:
+                values = xp.ascontiguousarray(values)
+            dense = table.dense_resident(transposed=transposed)
+            operand = split_transposed_ri(xp, values, self.backend.float_dtype)
+            del values
+            product = xp.matmul(operand, dense)
+            del operand
+            out = join_transposed_ri(
+                xp, product, self.backend.complex_dtype, realify=realify)
+            del product
+            return out.reshape(*lead, n_count, m_count)
         if device and values.flags.c_contiguous:
             # One tiled pass over the complex operand writes both GEMM
             # operands with coalesced reads and writes

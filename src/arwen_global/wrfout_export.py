@@ -41,7 +41,7 @@ from .physics.surface_diagnostics import (
 from .pins import pins_hash
 from .receipt import write_receipt
 from .runner import (
-    adopt_checkpoint_clock, build_model_and_cold_state, build_transform,
+    adopt_checkpoint_clock, build_transform, model_for_checkpoints,
 )
 from .statics import SURFACE_STATICS_METADATA_KEY, water_columns
 
@@ -1392,8 +1392,11 @@ def export_wrfout(
 
     render_kernels.library()
     transform = build_transform(cfg)
-    model, _cold = build_model_and_cold_state(
-        cfg, transform, scratch_destination=Path(outdir))
+    # The run's own record of its terrain and clock when the checkpoints sit
+    # in the run directory that wrote them (no analysis decode, no physics);
+    # the forecast's model rebuilt from the config otherwise.
+    model = model_for_checkpoints(
+        cfg, transform, checkpoints, scratch_destination=Path(outdir))
     tape_grid = TapeGrid(cfg, model, transform, nlat=nlat, nlon=nlon,
                          start_date=start_date, bbox=bbox,
                          world_statement=world_statement)

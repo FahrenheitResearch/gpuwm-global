@@ -42,6 +42,9 @@ from .bands import (
     PlaneAccumulator,
     associative_over as _associative_over,
 )
+from . import batched_reductions as _batched_reductions
+from . import positivity_cuda as _positivity_cuda
+from .turbo import enabled as _turbo_enabled
 from .imex import DEFAULT_INTEGRATOR, IMEX_TABLEAUX, IMPLICIT_NEUTRAL_LIMIT, imex_step
 from .physics.exchange import PhysicsExchange
 from .profile import profiler_of
@@ -2422,6 +2425,8 @@ class MoistHybridModel:
         accumulators.
         """
         xp = self.transform.backend.xp
+        if _positivity_cuda.applies(xp, q) and _turbo_enabled("positivity"):
+            return self._fill_column_holes_band_turbo(q, dp, accumulators, rows)
         weighted = q * dp
         negative = xp.sum(xp.minimum(weighted, 0.0), axis=0)
         positive_before = xp.sum(xp.maximum(weighted, 0.0), axis=0)
@@ -2466,6 +2471,44 @@ class MoistHybridModel:
             0.0,
         ))
         return filled
+
+    def _fill_column_holes_band_turbo(self, q, dp, accumulators, rows: slice):
+        """:meth:`_fill_column_holes_band` in one kernel per band
+        (EXPERIMENTAL, ``ARWEN_GLOBAL_TURBO_POSITIVITY``; positivity_cuda).
+
+        The same borrow, fill and readings column by column; the level
+        ledger is the default's expressions on the kernel's filled field.
+        """
+        xp = self.transform.backend.xp
+        filled, negative, unfillable, neighbour, rescale = (
+            _positivity_cuda.fill_column_holes(xp, q, dp))
+        change = filled * dp - q * dp
+        accumulators["levels"].add_band(rows, xp.stack([
+            xp.mean(xp.maximum(change, 0.0), axis=-1),
+            xp.mean(xp.maximum(-change, 0.0), axis=-1),
+        ]))
+        del change
+        accumulators["created"].add_band(rows, negative)
+        accumulators["unfillable"].add_band(rows, unfillable)
+        accumulators["neighbour"].add_band(rows, neighbour)
+        accumulators["rescale"].add_band(rescale)
+        return filled
+
+    def _level_water_mass_band(self, filled, condensates, dp):
+        """The band's ``(2, nlev, rows)`` vapour and condensate level
+        masses: :meth:`_level_water_mass_rows` of the stacked pair, or under
+        ``ARWEN_GLOBAL_TURBO_POSITIVITY`` one kernel (positivity_cuda)."""
+        xp = self.transform.backend.xp
+        if (_positivity_cuda.applies(xp, filled)
+                and len(condensates) == 5
+                and _turbo_enabled("positivity")):
+            return _positivity_cuda.level_water_mass_rows(
+                xp, filled, condensates, dp)
+        condensate = sum(condensates)
+        band_rows = self._level_water_mass_rows(
+            xp.stack([filled, condensate]), dp)
+        del condensate
+        return band_rows
 
     def _fill_column_holes_readings(self, accumulators):
         """``(created_kg_m2, max_column_fraction, unfillable_kg_m2)``.
@@ -2746,24 +2789,39 @@ class MoistHybridModel:
             return out, largest
         # Minimum and maximum are exactly associative in floating point, so
         # a band folds into them in any order and the answer is the whole
-        # grid's either way.
-        minima = host(xp.stack([
-            _associative_over(
-                xp, "min", tracers[name], name=f"floor_{name}",
-                exchange=self.pipeline.exchange,
-            )
-            for name in names
-        ]))
-        for name, minimum in zip(names, minima):
+        # grid's either way.  On one card the ten tracers are read in ONE
+        # launch for both extrema (batched_reductions.batch_minmax: the same
+        # numbers, a NaN-holding tracer's NaN included), and the maximum a
+        # negative minimum's check needs is no second pass and no second
+        # host read.
+        values = [tracers[name] for name in names]
+        if self.pipeline.exchange is None and _batched_reductions.applies(xp, values):
+            low, high = _batched_reductions.batch_minmax(xp, values)
+            both = host(xp.concatenate([low, high]))
+            minima, maxima = both[:len(names)], both[len(names):]
+        else:
+            minima = host(xp.stack([
+                _associative_over(
+                    xp, "min", tracers[name], name=f"floor_{name}",
+                    exchange=self.pipeline.exchange,
+                )
+                for name in names
+            ]))
+            maxima = None
+        del values
+        for index, (name, minimum) in enumerate(zip(names, minima)):
             value = tracers[name]
             minimum = float(minimum)
             if minimum < 0.0:
-                maximum = float(host(
-                    _associative_over(
-                        xp, "max", value, name=f"floor_{name}_max",
-                        exchange=self.pipeline.exchange,
-                    )
-                ))
+                if maxima is not None:
+                    maximum = float(maxima[index])
+                else:
+                    maximum = float(host(
+                        _associative_over(
+                            xp, "max", value, name=f"floor_{name}_max",
+                            exchange=self.pipeline.exchange,
+                        )
+                    ))
                 _refuse(name, minimum, maximum)
                 largest = max(largest, -minimum)
                 value = xp.maximum(value, 0.0)
@@ -2824,6 +2882,12 @@ class MoistHybridModel:
         waist = self.transform.open_waist(
             (self.nlev,), bands=self.pipeline.bands
         )
+        # EXPERIMENTAL (ARWEN_GLOBAL_TURBO_POSITIVITY): on one band the
+        # filled vapour is held instead of fed to the waist, so a step whose
+        # vapour had no negative value keeps its spectral vapour as it was
+        # (below) and skips the analysis of the filled field.
+        hold_filled = len(self.pipeline) == 1 and _turbo_enabled("positivity")
+        held_filled = None
         for rows in self.pipeline.local_slices():
             g, _stack, _names = self.grid_band(sources, rows)
             qv = g["qv"]
@@ -2831,13 +2895,11 @@ class MoistHybridModel:
             minimum.add_band(qv)
             filled = self._fill_column_holes_band(qv, dp, holes, rows)
             del qv
-            condensate = sum(
-                band_view(xp, tracers[name], rows) for name in CONDENSATE_SPECIES
+            band_rows = self._level_water_mass_band(
+                filled,
+                [band_view(xp, tracers[name], rows) for name in CONDENSATE_SPECIES],
+                dp,
             )
-            band_rows = self._level_water_mass_rows(
-                xp.stack([filled, condensate]), dp
-            )
-            del condensate
             if water_rows is None:
                 water_rows = LatitudeAccumulator(
                     xp, (*band_rows.shape[:-1], self.transform.grid.nlat),
@@ -2845,7 +2907,10 @@ class MoistHybridModel:
                 )
             water_rows.add_band(rows, band_rows)
             del band_rows
-            waist.fill_band(rows.start, rows.stop, filled)
+            if hold_filled:
+                held_filled = filled
+            else:
+                waist.fill_band(rows.start, rows.stop, filled)
             del filled, g, dp
         del sources
         # The vapour minimum, the filler's readings and ledger and the
@@ -2864,10 +2929,17 @@ class MoistHybridModel:
         # nonnegative added |global min| to every level each step and
         # drained the surface reservoir in ~100 steps on the first
         # real-data T63 run.
-        analyzed = self.transform.project(
-            self.transform.contract_waist(waist.close())
-        )
-        del waist
+        if hold_filled and vapour_minimum >= 0.0:
+            # No vapour was negative, so the fill changed no value: the
+            # spectral vapour is kept instead of its own round trip.
+            analyzed = bundle.atmosphere.qv
+        elif hold_filled:
+            analyzed = self.transform.project(self.transform.forward(held_filled))
+        else:
+            analyzed = self.transform.project(
+                self.transform.contract_waist(waist.close())
+            )
+        del waist, held_filled
         fields = list(bundle.atmosphere.fields())
         fields[4] = analyzed
         atmosphere = bundle.atmosphere.with_fields(fields).with_grid_tracers(
@@ -3169,9 +3241,15 @@ class MoistHybridModel:
             block = self._pressure_band(sources.pressure, rows)
             top.add_band(rows, xp.asarray(block["p_half"][0], dtype=xp.float32))
             del block
-        model_top_pa = float(np.asarray(
-            self.transform.backend.to_numpy(top.plane), dtype=np.float32
-        ).mean())
+        if (self.transform.backend.name == "cupy"
+                and _turbo_enabled("positivity")):
+            # EXPERIMENTAL (ARWEN_GLOBAL_TURBO_POSITIVITY): the plane's mean
+            # on the card, in CuPy's summation order, not copied to the host.
+            model_top_pa = float(xp.mean(top.plane))
+        else:
+            model_top_pa = float(np.asarray(
+                self.transform.backend.to_numpy(top.plane), dtype=np.float32
+            ).mean())
         del top
         return _PhysicsSources(
             sources=sources, div_mass=div_mass, grad_lnps=grad_lnps,
@@ -3216,11 +3294,8 @@ class MoistHybridModel:
         raw_qv = stack[self._stack_row_index(names, ("qv",))][0]
         filled = self._fill_column_holes_band(raw_qv, g["dp"], ps.holes, rows)
         del raw_qv
-        condensate = sum(tracers[name] for name in CONDENSATE_SPECIES)
-        band_rows = self._level_water_mass_rows(
-            xp.stack([filled, condensate]), g["dp"]
-        )
-        del condensate
+        band_rows = self._level_water_mass_band(
+            filled, [tracers[name] for name in CONDENSATE_SPECIES], g["dp"])
         if ps.water_rows is None:
             ps.water_rows = LatitudeAccumulator(
                 xp, (*band_rows.shape[:-1], nlat), band_rows.dtype,
@@ -3318,8 +3393,17 @@ class MoistHybridModel:
         xp = self.transform.backend.xp
         host = self.transform.backend.to_numpy
         names = list(tracers)
-        band_minima = [xp.min(tracers[name]) for name in names]
-        band_maxima = [xp.max(tracers[name]) for name in names]
+        values = [tracers[name] for name in names]
+        if _batched_reductions.applies(xp, values):
+            # One launch for every tracer's band extrema (the same numbers
+            # as the per-tracer reductions; batched_reductions).
+            low, high = _batched_reductions.batch_minmax(xp, values)
+            band_minima = [low[index] for index in range(len(names))]
+            band_maxima = [high[index] for index in range(len(names))]
+        else:
+            band_minima = [xp.min(tracers[name]) for name in names]
+            band_maxima = [xp.max(tracers[name]) for name in names]
+        del values
         for name, low, high in zip(names, band_minima, band_maxima):
             minima[name].add_band(low)
             maxima[name].add_band(high)
@@ -3576,6 +3660,13 @@ class MoistHybridModel:
             del block
         if not bool(self.transform.backend.to_numpy(inside.total())):
             return bundle, {"physics_mode": "none"}
+        top_levels = self._sponge_levels()
+        if (len(self.pipeline) == 1 and 0 < top_levels < self.nlev
+                and (self.sponge_mean_drag_base_pa <= 0.0
+                     or self.sponge_mean_drag_base_pa <= self.sponge_base_pa)
+                and _turbo_enabled("sponge")):
+            return self._sponge_top_levels_pass(
+                bundle, pressure, top_levels, dt_s), {"physics_mode": "none"}
         sources = self.grid_sources(
             bundle.atmosphere, only=("p_half", "p_full", "u", "v")
         )
@@ -3616,6 +3707,51 @@ class MoistHybridModel:
         return ArwenGlobalState(
             atmosphere, bundle.surface.copy(), bundle.physics_state.copy()
         ), {"physics_mode": "none"}
+
+    def _sponge_top_levels_pass(self, bundle: ArwenGlobalState, pressure,
+                                top_levels: int, dt_s: float):
+        """:meth:`_sponge_only_physics_pass` on the top ``top_levels`` levels
+        only (EXPERIMENTAL, ``ARWEN_GLOBAL_TURBO_SPONGE``; one band).
+
+        :meth:`_sponge_levels` is a static superset of the levels the
+        absorber can touch (and of its heating), and the mean drag is taken
+        here only when its base is at or above the absorber's, so every
+        level below is a level the default pass synthesizes and analyzes
+        unchanged.  This pass leaves those levels' spectral vorticity and
+        divergence as they were instead of handing back their round trip,
+        which is the whole difference from the default (rounding level),
+        and transforms ``top_levels`` levels where the default transforms
+        all of them.
+        """
+        atmosphere = bundle.atmosphere
+        top = slice(0, top_levels)
+        block = self._pressure_band(pressure, self.whole_rows)
+        p_full = block["p_full"][top]
+        p_half = block["p_half"][:top_levels + 1]
+        del block
+        u, v = self.vector.wind_from_vordiv(
+            atmosphere.vorticity[top], atmosphere.divergence[top])
+        sponged_u, sponged_v = self._top_sponge(u, v, p_full, p_half, float(dt_s))
+        heat = self._sponge_heating(u, v, sponged_u, sponged_v, p_full)
+        del u, v
+        zeta_top, divergence_top = self.vector.vordiv_from_wind(sponged_u, sponged_v)
+        del sponged_u, sponged_v
+        fields = list(atmosphere.fields())
+        zeta = fields[0].copy()
+        divergence = fields[1].copy()
+        zeta[top] = zeta_top
+        divergence[top] = divergence_top
+        fields[0] = zeta
+        fields[1] = divergence
+        if heat is not None:
+            theta = fields[2].copy()
+            levels = int(heat.shape[0])
+            theta[:levels] += self.transform.forward(heat).astype(
+                theta.dtype, copy=False)
+            fields[2] = theta
+        return ArwenGlobalState(
+            atmosphere.with_fields(fields), bundle.surface.copy(),
+            bundle.physics_state.copy())
 
     def _gather_band_records(self, records: list[dict]) -> list[dict]:
         """Every band's record of one physics call, in band order.

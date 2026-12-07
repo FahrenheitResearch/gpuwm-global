@@ -113,7 +113,22 @@ class WholeModelGradientRefused(S.Unsupported):
     """The whole-model gradient door, refused by name (:data:`WHOLE_MODEL_GRADIENT_REFUSED`)."""
 
 
+class TurboRefusedForDerivatives(S.Unsupported):
+    """An adjoint door asked for under an experimental fast part (arwen_global.turbo), refused by name."""
+
+
+def _refuse_turbo(door: str) -> None:
+    """Refuse ``door`` when an experimental fast part is asked for: the parts change the forward step and the
+    derivatives are of the default one, so the gradient (and a gradient check of it) would not be the run's."""
+    from ..turbo import derivative_refusal
+
+    reason = derivative_refusal(door)
+    if reason is not None:
+        raise TurboRefusedForDerivatives(reason)
+
+
 def _needs_core():
+    _refuse_turbo("the adjoint")
     try:
         from gpuwm.ad import gates  # noqa: F401
     except ImportError as exc:  # pragma: no cover - depends on the installed engine
@@ -135,6 +150,7 @@ class Adjoint:
     """
 
     def __init__(self, model, cfg=None, *, allow_frozen: bool = False, regularisation=None):
+        _refuse_turbo("the adjoint")
         if cfg is not None:
             S.check_supported(cfg)
         _check_transcriptions()

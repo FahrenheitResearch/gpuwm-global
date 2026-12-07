@@ -10,6 +10,7 @@ from ..constants import NUMBER_MOMENTS, WATER_SPECIES
 from ..spill import spilled
 from .builtin_adapters import ensure_builtin_global_physics_adapters
 from .exchange import PhysicsExchange, PhysicsResult
+from ..turbo import enabled as _turbo_enabled
 
 
 # Negativity admitted at the boundary, as a fraction of the field's own scale.
@@ -251,6 +252,26 @@ class NativeArwenPhysicsBridge:
     consume_input_namespace = False
 
     def step(self, exchange: PhysicsExchange) -> PhysicsResult:
+        # EXPERIMENTAL (ARWEN_GLOBAL_TURBO_SKIP_CHECKS, arwen_global.turbo):
+        # the call's self-checks are skipped -- the exchange's validation,
+        # the caller-mutation fingerprints (two passes over every prognostic,
+        # surface and namespace array) and the result's shape and value
+        # checks.  The forecast is the same; what is lost is the refusal of
+        # an adapter that writes into the caller's state or hands back a bad
+        # value (the native suite still refuses non-finite and negative
+        # prognostics itself, in _validate_result).
+        if _turbo_enabled("skip_checks"):
+            consume = bool(self.consume_input_namespace)
+            self.adapter.consume_input_namespace = consume
+            try:
+                result = self.adapter.step(exchange)
+            finally:
+                self.adapter.consume_input_namespace = False
+            if not isinstance(result, PhysicsResult):
+                raise TypeError(
+                    f"native adapter {self.adapter_name!r} must return PhysicsResult"
+                )
+            return result
         exchange.validate()
         consume = bool(self.consume_input_namespace)
         before = self._caller_fingerprints(exchange, namespace=not consume)

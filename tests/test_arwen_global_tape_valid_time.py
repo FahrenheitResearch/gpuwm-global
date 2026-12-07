@@ -57,13 +57,27 @@ def test_the_tapes_take_their_valid_time_from_the_run(dated_run, tmp_path):
 
 def test_a_checkpoint_from_another_start_is_not_exported(dated_run, analysis_at, tmp_path):
     """The same config pointed at a later cycle cannot stamp a checkpoint
-    the earlier analysis started: every valid time would be off by the gap."""
+    the earlier analysis started: every valid time would be off by the gap.
+
+    Since 0.5.2 a finished run's tapes take the model's terrain and clock
+    from the render context the run left beside its checkpoints, so the
+    analysis now on disk is not read and the tapes carry the run's own
+    start.  Without that context the model is rebuilt from the config's
+    analysis, and a later cycle there is still refused by name."""
+    pytest.importorskip("netCDF4")
     from arwen_global.clock import ClockMismatchError
-    from arwen_global.wrfout_export import export_wrfout
+    from arwen_global.runner import RENDER_CONTEXT_NAME
+    from arwen_global.wrfout_export import EXPORT_RECEIPT_NAME, export_wrfout
 
     cfg, outdir = dated_run
     checkpoints = sorted(outdir.glob("arwen_global_step*.npz"))
     analysis_at(datetime(2026, 8, 31, 0))
+    written = export_wrfout(cfg, checkpoints[:1], tmp_path / "own", nlat=8, nlon=16)
+    assert len(written) == 1 and "2026-08-30" in written[0].name
+    receipt = json.loads((tmp_path / "own" / EXPORT_RECEIPT_NAME).read_text(encoding="utf-8"))
+    assert receipt["start_date"] == "2026-08-30_18:00:00"
+
+    (outdir / RENDER_CONTEXT_NAME).unlink()
     with pytest.raises(ClockMismatchError, match="integrated from 2026-08-30T18:00:00Z"):
         export_wrfout(cfg, checkpoints[:1], tmp_path / "other", nlat=8, nlon=16)
 

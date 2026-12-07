@@ -39,12 +39,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, asdict
 import math
-import os
 import threading
 
 import numpy as np
 
 from .column import thomas
+from .fast_switches import fast_cuda_on, mixed_prec_on, refuse_under_strict
 from .grid import CP0, GRAVITY, RHO0
 from .tripolar import (
     nj2_t,
@@ -225,6 +225,14 @@ void mevp_stress_step(
 
     // Strain rates e11, e22 at T(j, i)
     if (wet[idx]) {
+        double Pi = P[idx];
+        // no ice strength (P == 0): zeta = eta = Pr = 0, so the update below is the stresses' relaxation
+        // alone; it is taken without the strain rates, the same arithmetic as the full update (a zero of
+        // either sign comes out +0 there, as it does here)
+        if (Pi == 0.0) {
+            s1[idx] = (s1[idx] != 0.0) ? (s1[idx] - inv_alpha * s1[idx]) : 0.0;
+            s2[idx] = (s2[idx] != 0.0) ? (s2[idx] - inv_alpha * s2[idx]) : 0.0;
+        } else {
         double e11 = (u[idx] - u[j * nx + im]) / dxt[idx];
         double v_s = (j > 0) ? v[(j - 1) * nx + i] : 0.0;
         double e22 = (v[idx] - v_s) / dyt[idx];
@@ -261,13 +269,13 @@ void mevp_stress_step(
         }
         double e12_sq = 0.25 * e12_sq_sum;
         double delta = sqrt(div * div + inv_e2 * (shear_t * shear_t + 4.0 * e12_sq) + delta_min2);
-        double Pi = P[idx];
         double zeta = Pi / (2.0 * delta);
         double eta = zeta * inv_e2;
         double Pr = Pi * delta / (delta + delta_min);
 
         s1[idx] += inv_alpha * (2.0 * zeta * div - Pr - s1[idx]);
         s2[idx] += inv_alpha * (2.0 * eta * shear_t - s2[idx]);
+        }
     } else {
         s1[idx] = 0.0;
         s2[idx] = 0.0;
@@ -275,17 +283,9 @@ void mevp_stress_step(
 
     // Shear stress s12 at q(j, i)
     if (qmask[idx]) {
-        double u_n;
-        if (j < ny - 1) {
-            u_n = u[(j + 1) * nx + i];
-        } else if (tripolar) {
-            int ipart = (nx - 2 - i + nx) % nx;
-            u_n = -u[(ny - 1) * nx + ipart];
-        } else {
-            u_n = 0.0;
-        }
-        double e12 = 0.5 * ((u_n - u[idx]) / dyq[idx] + (v[j * nx + ip] - v[idx]) / dxq[idx]);
-        // Average P and delta from surrounding 4 T-cells (here P_q from wet neighbors)
+        // no ice strength at the corner (P == 0 in its wet T-cells): eta_q = 0, so the update below is the
+        // stress's relaxation alone; it is taken without the strain rate, the same arithmetic as the full
+        // update (2 eta_q e12 = 0 for any finite e12)
         double P_sum = 0.0;
         int cnt = 0;
         int jn = (j < ny - 1) ? (j + 1) : (ny - 1);
@@ -299,11 +299,24 @@ void mevp_stress_step(
                 cnt += 1;
             }
         }
-        double Pq = (cnt > 0) ? (P_sum / cnt) : 0.0;
-        // Approximate delta at q from local e12 + average div/shear
-        double delta_q = sqrt(inv_e2 * 4.0 * e12 * e12 + delta_min2);
-        double eta_q = (Pq / (2.0 * delta_q)) * inv_e2;
-        s12[idx] += inv_alpha * (2.0 * eta_q * e12 - s12[idx]);
+        if (P_sum == 0.0) {
+            s12[idx] = (s12[idx] != 0.0) ? (s12[idx] - inv_alpha * s12[idx]) : 0.0;
+        } else {
+            double u_n;
+            if (j < ny - 1) {
+                u_n = u[(j + 1) * nx + i];
+            } else if (tripolar) {
+                int ipart = (nx - 2 - i + nx) % nx;
+                u_n = -u[(ny - 1) * nx + ipart];
+            } else {
+                u_n = 0.0;
+            }
+            double e12 = 0.5 * ((u_n - u[idx]) / dyq[idx] + (v[j * nx + ip] - v[idx]) / dxq[idx]);
+            double Pq = (cnt > 0) ? (P_sum / cnt) : 0.0;
+            double delta_q = sqrt(inv_e2 * 4.0 * e12 * e12 + delta_min2);
+            double eta_q = (Pq / (2.0 * delta_q)) * inv_e2;
+            s12[idx] += inv_alpha * (2.0 * eta_q * e12 - s12[idx]);
+        }
     } else {
         s12[idx] = 0.0;
     }
@@ -464,9 +477,18 @@ class SeaIceMEVP:
         self.u_partner = u_fold_indices(self.nx, xp) if self.tripolar else None
         self.sal_layers = xp.asarray(S_ICE_LAYERS[: self.p.nlay], dtype=xp.float64)
         self._kernels = None
-        #: GPUWM_OCEAN_FAST_CUDA=1 (experimental, off by default): the mEVP subcycles of the CUDA path are
-        #: captured once per stream and parameter set and replayed as one CUDA graph; the same kernels in the
-        #: same order on the same inputs, so the same bytes.  ``mevp_graph_used`` counts the replays.
+        self._kernels_f32 = None
+        #: GPUWM_OCEAN_FAST_CUDA (on by default on a tripolar grid, =0 and strict numerics take the earlier
+        #: kernels; fast_switches.py): the mEVP subcycles of
+        #: the CUDA path are captured once per stream and parameter set and replayed as one CUDA graph (the
+        #: same kernels in the same order on the same inputs, so the same bytes; ``mevp_graph_used`` counts
+        #: the replays), and the advection, ridging and rebinning and thermodynamics of the five categories
+        #: run as fused kernels (_fused_step_kernels.py).  With ARWEN_OCEAN_MIXED_PREC=1 as well the replayed
+        #: subcycles are binary32.
+        self.fast_cuda = xp.__name__ == "cupy" and fast_cuda_on(default=self.tripolar)
+        self.mixed_prec = self.fast_cuda and mixed_prec_on()
+        if self.fast_cuda:
+            refuse_under_strict()
         self._mevp_graphs = {}
         self._mevp_graph_lock = threading.Lock()
         self.mevp_graph_used = 0
@@ -480,6 +502,25 @@ class SeaIceMEVP:
             cp.RawKernel(_MEVP_FOLD_V_SRC, "mevp_fold_v_q"),
         )
 
+    def _get_kernels_f32(self, cp):
+        """The three mEVP kernels in binary32 (ARWEN_OCEAN_MIXED_PREC=1), built from the same sources."""
+        if self._kernels_f32 is None:
+            import re as _re
+            def _f32_src(src: str) -> str:
+                out = _re.sub(r'\bdouble\b', 'float', src)
+                out = _re.sub(r'\bsqrt\(', 'sqrtf(', out)
+                out = _re.sub(r'\bfabs\(', 'fabsf(', out)
+                out = _re.sub(r'\bfmax\(', 'fmaxf(', out)
+                out = _re.sub(r'\bfmin\(', 'fminf(', out)
+                out = _re.sub(r'(?<![A-Za-z0-9_])(\d+\.\d*(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)(?![fFlL0-9A-Za-z_])', r'\1f', out)
+                return out
+            self._kernels_f32 = (
+                cp.RawKernel(_f32_src(_MEVP_STRESS_SRC), "mevp_stress_step"),
+                cp.RawKernel(_f32_src(_MEVP_VEL_SRC), "mevp_vel_step"),
+                cp.RawKernel(_f32_src(_MEVP_FOLD_V_SRC), "mevp_fold_v_q"),
+            )
+        return self._kernels_f32
+
     def _mevp_graph_solve(self, cp, static, P, mass_u, mass_v, rhs_u, rhs_v, u_o, v_o, u_n, v_n,
                           s1, s2, s12, consts):
         """The CUDA path's subcycle loop as one captured graph (opt-in).  Returns None, and the caller runs the
@@ -487,24 +528,27 @@ class SeaIceMEVP:
         p = self.p
         ny, nx = self.ny, self.nx
         inv_e2, dmin2, dmin, inv_alpha, rho_cio = consts
+        use_f32 = self.mixed_prec
+        dt_dtype = cp.float32 if use_f32 else cp.float64
+        cast_s = np.float32 if use_f32 else float
         key = (int(cp.cuda.Device().id), int(cp.cuda.get_current_stream().ptr), int(p.n_subcycles),
                float(p.dt), float(p.beta_evp), float(rho_cio), float(p.min_ice_mass), inv_e2, dmin2, dmin,
-               inv_alpha)
+               inv_alpha, use_f32)
         with self._mevp_graph_lock:
             entry = self._mevp_graphs.get(key)
         if entry is None:
             dxt, dyt, dxu, dyu, dxv, dyv, dxq, dyq, fu, fv, wet, um, vm, qmask = static
-            st = {name: cp.ascontiguousarray(a) for name, a in (
+            st = {name: cp.ascontiguousarray(a, dtype=dt_dtype) for name, a in (
                 ("dxt", dxt), ("dyt", dyt), ("dxu", dxu), ("dyu", dyu), ("dxv", dxv), ("dyv", dyv),
                 ("dxq", dxq), ("dyq", dyq), ("fu", fu), ("fv", fv))}
             st.update(wet_u8=cp.ascontiguousarray(wet.astype(cp.uint8)),
                       um_u8=cp.ascontiguousarray(um.astype(cp.uint8)),
                       vm_u8=cp.ascontiguousarray(vm.astype(cp.uint8)),
                       qm_u8=cp.ascontiguousarray(qmask.astype(cp.uint8)))
-            ws = {name: cp.empty((ny, nx), dtype=cp.float64)
+            ws = {name: cp.empty((ny, nx), dtype=dt_dtype)
                   for name in ("P", "mu", "mv", "ru", "rv", "uo", "vo", "u_n", "v_n", "u_a", "v_a", "u_b", "v_b",
                                "s1", "s2", "s12")}
-            k_stress, k_vel, k_fold = self._kernels
+            k_stress, k_vel, k_fold = self._get_kernels_f32(cp) if use_f32 else self._kernels
             threads = 256
             blocks = (ny * nx + threads - 1) // threads
             blocks_x = (nx + threads - 1) // threads
@@ -520,15 +564,15 @@ class SeaIceMEVP:
                     for _ in range(int(p.n_subcycles)):
                         k_stress((blocks,), (threads,),
                                  (u_cur, v_cur, ws["P"], st["dxt"], st["dyt"], st["dxq"], st["dyq"], st["wet_u8"],
-                                  st["qm_u8"], ws["s1"], ws["s2"], ws["s12"], ny, nx, trip_i, inv_e2, dmin2, dmin,
-                                  inv_alpha))
+                                  st["qm_u8"], ws["s1"], ws["s2"], ws["s12"], ny, nx, trip_i,
+                                  cast_s(inv_e2), cast_s(dmin2), cast_s(dmin), cast_s(inv_alpha)))
                         if self.tripolar:
                             k_fold((blocks_x,), (threads,), (v_cur, ws["s12"], ny, nx))
                         k_vel((blocks,), (threads,),
                               (u_cur, v_cur, ws["u_n"], ws["v_n"], ws["uo"], ws["vo"], ws["s1"], ws["s2"],
                                ws["s12"], ws["mu"], ws["mv"], st["fu"], st["fv"], ws["ru"], ws["rv"], st["dxu"],
                                st["dyu"], st["dxv"], st["dyv"], st["um_u8"], st["vm_u8"], u_nxt, v_nxt, ny, nx,
-                               trip_i, float(p.dt), float(p.beta_evp), rho_cio, float(p.min_ice_mass)))
+                               trip_i, cast_s(p.dt), cast_s(p.beta_evp), cast_s(rho_cio), cast_s(p.min_ice_mass)))
                         if self.tripolar:
                             k_fold((blocks_x,), (threads,), (v_nxt, ws["s12"], ny, nx))
                         u_cur, u_nxt = u_nxt, u_cur
@@ -556,11 +600,18 @@ class SeaIceMEVP:
             for name, a in (("P", P), ("mu", mass_u), ("mv", mass_v), ("ru", rhs_u), ("rv", rhs_v), ("uo", u_o),
                             ("vo", v_o), ("u_n", u_n), ("v_n", v_n), ("u_a", u_n), ("v_a", v_n), ("s1", s1),
                             ("s2", s2), ("s12", s12)):
-                cp.copyto(ws[name], a)
+                cp.copyto(ws[name], a.astype(dt_dtype, copy=False) if use_f32 else a)
             entry["graph"].launch(cp.cuda.get_current_stream())
             b = entry["final_b"]
-            out = (ws["u_b"] if b else ws["u_a"]).copy(), (ws["v_b"] if b else ws["v_a"]).copy(), \
-                ws["s1"].copy(), ws["s2"].copy(), ws["s12"].copy()
+            if use_f32:
+                out = ((ws["u_b"] if b else ws["u_a"]).astype(cp.float64, copy=True),
+                       (ws["v_b"] if b else ws["v_a"]).astype(cp.float64, copy=True),
+                       ws["s1"].astype(cp.float64, copy=True),
+                       ws["s2"].astype(cp.float64, copy=True),
+                       ws["s12"].astype(cp.float64, copy=True))
+            else:
+                out = (ws["u_b"] if b else ws["u_a"]).copy(), (ws["v_b"] if b else ws["v_a"]).copy(), \
+                    ws["s1"].copy(), ws["s2"].copy(), ws["s12"].copy()
         self.mevp_graph_used += 1
         return out
 
@@ -779,7 +830,7 @@ class SeaIceMEVP:
 
         # Fast GPU path: fused CUDA C++ RawKernel (zero Python overhead inside 120 subcycles!)
         if (self._kernels is not None and xp.__name__ == "cupy"
-                and os.environ.get("GPUWM_OCEAN_FAST_CUDA", "0").strip() == "1"):
+                and self.fast_cuda):
             got = self._mevp_graph_solve(
                 xp, (dxt, dyt, dxu, dyu, dxv, dyv, dxq, dyq, fu, fv, wet, um, vm, qmask),
                 P, mass_u, mass_v, rhs_u, rhs_v, u_o, v_o, u_n, v_n, s1, s2, s12,
@@ -1302,8 +1353,11 @@ class SeaIceMEVP:
             e_total_melt = e_melt_rem + xp.maximum(e_bot_net, 0.0)   # >= 0 melts ice
             e_total_grow = xp.maximum(-e_bot_net, 0.0)               # >= 0 grows basal ice
 
-            # Basal freezing (new ice at bottom layer temperature T_f, salinity S_ICE_LAYERS[-1])
-            q_new_bot = ice_specific_enthalpy(t_freeze, float(S_ICE_LAYERS[-1]), xp)  # < 0
+            # Basal freezing: newly accreted ice cannot be saltier than the seawater it froze from
+            # (on open ocean S >= 14 psu this equals S_ICE_LAYERS[-1] identically; in brackish coastal
+            # seas S < 14 psu it prevents t_freeze > T_m(S_bot) from collapsing -q_new_bot to 1 J/m3).
+            s_bot_eff = xp.minimum(float(S_ICE_LAYERS[-1]), 0.5 * xp.maximum(s_ocn, 0.0))
+            q_new_bot = ice_specific_enthalpy(t_freeze, s_bot_eff, xp)  # < 0
             dv_grow = xp.where(has, e_total_grow / xp.maximum(-q_new_bot, 1.0), 0.0)
             v[n] = v[n] + dv_grow
             ei[n, -1] = ei[n, -1] - e_total_grow
@@ -1353,7 +1407,8 @@ class SeaIceMEVP:
 
         # Frazil accretion from ocean supercooling (frazil_j_m2 >= 0 J m-2) into Category 0!
         frazil = xp.where(wet, xp.maximum(frazil_j_m2, 0.0), 0.0)
-        q_frazil = ice_specific_enthalpy(t_freeze, S_ICE_MEAN, xp)  # < 0 J m-3
+        s_frazil_eff = xp.minimum(float(S_ICE_MEAN), 0.5 * xp.maximum(s_ocn, 0.0))
+        q_frazil = ice_specific_enthalpy(t_freeze, s_frazil_eff, xp)  # < 0 J m-3
         dv_frazil = frazil / xp.maximum(-q_frazil, 1.0)
         # (under a full cover with no Category 0 ice there is no area for the frazil to form
         # on: Category 0 holds it with none, and the rebinning gives it to the ice there)
@@ -1439,18 +1494,32 @@ class SeaIceMEVP:
         ei, es = st["e_ice"], st["e_snow"]
         tsf, ap, hp = st["t_sf"], st["a_pond"], st["h_pond"]
 
+        use_fast_ice = self.fast_cuda and p.ncat == 5 and p.nlay == 4
+        if use_fast_ice:
+            from ._fused_step_kernels import ice_advect_batch_cuda, ice_ridge_rebin_cuda, ice_thermo_cuda
+
         # 2. Flux-limited tripolar advection of all 5 categories + 4-layer enthalpies
         if p.advection and p.dynamics:
             geometry = self._advection_geometry(u_ice, v_ice, dt)
-            a, v, vs, ei, es = (
-                self._advect_2d(q, u_ice, v_ice, dt, geometry=geometry)
-                for q in (a, v, vs, ei, es)
-            )
+            if use_fast_ice:
+                a, v, vs, ei, es = ice_advect_batch_cuda(self, a, v, vs, ei, es, geometry)
+            else:
+                a, v, vs, ei, es = (
+                    self._advect_2d(q, u_ice, v_ice, dt, geometry=geometry)
+                    for q in (a, v, vs, ei, es)
+                )
 
         # 3. Mechanical ridging & category rebinning (caps sum(a) <= 1, exact conservation)
-        a, v, vs, ei, es, tsf, ap, hp, n_ridged = self._ridge_and_rebin(
-            a, v, vs, ei, es, ap, hp, t_sf=tsf
-        )
+        if use_fast_ice:
+            a, v, vs, ei, es, tsf, ap, hp, n_ridged_dev = ice_ridge_rebin_cuda(
+                self, a, v, vs, ei, es, tsf, ap, hp
+            )
+            n_ridged = 0
+        else:
+            a, v, vs, ei, es, tsf, ap, hp, n_ridged = self._ridge_and_rebin(
+                a, v, vs, ei, es, ap, hp, t_sf=tsf
+            )
+            n_ridged_dev = None
 
         # 4. 5-category 4-layer Bitz-Lipscomb thermodynamics
         if p.thermodynamics:
@@ -1458,20 +1527,35 @@ class SeaIceMEVP:
                 (0.5 * ((u_ocn - u_ice) + self._wx(u_ocn - u_ice))) ** 2
                 + (0.5 * ((v_ocn - v_ice) + self._sj(v_ocn - v_ice))) ** 2
             )
-            (
-                a, v, vs, ei, es, tsf, ap, hp,
-                q_ocn_delta, ice_vol_change, fw_to_ocn, atm_energy_in, frazil_used,
-            ) = self._thermodynamics(
-                a, v, vs, ei, es, tsf, ap, hp,
-                t_ocn_c=t_ocn_c, s_ocn=s_ocn, f_sw_down=f_sw_down,
-                f_lw_down=f_lw_down, t_air_c=t_air_c, q_sens_lat_up=q_sl,
-                snowfall_kg_m2_s=snowfall, frazil_j_m2=frazil, u_rel=u_rel_t, dt=dt,
-            )
-            # Rebin after thermodynamic thickness changes
-            a, v, vs, ei, es, tsf, ap, hp, n_ridged2 = self._ridge_and_rebin(
-                a, v, vs, ei, es, ap, hp, t_sf=tsf
-            )
-            n_ridged += n_ridged2
+            if use_fast_ice:
+                (
+                    a, v, vs, ei, es, tsf, ap, hp,
+                    q_ocn_delta, ice_vol_change, fw_to_ocn, atm_energy_in, frazil_used,
+                ) = ice_thermo_cuda(
+                    self, a, v, vs, ei, es, tsf, ap, hp,
+                    t_ocn_c=t_ocn_c, s_ocn=s_ocn, f_sw_down=f_sw_down,
+                    f_lw_down=f_lw_down, t_air_c=t_air_c, q_sens_lat_up=q_sl,
+                    snowfall_kg_m2_s=snowfall, frazil_j_m2=frazil, u_rel=u_rel_t, dt=dt,
+                )
+                a, v, vs, ei, es, tsf, ap, hp, n_ridged_dev2 = ice_ridge_rebin_cuda(
+                    self, a, v, vs, ei, es, tsf, ap, hp
+                )
+                n_ridged_dev = n_ridged_dev + n_ridged_dev2
+            else:
+                (
+                    a, v, vs, ei, es, tsf, ap, hp,
+                    q_ocn_delta, ice_vol_change, fw_to_ocn, atm_energy_in, frazil_used,
+                ) = self._thermodynamics(
+                    a, v, vs, ei, es, tsf, ap, hp,
+                    t_ocn_c=t_ocn_c, s_ocn=s_ocn, f_sw_down=f_sw_down,
+                    f_lw_down=f_lw_down, t_air_c=t_air_c, q_sens_lat_up=q_sl,
+                    snowfall_kg_m2_s=snowfall, frazil_j_m2=frazil, u_rel=u_rel_t, dt=dt,
+                )
+                # Rebin after thermodynamic thickness changes
+                a, v, vs, ei, es, tsf, ap, hp, n_ridged2 = self._ridge_and_rebin(
+                    a, v, vs, ei, es, ap, hp, t_sf=tsf
+                )
+                n_ridged += n_ridged2
         else:
             q_ocn_delta = zero2
             ice_vol_change = zero2
@@ -1494,14 +1578,26 @@ class SeaIceMEVP:
         # Energy entering ice = atm_energy_in - q_ocn_delta - frazil_used
         # Check sign: when ocean gives +E to melt ice, q_ocn_delta = -E, so -q_ocn_delta = +E into ice!
         # When frazil forms, ocean warms by +frazil, ice enthalpy drops by -frazil!
-        de_src = float(((atm_energy_in - q_ocn_delta - frazil_used) * area).sum())
-        dv_src = float((ice_vol_change * area).sum())
+        if use_fast_ice:
+            # the four sums in one copy to the host
+            scalars = xp.stack([
+                ((atm_energy_in - q_ocn_delta - frazil_used) * area).sum(),
+                (ice_vol_change * area).sum(),
+                ((q_ocn_delta + frazil_used) * area).sum(),
+                n_ridged_dev[0].astype(xp.float64),
+            ]).get()
+            de_src, dv_src, ocn_hx, n_ridged_f = (float(scalars[0]), float(scalars[1]), float(scalars[2]), float(scalars[3]))
+        else:
+            de_src = float(((atm_energy_in - q_ocn_delta - frazil_used) * area).sum())
+            dv_src = float((ice_vol_change * area).sum())
+            ocn_hx = float(((q_ocn_delta + frazil_used) * area).sum())
+            n_ridged_f = float(n_ridged)
         bn[ii("steps")] = bn[ii("steps")] + 1.0
         bn[ii("energy_sources_j")] = bn[ii("energy_sources_j")] + de_src
         bn[ii("volume_sources_m3")] = bn[ii("volume_sources_m3")] + dv_src
         bn[ii("salt_sources_psum3")] = bn[ii("salt_sources_psum3")] + dv_src * (RHO_ICE / RHO0) * S_ICE_MEAN
-        bn[ii("ocean_heat_exchanged_j")] = bn[ii("ocean_heat_exchanged_j")] + float(((q_ocn_delta + frazil_used) * area).sum())
-        bn[ii("ridging_events")] = bn[ii("ridging_events")] + float(n_ridged)
+        bn[ii("ocean_heat_exchanged_j")] = bn[ii("ocean_heat_exchanged_j")] + ocn_hx
+        bn[ii("ridging_events")] = bn[ii("ridging_events")] + n_ridged_f
 
         new_st = {
             "a_cat": a, "v_cat": v, "vs_cat": vs, "e_ice": ei, "e_snow": es,

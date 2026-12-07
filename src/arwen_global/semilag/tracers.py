@@ -136,6 +136,7 @@ import numpy as np
 
 from .interpolate import Stencil, gather_batch, gather_linear_batch
 from ..spill import resident
+from ..turbo import enabled as _turbo_enabled
 
 #: The fixer forms the ``[semilag] tracer_fixer`` door accepts.  ``none``
 #: reports the drift and closes nothing; it is the counter-arm that says
@@ -355,6 +356,21 @@ def fix_mass(
             "not err at"
         )
     xp = transform.backend.xp
+    if (scheme in ("bermejo_conde", "mass_proportional", "none")
+            and BERMEJO_CONDE_BETA == 1.0
+            and transform.backend.name == "cupy"
+            and np.dtype(transform.backend.float_dtype) == np.float32
+            and _turbo_enabled("tracer_fixer")):
+        # EXPERIMENTAL (ARWEN_GLOBAL_TURBO_TRACER_FIXER, arwen_global.turbo):
+        # every species in one launch per stage, masses in binary64.
+        from .tracer_fixer_cuda import fix_mass_batched
+
+        return fix_mass_batched(
+            advected, before, dp_before, dp_after, transform,
+            scheme=scheme, stencil=stencil, consume=consume,
+            resident=resident, gather_linear_batch=gather_linear_batch,
+            passes=BERMEJO_CONDE_PASSES, touched_relative=TOUCHED_RELATIVE,
+            refuse_empty=_refuse_empty)
     cell = area_weights(transform)
     metrics: dict[str, float] = {}
     fixed: dict[str, Any] = {}

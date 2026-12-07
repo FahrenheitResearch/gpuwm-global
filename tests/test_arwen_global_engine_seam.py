@@ -236,7 +236,12 @@ def test_a_moved_seam_file_is_a_gap_never_no_gaps_beside_it(monkeypatch):
 
     real = engine_seam.check_seam()
     assert real, "the manifest names no file"
-    moved = (dataclasses.replace(real[0], found_sha256="0" * 64),) + real[1:]
+    # every file as pinned, then one moved: the doctor's reading is under test, not the installed engine (on
+    # an engine other than the pinned one other files move too, and the doctor rightly names each of them;
+    # this test held only on the pinned engine and failed beside it, e.g. 0.5.1 with gpuwm 3.0.11)
+    as_pinned = tuple(dataclasses.replace(row, found_sha256=row.pinned_sha256, found_size=row.pinned_size)
+                      for row in real)
+    moved = (dataclasses.replace(as_pinned[0], found_sha256="0" * 64),) + as_pinned[1:]
     monkeypatch.setattr(engine_seam, "check_seam", lambda root=None: moved)
     report = build_report()
     rows = _seam_rows(report)

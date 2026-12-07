@@ -43,6 +43,17 @@
 #define DMUL(a, b) __dmul_rn((a), (b))
 #define DDIV(a, b) __ddiv_rn((a), (b))
 
+#ifdef ARWEN_GLOBAL_TURBO_PHYSICS
+__device__ __forceinline__ float gfk_log(float x) { return logf(x); }
+__device__ __forceinline__ float gfk_exp(float x) { return expf(x); }
+__device__ __forceinline__ float gfk_exp2(float x) { return exp2f(x); }
+__device__ __forceinline__ float gfk_pow(float x, float y) { return powf(x, y); }
+__device__ __forceinline__ float gfk_expm1(float x) { return expm1f(x); }
+__device__ __forceinline__ float gfk_lgamma_pos(float x) { return lgammaf(x); }
+__device__ __forceinline__ float gfk_tgamma(float x) { return tgammaf(x); }
+__device__ __forceinline__ float gfk_d2f_rn(double y) { return (float)y; }
+__device__ __forceinline__ float gfk_d2f_rn(float y) { return y; }
+#else
 // ==========================================================================
 // glibc 2.39 float32 transcendentals (rule 3)
 // ==========================================================================
@@ -647,3 +658,5 @@ __device__ float gfk_tgamma(float x)
     // already the words to return.
     return ret;
 }
+
+#endif  // ARWEN_GLOBAL_TURBO_PHYSICS

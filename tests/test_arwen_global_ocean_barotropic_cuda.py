@@ -129,8 +129,9 @@ def test_a_tripolar_card_run_with_the_kernels_is_the_run_with_the_array_loop(mon
     cp = pytest.importorskip("cupy")
     from arwen_global.ocean_dyn import barotropic_cuda
 
-    # the default path's kernels (GPUWM_OCEAN_FAST_CUDA=1 replaces them with its own graph-captured runner)
-    monkeypatch.delenv("GPUWM_OCEAN_FAST_CUDA", raising=False)
+    # the earlier path's kernels (GPUWM_OCEAN_FAST_CUDA=0; the fused step, the tripolar default, replaces them
+    # with its own graph-captured runner)
+    monkeypatch.setenv("GPUWM_OCEAN_FAST_CUDA", "0")
     calls = []
     real = barotropic_cuda.barotropic_subcycle
 

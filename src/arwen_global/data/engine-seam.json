@@ -2,7 +2,7 @@
   "schema": "gpuwm.arwen-global-engine-seam/v1",
   "engine": {
     "distribution": "gpuwm",
-    "version": "3.0.9"
+    "version": "3.0.12"
   },
   "files": [
     {
@@ -19,8 +19,8 @@
     },
     {
       "path": "gpuwm/config.py",
-      "size": 585128,
-      "sha256": "2e0b1b1bafd6b2dea944ecbf6152ddbd78b1ab060046fc6bc2c9aa204657c767",
+      "size": 586936,
+      "sha256": "893b7fa57cd754e0190fdb734425d6c8efdaba3c7a4a1ed3ae66f85c8f4704c6",
       "reached": "DEFAULT_COLUMN_CHUNK, radiation_enabled, radiation_scheme_ids, RunConfig and SASE_PBL_SCHEME.  RunConfig IS constructed in carried npref, twice, inside its reference-state builders; no door of this package and no test calls those.  Against the cut revision the file differs by 1,130 lines at gpuwm 2.7.3 (308 at 2.7.0), 105 of them inside RunConfig, and RunConfig's own 2.7.0-to-2.7.3 movement is comment text with no field, default or validation changed.  From 2.8.0 to 2.8.5 RunConfig flips moist_cq to True and appends regional fields with off defaults; the native suite hands its schemes a namespace, never a RunConfig, and the four functions it binds here are unchanged"
     },
     {
@@ -37,8 +37,8 @@
     },
     {
       "path": "gpuwm/core/preflight.py",
-      "size": 906392,
-      "sha256": "51fa2334dbf561b5d46a13504153ef6c2622dc7679494bb1959f655eaad6c8bf",
+      "size": 926464,
+      "sha256": "bf9632a9e11e8d11c03ff5082af54881095ce3da6dc7826445bc9ff0dbdb842e",
       "reached": "EXTERNAL_MARGIN_BYTES, device_memory_probe_reason, device_memory_probe_subprocess and MEASURED_LOCAL_MEMORY_PROFILE, which carried ntiedtke reads for its SM count"
     },
     {
@@ -49,20 +49,20 @@
     },
     {
       "path": "gpuwm/physics_vertical_contract.py",
-      "size": 18728,
-      "sha256": "4c430ea218dc7ce1b7863b26067e6d7943315c95c0e44aaefe63db59a87e2c8d",
+      "size": 18905,
+      "sha256": "43936246b26ed1c9859b87c3c583dd4aa4f15fe81935b2d1ea796a7c2a6ee72d",
       "reached": "outside_vertical_bounds and refuse_vertical_levels, bound at module scope by carried ysu.  Nothing in this package binds MAX_RRTMGP_LAYERS, and carried rrtmgp does not reach this file"
     },
     {
       "path": "gpuwm/core/kf.py",
-      "size": 67736,
-      "sha256": "5e1b0193f5cd04ce06255d360284c70b716d7f1e2c222574976129d0022b637a",
+      "size": 68291,
+      "sha256": "570cd268bdde89b931f34addfa36423b4eb0b08cfb74345792f4302ca063e76f",
       "reached": "_model_clock_dt, imported at module scope by carried gf, unchanged at 2.8.5.  KainFritsch moved (an adaptive-step cumulus period and uncleared output buffers) and is bound by carried physics only at cu_physics=1, which the native suite never selects"
     },
     {
       "path": "gpuwm/core/health_ledger.py",
-      "size": 18379,
-      "sha256": "6c2e1151bff171375889aa88052cda0a44eda61e9b9166118868cb9e2d688083",
+      "size": 22442,
+      "sha256": "00f279b2e944beec656af89866c9414d42af3e3f3d42d8fa5ad135435d2c8fa8",
       "reached": "the validation-flag ledger carried ysu and carried rrtmgp read and write.  NOT gpuwm/core/health.py, which differs and is not reached"
     },
     {
@@ -91,14 +91,14 @@
     },
     {
       "path": "gpuwm/core/microphysics.py",
-      "size": 103265,
-      "sha256": "0c95611d0ccda040546199bef8a65e2c38b17899a53ee9b66293be3d3f73cf3a",
+      "size": 103645,
+      "sha256": "0d880253f698b4499f4b32e0ae92e1a7b509048f87ced09dd7f819da77786edd",
       "reached": "MicrophysicsDiagnostics and its siblings, reached only through morrison.apply, which this package never calls"
     },
     {
       "path": "gpuwm/core/refl.py",
-      "size": 79948,
-      "sha256": "42ce90e7e0d34e4212ece1119d324ada248cd47704c7c9418ab74692435382de",
+      "size": 79991,
+      "sha256": "cd7f0b4ef8d3253348748eee1e4ec5609eff58137ddb92adc8aa385a32763282",
       "reached": "the reflectivity constants carried npref's mirrors read"
     },
     {
@@ -121,8 +121,8 @@
     },
     {
       "path": "gpuwm/core/wsm6_constants.py",
-      "size": 40419,
-      "sha256": "548425bf0df5bcdad00a12c01c9e37a8fca3cff2b1ce716b0dc55583217b2908",
+      "size": 41024,
+      "sha256": "8d1717e416da38d50470e441d6ab32003244b4e161729e6b3d0e91e170beb30d",
       "reached": "rimed_ice_constants for the WSM6 mirrors; imports wdm6_constants and carried npref at module scope"
     },
     {
@@ -157,8 +157,8 @@
     },
     {
       "path": "gpuwm/core/noahmp_runtime.py",
-      "size": 167243,
-      "sha256": "45401e5458b86770870b526f7a633f10ca0a9ee47471a00c12d1789ad6102afb",
+      "size": 178439,
+      "sha256": "a55f8d576ba60a0dc1e198a2341e59c86e3b009c28089ed05fae1e07aafb8162",
       "reached": "the Noah-MP state and diagnostic inventories, its cold start and its step.  This model runs Noah, so they are bound at import and never called"
     },
     {
@@ -169,8 +169,8 @@
     },
     {
       "path": "gpuwm/core/mynn_pbl_runtime.py",
-      "size": 28482,
-      "sha256": "071f6a6efae6bb5a1cc04fbf02fcfc29c48a8d712d944102ebafd8b0e1ea113c",
+      "size": 28742,
+      "sha256": "3dd0a12249cc346e1e8e788600aed4000fd39acbc15e87cf55992d0d9ee5fc3a",
       "reached": "the MYNN PBL inventories, mynn_pbl_step and validate_mynn_tendencies.  This model runs YSU, so they are bound at import and never called"
     },
     {
@@ -247,8 +247,8 @@
     },
     {
       "path": "gpuwm/core/rrtmg_legacy.py",
-      "size": 158136,
-      "sha256": "409f6ae28f1f7fecdd9c9501ffe7579c430e78a6eff6b70e424d6e8152447200",
+      "size": 162153,
+      "sha256": "cf4c761c6169d8319117db65edd06efbd468a2783d7e040e5651182c8d4e08bb",
       "reached": "RRTMGLegacyRadiation, imported inside the radiation selector at ra_lw=ra_sw=4 with the legacy variant.  The native adapter admits radiation='rrtmgp' only, which is why its 177 differing lines at gpuwm 2.7.3 (157 at 2.7.0) are not this model's physics"
     },
     {
@@ -277,8 +277,8 @@
     },
     {
       "path": "gpuwm/core/mpas_column_batch.py",
-      "size": 87453,
-      "sha256": "6b5e228dd99448d243806465b9215e68d468e055087049b58efdfc21ad22aefd",
+      "size": 88190,
+      "sha256": "5c0f765534421ef98dbbe22b14271d35df62e5111de78795de2e612a3ed936d9",
       "reached": "run_mpas_column_batch, served through carried physics' module-level __getattr__ for the hexagonal line's column batch; no door of this package asks for that name"
     },
     {

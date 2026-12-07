@@ -321,10 +321,15 @@ class NativeColumnBatch:
         # half-layer integral (HybridCoordinate.half_layer_thickness, Tv
         # linear in ln p; DN-3): phi_s = phi_full - that thickness.  Taken
         # in the exchange's own precision before the float32 cast.
+        # Only the bottom layer's half thickness is read, and its terms are
+        # the bottom two full levels and bottom three interfaces (the
+        # one-sided gradient there), so the integral is taken on those
+        # alone: the same elementwise expressions on the same values, where
+        # the whole column computed forty levels to keep one.
         phi_bottom = xp.asarray(resident(xp, exchange.geopotential))[-1]
-        tv = xp.asarray(resident(xp, exchange.virtual_temperature))
-        p_half = xp.asarray(resident(xp, exchange.p_half))
-        p_full = xp.asarray(resident(xp, exchange.p_full))
+        tv = xp.asarray(resident(xp, exchange.virtual_temperature))[-2:]
+        p_half = xp.asarray(resident(xp, exchange.p_half))[-3:]
+        p_full = xp.asarray(resident(xp, exchange.p_full))[-2:]
         half = HybridCoordinate.half_layer_thickness(
             tv, p_full, xp.log(p_half[1:] / p_half[:-1]), xp
         )

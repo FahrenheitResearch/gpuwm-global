@@ -33,7 +33,7 @@ the gates that were measured on it.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from typing import Any
 
@@ -131,6 +131,36 @@ class SphericalGridTables:
     mrden6_host: np.ndarray | None
     rowoff6_host: np.ndarray | None
     rowshift6_host: np.ndarray | None
+    #: The grid points' sines and cosines, per array module, device and
+    #: dtype (:meth:`trigonometry`).  Not an init field: a table made by
+    #: ``dataclasses.replace`` starts with its own empty cache.
+    _trigonometry: dict = field(default_factory=dict, init=False,
+                                repr=False, compare=False)
+
+    def trigonometry(self, *, xp=None, dtype=None):
+        """``(sin lat, cos lat, sin lon, cos lon)`` of the grid points, as
+        1-D arrays of ``nlat`` and ``nlon`` values, built once.
+
+        The same expressions every caller evaluated on every call before
+        (``xp.sin`` of the latitudes and longitudes cast to ``dtype``), so
+        the values are the bits those calls computed.  The arrays are
+        shared: a caller reads them and never writes them.
+        """
+        xp = self.xp if xp is None else xp
+        dtype = np.dtype(self.dtype if dtype is None else dtype)
+        device = None
+        cuda = getattr(xp, "cuda", None)
+        if cuda is not None:
+            device = int(cuda.Device().id)
+        key = (getattr(xp, "__name__", str(xp)), device, dtype.str)
+        found = self._trigonometry.get(key)
+        if found is None:
+            nlat, nlon = self.nlat, self.nlon
+            lat = xp.asarray(self.lat_ext_host[2:nlat + 2], dtype=dtype)
+            lon = xp.asarray(np.arange(nlon) * self.dlam, dtype=dtype)
+            found = (xp.sin(lat), xp.cos(lat), xp.sin(lon), xp.cos(lon))
+            self._trigonometry[key] = found
+        return found
 
     @classmethod
     def create(cls, grid: GaussianGrid, *, xp, dtype) -> "SphericalGridTables":

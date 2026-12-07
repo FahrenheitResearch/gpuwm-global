@@ -695,8 +695,13 @@ class Targets:
 
     def _get(self, arr, time_s, key):
         ia, ib, w = self._bracket(time_s)
-        # one plane pair per day is plenty: cache by (key, ia, ib, rounded w)
-        tag = (key, ia, ib, round(w, 3))
+        # one plane pair per day is plenty: cache by (key, ia, ib, rounded w), and take the plane AT the rounded
+        # w.  THE BREAKAGE IT PREVENTS: the plane was taken at the w of whichever step first fell in the tag, so
+        # a run resumed from a checkpoint (whose first step in the tag is another) restored the sea-surface
+        # salinity toward another target and left the uninterrupted run (every cell's salinity, 3e-6 psu after
+        # one step of the 1 degree tripolar run resumed at day 15).
+        w = round(w, 3)
+        tag = (key, ia, ib, w)
         if tag not in self._cache:
             self._cache = {k: v for k, v in self._cache.items() if k[0] != key}
             val = (1.0 - w) * arr[ia].astype(np.float64) + w * arr[ib].astype(np.float64)

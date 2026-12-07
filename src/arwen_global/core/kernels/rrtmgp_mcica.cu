@@ -39,7 +39,13 @@
 // residues are therefore refused and the thread walks the stream instead.
 // It costs a rare thread its jump and never costs an answer.
 
-__device__ __forceinline__ double mcica_kiss(
+#ifdef ARWEN_GLOBAL_TURBO_PHYSICS
+using mcica_real = float;
+#else
+using mcica_real = double;
+#endif
+
+__device__ __forceinline__ mcica_real mcica_kiss(
     unsigned int& s1, unsigned int& s2, unsigned int& s3,
     unsigned int& s4) {
   // The KISS combination; Fortran ISHFT is a logical (zero-fill) shift,
@@ -51,7 +57,11 @@ __device__ __forceinline__ double mcica_kiss(
   s3 = 18000u * (s3 & 65535u) + (s3 >> 16);
   s4 = 30903u * (s4 & 65535u) + (s4 >> 16);
   const int kiss = (int)(s1 + s2 + (s3 << 16) + s4);
+#ifdef ARWEN_GLOBAL_TURBO_PHYSICS
+  return (float)kiss * 2.328306e-10f + 0.5f;
+#else
   return (double)kiss * 2.328306e-10 + 0.5;
+#endif
 }
 
 // Seed from the fractional Pa of the bottom four layer pressures
@@ -63,9 +73,15 @@ __device__ __forceinline__ void mcica_seed(
     unsigned int& s4) {
   unsigned int* seeds[4] = {&s1, &s2, &s3, &s4};
   for (int n = 0; n < 4; ++n) {
+#ifdef ARWEN_GLOBAL_TURBO_PHYSICS
+    const float pmid = play[col * nlay + n];
+    const float frac = pmid - (float)((int)pmid);
+    *seeds[n] = (unsigned int)((int)(frac * 1.0e9f));
+#else
     const double pmid = (double)play[col * nlay + n];
     const double frac = pmid - (double)((int)pmid);
     *seeds[n] = (unsigned int)((int)(frac * 1.0e9));
+#endif
   }
   for (int i = 0; i < permuteseed; ++i) {
     mcica_kiss(s1, s2, s3, s4);
@@ -106,11 +122,11 @@ extern "C" __global__ void rrtmgp_mcica_maxran(
   // by every thread that reaches the block at all.
   if (col >= ncol) return;
 
-  extern __shared__ double s_omc[];
+  extern __shared__ mcica_real s_omc[];
   for (int k = (int)threadIdx.x; k < nlay; k += (int)blockDim.x) {
-    double cf = (double)cldfra[col * nlay + k];
-    if (cf < 1.0e-20) cf = 0.0;
-    s_omc[k] = 1.0 - cf;
+    mcica_real cf = (mcica_real)cldfra[col * nlay + k];
+    if (cf < (mcica_real)1.0e-20) cf = (mcica_real)0.0;
+    s_omc[k] = (mcica_real)1.0 - cf;
   }
   __syncthreads();
 
@@ -138,11 +154,11 @@ extern "C" __global__ void rrtmgp_mcica_maxran(
       }
     }
 
-    double cdf = 0.0;
-    double omb = 0.0;  // 1 - cldfra[k-1]; only read once k > 0
+    mcica_real cdf = (mcica_real)0.0;
+    mcica_real omb = (mcica_real)0.0;  // 1 - cldfra[k-1]; only read once k > 0
     for (int k = 0; k < nlay; ++k) {
-      const double draw = mcica_kiss(s1, s2, s3, s4);
-      const double omc = s_omc[k];
+      const mcica_real draw = mcica_kiss(s1, s2, s3, s4);
+      const mcica_real omc = s_omc[k];
       if (k == 0) {
         cdf = draw;
       } else if (!(cdf > omb)) {

@@ -260,6 +260,27 @@ def _band_tag(band: bool) -> str:
     return "_band" if band else ""
 
 
+def _ptrs_entry_point(name: str) -> str:
+    """The pointer-array twin of a whole-grid entry point (kernels.cu, PTRS):
+    ``sl_gather_qm_f32`` -> ``sl_gather_qm_ptrs_f32``."""
+    head, suffix = name.rsplit("_", 1)
+    return f"{head}_ptrs_{suffix}"
+
+
+def _field_addresses(xp, chunk):
+    """The device addresses of a batch's fields, for a PTRS entry point.
+
+    Returns ``(addresses, held)``: ``held`` keeps alive the C-contiguous
+    copy of any field that was not contiguous already (a contiguous field
+    is read where it lies), until the launch that reads them is queued.
+    """
+    held = [field if bool(field.flags.c_contiguous)
+            else xp.ascontiguousarray(field) for field in chunk]
+    addresses = xp.asarray([int(field.data.ptr) for field in held],
+                           dtype=xp.uint64)
+    return addresses, held
+
+
 def _limiter_of(monotone) -> str:
     """The limiter a caller asked for, from either spelling.
 
@@ -361,6 +382,15 @@ def gather_batch(
     if window is not None and not defer_escape:
         window.clear_escape()
     escape = None if window is None else window.escape
+    # A whole-grid batch of more than one field is read where its fields
+    # lie (PTRS entry points, the same bits as the stacked block): the
+    # stack was a full copy of every field of every batch, every step.
+    ptrs_kernel = None
+    if window is None:
+        from ._cuda import get_kernel
+
+        ptrs_kernel = get_kernel(_ptrs_entry_point(
+            _entry_point(dtype, limiter, deficit, order, False)))
     for start in range(0, len(fields), int(batch)):
         # A field the pinned host tier holds is staged HERE, one batch at
         # a time, and the staged copy is dropped with the batch's stack:
@@ -375,9 +405,15 @@ def gather_batch(
         # (spill.resident is the identity for one already on the card).
         chunk = [resident(xp, field) for field in fields[start:start + int(batch)]]
         count = len(chunk)
-        src = _source_block(xp, chunk)
+        launch = kernel
+        held = None
+        if ptrs_kernel is not None and count > 1:
+            src, held = _field_addresses(xp, chunk)
+            launch = ptrs_kernel
+        else:
+            src = _source_block(xp, chunk)
         del chunk
-        dst = xp.empty((count, *stencil.shape), dtype=src.dtype)
+        dst = xp.empty((count, *stencil.shape), dtype=dtype)
         tail = (
             np.int32(count), np.int32(nlev), np.int32(nlat),
             np.int32(nlon), np.int32(bins), scalar(scale),
@@ -389,12 +425,13 @@ def gather_batch(
                 *geometry, dst)
         if deficit:
             cut = xp.empty_like(dst)
-            kernel((blocks,), (threads,), (*head, cut, *tail))
+            launch((blocks,), (threads,), (*head, cut, *tail))
             out.extend((dst[index], cut[index])
                        for index in range(count))
         else:
-            kernel((blocks,), (threads,), (*head, *tail))
+            launch((blocks,), (threads,), (*head, *tail))
             out.extend(dst[index] for index in range(count))
+        del src, held
     if window is not None and not defer_escape:
         window.raise_if_escaped("gather")
     return out
@@ -456,6 +493,7 @@ def gather_linear_batch(fields: Sequence[Any], stencil: Stencil, *,
     from ._cuda import get_kernel
 
     kernel = get_kernel(name)
+    ptrs_kernel = get_kernel(_ptrs_entry_point(name))
     nlev, nlat, nlon = shape
     npoints = nlev * nlat * nlon
     threads = 256
@@ -465,16 +503,23 @@ def gather_linear_batch(fields: Sequence[Any], stencil: Stencil, *,
         chunk = [resident(xp, field)
                  for field in fields[start:start + int(batch)]]
         count = len(chunk)
-        src = _source_block(xp, chunk)
+        launch = kernel
+        held = None
+        if count > 1:
+            # Read where the fields lie (PTRS, the same bits as the stack).
+            src, held = _field_addresses(xp, chunk)
+            launch = ptrs_kernel
+        else:
+            src = _source_block(xp, chunk)
         del chunk
-        dst = xp.empty_like(src)
-        kernel((blocks,), (threads,), (
+        dst = xp.empty((count, *shape), dtype=dtype)
+        launch((blocks,), (threads,), (
             src, stencil.xi, stencil.phi, stencil.level,
             tables.lat_ext, tables.mlut, tables.rowoff, tables.rowshift, dst,
             np.int32(count), np.int32(nlev), np.int32(nlat), np.int32(nlon),
             np.int32(tables.lookup_bins), dtype.type(tables.lut_scale),
         ))
-        del src
+        del src, held
         out.extend(dst[index] for index in range(count))
     return out
 

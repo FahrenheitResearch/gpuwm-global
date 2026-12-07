@@ -39,7 +39,21 @@ dynamic_initial = "ocean-init-2026080100.npz"
 mode = "match"            # thermodynamic, as for the slab
 ```
 
-The two files are built on a Linux host:
+`climatology` and `slab_qflux` are the slab ocean's two files
+(`docs/ARWEN_GLOBAL_OCEAN.md`): the climatology from the pinned public OISST
+and WOA18 rows, and the Q-flux file from the last checkpoint of a
+calibration run, a climatology run with `qflux_calibration = true` (the
+TOML on that page, "The switch"); `LAST_CHECKPOINT` is the last
+`arwen_global_step*.npz` the calibration run wrote:
+
+```
+gpuwm-global climatology fetch --with-mld
+gpuwm-global climatology build CONFIG.toml --with-mld --out climatology-t255-mld.npz
+gpuwm-global run CALIBRATION.toml --outdir out/calibration
+gpuwm-global climatology qflux LAST_CHECKPOINT --out qflux-t255.npz
+```
+
+The two ocean files are built on a Linux host:
 
 ```
 gpuwm-global ocean build-grid --etopo-bed ETOPO_2022_v1_60s_N90W180_bed.nc --etopo-surface ETOPO_2022_v1_60s_N90W180_surface.nc --out ocean-grid-v1.npz
@@ -47,6 +61,11 @@ gpuwm-global ocean build-init --grid ocean-grid-v1.npz --valid 2026070200 --goda
 gpuwm-global ocean run --grid ocean-grid-v1.npz --init ocean-init-2026070200.npz --godas-dir godas --start 2026070200 --days 30 --out spinup
 gpuwm-global ocean init-from-state --grid ocean-grid-v1.npz --base-init ocean-init-2026080100.npz --state spinup/state-000720.npz --out ocean-init-spun-2026080100.npz
 ```
+
+`ocean run` resumes by default: run into an `--out` folder that already holds `state-*.npz`, it
+continues from the newest of them (bit for bit the run that was not stopped) and says so on its first
+line. `--fresh` starts over instead: it removes the earlier run's own files in `--out` first and says
+so. Both hold for every `ocean run` on this page.
 
 `build-init` reads NOAA GODAS pentads (`https://ftp.cpc.ncep.noaa.gov/godas/pentad/YYYY/godas.P.YYYYMMDD.grb`,
 no login) and the WOA23 1991-2020 monthly and annual temperature and salinity
@@ -444,7 +463,11 @@ bytes (tests), a peak of 31.2 against 36.6 float64 3-D arrays.
 ### In a coupled run
 
 `[ocean] mode = "dynamic"` takes `dynamic_grid_kind = "tripolar_025"` (the
-grid file must be a tripolar one; a mismatch is refused),
+grid file must be a tripolar one; a mismatch is refused). The name stands for
+any tripolar grid: the 1 degree tripolar grid (`build-grid --kind
+tripolar_1deg`) enters this door under `"tripolar_025"` too, and takes its own
+lateral friction from the grid file (below); `"tripolar_1deg"` is not a
+`dynamic_grid_kind` in this release. This door also takes
 `dynamic_mixing_stage2 = true` and `dynamic_visc_biharmonic = C4`.  On a
 tripolar grid the ocean takes the GFSv17-class configuration (900 s, its
 mixing and viscosity; `dynamic_visc_biharmonic` still sets C4) and couples
@@ -453,6 +476,20 @@ every 900 s, so the atmosphere's step must divide 900 s.
 keeps its own thermodynamic ice and fluxes while the ocean would see the
 mEVP ice forced by the stand-in air, so the two would not share one ice or
 one energy budget.
+
+The exchange's own stepper (`ocean_dyn/exchange.py`, `OceanStepper`, the door
+gpuwm-hex's `--ocean-mode coupled` takes) carries the 5-category mEVP ice with
+`sea_ice="mevp"` (opt-in; the default is none): the atmosphere's stress over
+ice, its downward radiation, air temperature, turbulent heat and snowfall
+force the ice each window; the ice's concentration, mean thickness, surface
+temperature and snow go back; the heat the ice exchanges with the ocean is
+in the window's books (`ocean_ice_heat_j`); the ice state and the frazil the
+last ocean step formed are in the restart.  Vectors cross between the
+atmosphere's cells and the tripolar grid as 3-D tangent vectors, turned into
+and out of the grid's own axes; land runoff goes to the nearest owned sea
+cell.  New ice formed at the base and as frazil takes at most half the
+water's salinity (a fixed 7 and 4 psu grew kilometres of ice in one step in
+water fresher than that).
 
 ### The barotropic substeps on a card
 
@@ -478,9 +515,18 @@ its small array operations.  The whole step at this shape ran out of that
 card (32,606,813,696 bytes held when it asked for 933,120,000 more), so its
 time is not measured here.
 
-### Fused ocean kernels (experimental, off by default: `GPUWM_OCEAN_FAST_CUDA=1`)
+### Fused ocean kernels (the tripolar default on a card since 0.5.2; `GPUWM_OCEAN_FAST_CUDA=0` takes the earlier kernels)
 
-On a card, `GPUWM_OCEAN_FAST_CUDA=1` runs the tripolar ocean step through fused CUDA kernels: the equation
+Since 0.5.2 the tripolar ocean and its 5-category sea ice run through the fused binary64 kernels below by
+default on a card (before 0.5.2 they ran only under `GPUWM_OCEAN_FAST_CUDA=1`). `GPUWM_OCEAN_FAST_CUDA=0`
+keeps the earlier array kernels (0.5.1's arithmetic; the 1 degree friction and the resume fixes below apply to
+both); strict numerics (`GPUWM_NUMERICS=strict` or
+`GPUWM_WRF_EXACT=1`) take the earlier kernels by themselves; a regular (stage 1) grid is unchanged (its KPP
+and vertical-diffusion column kernels are fused only under `GPUWM_OCEAN_FAST_CUDA=1`). The run's log says
+which kernels it took (`ocean run: step kernels fused ...` or `... array ...`). What the change moves is
+measured below ("The default since 0.5.2").
+
+On a card, the fused step runs the tripolar ocean step through fused CUDA kernels: the equation
 of state and its derivatives, GM, the vertical continuity and the vertical Courant split, the tracer
 advection, the horizontal diffusion, the KPP column and the implicit vertical diffusion column, with the
 barotropic subcycles captured once in a CUDA graph and replayed (`GPUWM_OCEAN_CUDA_GRAPH=0` keeps the
@@ -488,13 +534,186 @@ subcycles as plain launches). The sea ice's mEVP subcycles are replayed from a C
 gives the plain launches' bytes. The fused ocean kernels sum in other orders than the array code, so the
 ocean's values differ from the default at rounding level and grow apart over a run as any two orderings
 do; the heat, salt and volume books close to the same 1e-16. A regular (stage 1) grid keeps the array
-code even with the switch on. Unset, nothing of it is imported or built and the step is the default's,
-byte for byte.
+code for the step even with the switch on; its KPP column and implicit vertical diffusion take the fused
+column kernels. At `GPUWM_OCEAN_FAST_CUDA=0`, nothing of it is imported or built and the step is the earlier
+kernels', byte for byte.
+
+Since 0.5.2 the switch also runs (`ocean_dyn/_fused_step_kernels.py`, `ocean_dyn/_fused_workspace.py`):
+
+- the Laplacian and biharmonic viscosity in one fused pass (binary32, the momentum's own precision), the
+  baroclinic momentum tendencies with AB3 and the vertical viscosity's coefficients, the barotropic and
+  baroclinic reconciliation with the tracer transports, the pre-KPP depths, shortwave fractions and
+  T-point velocities, N^2, and the tracers' surface forcing;
+- on a tripolar grid of at most 80 levels without GM and with the mixing arrays on the card (the
+  GFSv17-class configuration; the arrays stay on the card under the switch wherever 64 float64 3-D arrays of
+  the grid fit in three quarters of the card: the 1 degree grid on any 16 GB card, the quarter degree on a
+  96 GB card), the whole step on one persistent workspace kept zero on dry cells, so the column kernels
+  skip dry columns and the levels below the sea floor: the equation of state with N^2, the vertical
+  continuity, the tracer advection in shared-memory tiles (the north fold inside the tile), the horizontal
+  diffusion, and the tracers' surface forcing with their paired vertical solve;
+- the sea ice's advection of every category and layer in one pass, its ridging and rebinning, and its
+  thermodynamics, each a fused binary64 kernel held to SeaIceMEVP's own method on the same inputs
+  (`tests/test_ocean_dyn_fused_kernels.py`): the rebinning byte for byte, the ridging, advection and
+  thermodynamics to rounding.
+
+Everything else the switch did is unchanged; the values still differ from the default at rounding level
+and grow apart over a run as any two orderings do (measured below).
+
+**Mixed precision (experimental, off by default: `ARWEN_OCEAN_MIXED_PREC=1`).** The same fused step (the
+switch alone turns it on) with the equation of state outputs and N^2, KPP, the momentum tendencies and their
+vertical solve, the tracer advection and horizontal diffusion fluxes, the tracers' vertical solve and the
+sea ice's mEVP subcycles in binary32. The Wright (1997) polynomial inside `ocean_eos_n2_out_f32` and
+`eos_and_n2_f32` is evaluated in binary64 before subtracting `rho_ref` (avoiding binary32 cancellation in
+`rho - rho_ref` at depth), and the prognostic state (temperature, salinity, free surface, barotropic
+transports), the barotropic subcycles and every flux divergence, volume and column integral that changes
+heat, salt or volume stay binary64, so the books still close; the values move further than rounding
+(measured below). The barotropic subcycles have no binary32 mode. The mixed step's tracer advection uses the
+same unsplit 3-D discretisation as the default (every face flux evaluated in binary32 from the start-of-step
+state and summed in binary64 in one update), avoiding directional-splitting drift along sharp baroclinic
+fronts. Each binary32 kernel is held to its binary64 counterpart on the same fields inside real mixed steps
+(the advection directly to `OceanModel._advect`; `tests/test_ocean_dyn_fused_kernels.py`). On the workspace
+route the mixed step does not record `OceanModel.last_vertical_courant_max` (it is `None`; nothing in the
+package reads it).
+
+**One switch for all of it: `ARWEN_GLOBAL_TURBO=1`** is the package's one switch for its experimental fast
+parts; in the dynamic ocean it turns on both switches above, and in the atmosphere its seven parts
+(`docs/ARWEN_GLOBAL.md`, "Experimental fast parts"). Every switch is on when set to `1` and off for any other
+value.
+
+**Strict numerics take the earlier kernels and refuse a switch set to 1.** Under the engine's strict
+numerics (`GPUWM_NUMERICS=strict` or `GPUWM_WRF_EXACT=1`) the unset fast switch means the earlier array
+kernels (nothing to set for a proof run), and any of the three switches set to `1` on a card is refused by
+name before the first step, on every grid: a regular (stage 1) grid, which keeps the array step under the switch, would still take the fused
+KPP and vertical-diffusion column kernels, and those refuse it too (`ocean_dyn/fast_switches.py`). A proof
+run takes the referee's arithmetic or nothing.
+
+**On by default since 0.5.2, the same bytes: the mEVP stress kernel's ice-free shortcut.** Where the ice
+has no strength (P = 0 in a T-cell, or in every wet T-cell around a corner) the stress update is the
+stresses' relaxation alone (zeta, eta and the replacement pressure are 0); the kernel takes it without
+computing the strain rates. The bytes are the 0.5.1 kernel's (`tests/test_ocean_dyn_mevp_ice_free_skip.py`
+against that kernel kept verbatim; the 30-day runs below).
+
+Measured for 0.5.2 on 5 December 2026, before the fused step became the default (so "unset" below is the
+earlier kernels, `GPUWM_OCEAN_FAST_CUDA=0` now, and "the fast switch" is today's default), every number read
+from the runs' own rows and states. The case: the
+1 degree x 75 tripolar grid (`build-grid --kind tripolar_1deg`, sha256 b22aa504...), its RTOFS nowcast start
+of 2026-11-20 run from 2026-10-15 00Z under the GODAS pentads for 30 days (`ocean run --preset gfsv17
+--sea-ice mevp_5cat`, the ice from OISST of 2026-10-15: the start's ocean is five weeks off its forcing's
+dates, so this is a test of the code, not a forecast):
+
+- **Unset was 0.5.1, byte for byte.** 0.5.1 and this code, 30 days each: 15 of 15 ocean arrays at days
+  25 and 30 and 14 of 14 sea-ice arrays at day 30 identical in the default numerics (a 24 GB sm_89 card);
+  again over two days on a 32 GB and on a 16 GB sm_120 card, every daily checkpoint and the sea-ice state
+  equal as whole files. Strict numerics (`GPUWM_NUMERICS=strict`) give the default's bytes on this path (no
+  kernel of the default ocean step uses what they change), so they are no second check. `GPUWM_WRF_EXACT=1`
+  does change the arithmetic (after a day 14 of the 15 checkpoint arrays differ from the default's) and gives
+  0.5.1's bytes too: one day on the 32 GB sm_120 card, the checkpoint and the sea-ice state equal as whole
+  files.
+- **Times of the default** (a 16 GB sm_120 card held alone; the median step of each model day, 0.5.1 and this
+  code alternated, three days each): the ocean and ice step 237.2, 237.2 and 238.0 ms in 0.5.1 against
+  231.0, 231.6 and 230.6 ms here, of which the sea ice 44.8, 44.9 and 45.1 ms against 38.5, 38.7 and 38.2 ms
+  (the ice-free shortcut).
+- **Times of the switches** (the median step of a model day in two-day runs on the 24 GB sm_89 card, which
+  other work was sharing, the quickest day of each setting; other days ran up to twice as slow): ocean and ice
+  step 206.3 ms unset in 0.5.1, 119.1 ms with 0.5.1's `GPUWM_OCEAN_FAST_CUDA=1`, 22.4 ms with it here (sea
+  ice 7.8 ms), 13.6 ms with `ARWEN_OCEAN_MIXED_PREC=1` in its first form, with the split advection (sea ice
+  3.5 ms); the unsplit form that replaced it took 119.55 against 119.21 ms a step at 0.25 degree (a 96 GB
+  sm_120 card held alone, three interleaved pairs). The card memory pool peaked at 2.33,
+  2.77 and 2.43 GiB.
+- **Books over 30 days:** heat and salt within 4.6e-16 of their sources and volume within 1.9e-16 unset and
+  with the fast switch; within 6.9e-14 (heat) and 7.5e-14 (salt) with mixed precision in its first form (split
+  advection, binary32 equation of state); the released form's heat book was within 1.7e-15 over three days at
+  1 degree (the first form's 7.0e-15 on the same days) and within 1.8e-14 (heat) and 1.9e-14 (salt) over
+  30 days at 0.25 degree. The north fold's
+  velocity asymmetry 0, no dry cell written, every array finite, in every run.
+- **How far each moves the run** (against the default on the same card, on the wet cells). With the fast
+  switch, on the 24 GB sm_89 card, the sea-surface temperature differs by 2.0e-6 K rms (5.0e-4 K at most)
+  after 6 hours, 1.7e-5 K rms (2.7e-3 K) after a day and 0.016 K rms (0.78 K) after 30 days; 0.5.1's switch
+  there differed by 1.2e-5 K rms after a day and 0.016 K rms after 30 days. On the 32 GB sm_120 card after a
+  day: 1.4e-5 K rms (2.7e-3 K at most; the 3-D temperature 0.019 K at most), against 2.1e-6 K rms
+  (4.0e-4 K; 3.3e-3 K) for 0.5.1's switch, about seven times less. Both are rounding grown by the flow,
+  and by 30 days they had grown to the same size on the sm_89 card. With mixed precision: 0.0075 K rms
+  (0.39 K at most) after 6 hours, 0.029 K rms (1.36 K) after a day, 0.032 K rms (0.97 K) after 30 days;
+  surface currents 0.0013, 0.0024 and 0.0058 m/s rms (0.065, 0.11 and 0.25 m/s at most); sea level 0.11,
+  0.12 and 0.91 mm rms; ice concentration 0.0001, 0.0004 and 0.009 rms (sm_89); after a day on the sm_120
+  card 0.028 K rms (1.36 K at most) in sea-surface temperature, 0.0023 m/s rms (0.11 m/s) in surface
+  currents and 0.13 mm rms in sea level, the same within 5 %. Those mixed figures are of the mixed step in its
+  first form (split advection, binary32 equation of state). The released mixed step, on a 16 GB sm_120
+  card: sea-surface temperature 0.022 K rms (0.82 K at most) after 18 hours, 0.026 K rms (0.86 K) after a
+  day and 0.030 K rms (1.08 K) after three days; sea level 0.019, 0.031 and 0.13 mm rms; surface currents
+  0.0020, 0.0022 and 0.0033 m/s rms; the first form on the same card 0.028 K rms (1.36 K) and 0.125 mm rms
+  after a day. On the maps (the package's renderer) the mixed step's SST differences after a day are
+  single cells and small clusters in the subtropical gyres of the North Pacific, the North Atlantic and the
+  Bay of Bengal, not a shift of the field, and after three days still so; after 30 days both switches show
+  the same kind of scattered cells, more of them with mixed precision.
+- **Coupled** (with the mixed step's first form, split advection and binary32 equation of state; not rerun
+  on the released form): gpuwm-hex 0.7.5's 60 km L55 tempo_edmf day from the GFS analysis of 2026-11-20
+  coupled to this ocean on the same 1 degree grid (`--ocean-mode coupled`) with `ARWEN_GLOBAL_TURBO=1`, a
+  32 GB sm_120 card:
+  24 hours, 96 couplings, the exchange's heat within 1.1e-13 and its water within 1.6e-15 in every window,
+  4.55 s of ocean time over the day, 3.67 s of it in the first window.
+- **Quarter degree** (a 96 GB sm_120 card). The released mixed step over 30 days: sea level within 0.029 m
+  of the binary64 fused step (rms 0.76 mm), surface currents within 0.23 m/s. The first form grew a sea-level
+  dipole of 0.74 m and 1.45 m/s at the tripolar join row near 65N (Iceland to Norway): its split advection
+  seeded it at the front there, and its binary32 `rho - rho_ref` (two numbers near 1028 kg m-3 taken from
+  each other) shifted the Arctic's sea level. The binary64 fused step forced off the workspace
+  (`ARWEN_OCEAN_SPILL_MIX=1`, 30.4 GiB of pool against 44.3) matched the workspace route after a day to
+  5.2e-6 m rms in sea level and 2.6e-4 K rms in the 3-D temperature. The workspace route keeps its arrays on a card of about 80 GB or more
+  (64 float64 3-D arrays of 116.6 million cells within three quarters of the card); on smaller cards the
+  switch runs the fused kernels with the mixing arrays parked in host memory, as before. The quarter-degree
+  ocean with its sea ice held 38.9 GiB on a 96 GB card in 0.5.0's measurements and does not fit a 32 GB card.
+
+**The default since 0.5.2** (measured on 6 December 2026 on the same case, 30 days, a 16 GB sm_120 card, the
+fused step against the earlier kernels, both before the fixes below; every number from the runs' own
+states and rows):
+
+- The fused step unset is the fused step set to 1, byte for byte: day 29 and day 30, every ocean and sea-ice
+  array. `GPUWM_OCEAN_FAST_CUDA=0` and `GPUWM_NUMERICS=strict` (unset) gave the earlier kernels' bytes for
+  each day they ran (two days and one).
+- Sea-surface temperature 2.0e-5 K rms (2.8e-3 K at most) after a day, 7.2e-3 K rms (0.67 K) after 10 days and
+  0.017 K rms (0.81 K, single cells) after 30; 3-D temperature 0.011 K rms after 30 days; sea level 1.0e-4 m
+  rms; ice concentration 0.006 rms. The area-mean SST of the tropics, either hemisphere's extratropics, the
+  Arctic and the Southern Ocean within 3e-4 K of the earlier kernels' at day 30 and with no trend: rounding
+  grown by the flow, not a drift.
+- Books: the ocean's heat, salt and volume and the ice's energy and volume within 4e-16 every day in both.
+  Ice extent within 0.013 million km2 and volume within 0.002 thousand km3 every day.
+- Against OISST v2.1 (daily, the valid day, area-weighted on the model's wet cells): the mean SST error over
+  days 1 to 30 the same within 3e-5 K globally and 7e-5 K in every region.
+- The day-30 maps of SST, surface speed, sea level and ice (the package's renderer) show scattered single
+  cells in the difference and no stripe, dipole or shift along the join row (65N) or in the Arctic, in
+  either arm.
+
+**The 1 degree tripolar grid's lateral friction (fixed in 0.5.2).** On the 1 degree tripolar grid the
+GFSv17-class configuration carried the quarter degree's lateral friction alone (biharmonic Smagorinsky, a
+50 m2/s Laplacian floor, no Laplacian Smagorinsky). From day 10 of the case above the momentum advection drove
+a surface jet through a corner of Jones Sound (near 76N 275-278E, the Canadian Arctic Archipelago): 3.5 m/s by
+day 13, 6.6 m/s by day 18, the sea ice dragged to 8 m/s, in 0.5.1 as published, with every fast switch and with
+the sea ice off. With the momentum advection off it did not grow; with the vertical momentum advection alone
+off it grew faster; a Laplacian floor of 1000 m2/s only delayed it (4.2 m/s by day 30). A tripolar grid
+coarser than the quarter degree now adds the Laplacian Smagorinsky of the package's 1 degree configuration
+(`visc_smag` 2.0, `driver.gfsv17_settings`), read from the grid file: in the ocean-only run, in this
+package's dynamic coupled door (`[ocean] mode = "dynamic"`, where the grid enters as
+`dynamic_grid_kind = "tripolar_025"`, above) and in the exchange stepper (`OceanStepper`, the door
+gpuwm-hex's `--ocean-mode coupled` takes). The figures below are the ocean-only run's. The quarter degree
+is unchanged. The same 30 days: no current above 1.4 m/s and no ice above 0.9 m/s anywhere; the mean SST
+error against OISST over days 1 to 30 0.913 K globally (0.915 K before) and 0.975 K north of 60N (0.996 K),
+every other region within 1 mK of before.
+
+**A resumed run is the uninterrupted run (fixed in 0.5.2).** The frazil the last ocean step formed is kept in
+`ice-state.npz` for the next ice step (a checkpoint without it still resumes, with none), and the SSS
+restoring target is taken at its cache slot's own time (it was taken at the time of whichever step first
+asked, so a resumed run restored toward another target). The 1 degree case resumed at day 15 gives the
+uninterrupted run's day-30 checkpoint and sea-ice state, whole files equal; one step after a resume both the
+fused and the earlier kernels give the uninterrupted bytes. The target change moves a run by 4e-4 K rms in SST
+after a day and 0.014 K rms after 30 days.
 
 Ported onto 0.5.0 from a fused-kernel branch of 2 December 2026. Not taken: that branch's fused sea-ice
 advection, ridging and thermodynamics kernels, which carry the sea ice of an older tree (they do not keep
 0.5.0's stray-contents repair of the rebinning); 0.5.0 already shares the ice advection's velocity
-geometry across every advected field, which is what a separate transport-plan hoist proposed.
+geometry across every advected field, which is what a separate transport-plan hoist proposed. (0.5.2 takes
+other fused sea-ice kernels, which do keep the repair: their rebinning is held to SeaIceMEVP's own method on
+columns with volume, snow and enthalpy but no area, and whole fused ice steps close their books;
+`tests/test_ocean_dyn_fused_kernels.py`.)
 
 Measured on 2026-12-03 on the 1 degree x 30 tripolar grid (`build_tripolar_grid(nx=360, ny_south=31,
 ny_merc=172, ny_bipolar=67, nlev=30)`, sha256 68c539ec...), ten ocean steps of 720 s and five sea-ice steps
@@ -584,8 +803,9 @@ a run's own output.
   one cell, the ocean connected to the equatorial Pacific kept): cut-off
   seas are dropped (the Black Sea), straits are whole cells wide, and no
   sill-keeping smoothing is done.
-- The mEVP ice in an ocean-only run has a stand-in air; in a coupled run it
-  is refused (above).
+- The mEVP ice in an ocean-only run has a stand-in air; in ArWen Global's
+  coupled run it is refused, and gpuwm-hex's coupled door takes it through
+  the exchange's stepper (above).
 - Beyond GODAS's rows (the Arctic, south of 74.5S) the start's sea level is
   a fill from GODAS's edge, not an analysis, and the ocean-only forcing is 0.
 - The tripolar grid and start take the 0.5.0 rules of "Fixed in 0.5.0"

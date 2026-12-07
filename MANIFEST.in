@@ -69,6 +69,7 @@ include RELEASE-NOTES-0.3.0.md
 include RELEASE-NOTES-0.4.0.md
 include RELEASE-NOTES-0.5.0.md
 include RELEASE-NOTES-0.5.1.md
+include RELEASE-NOTES-0.5.2.md
 # The revision of the last cut of the model's source (SOURCE.md).  A reader
 # of an sdist has the code and no way to place it without this.
 include SOURCE.md

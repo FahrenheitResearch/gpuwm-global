@@ -568,6 +568,15 @@ def checkpoint_metadata(
             for name, array in arrays.items()
         },
     }
+    # A state advanced under an experimental fast part (arwen_global.turbo)
+    # says so: a restart, a cycle or a reader of the archive can tell it
+    # from a default one.  No entry when no part is asked for, so a default
+    # checkpoint's metadata, and its self_sha256, are the ones they were.
+    from .turbo import checkpoint_record
+
+    turbo = checkpoint_record()
+    if turbo is not None:
+        metadata["turbo"] = turbo
     # Enforce pure JSON scheduler/identity state before any bytes are published.
     _canonical(metadata)
     metadata["self_sha256"] = hashlib.sha256(_canonical(metadata)).hexdigest()
@@ -841,8 +850,14 @@ def read_checkpoint(
             "checkpoint schema mismatch; Level-4 checkpoints require the "
             "explicit migrate-level4-checkpoint command"
         )
-    if not isinstance(metadata, dict) or set(metadata) != required:
+    # ``turbo`` is the one optional entry: present only on a state advanced
+    # under an experimental fast part (checkpoint_metadata).
+    if not isinstance(metadata, dict) or set(metadata) - {"turbo"} != required:
         raise ValueError("checkpoint metadata inventory mismatch")
+    if "turbo" in metadata and not (
+            isinstance(metadata["turbo"], dict)
+            and isinstance(metadata["turbo"].get("parts"), list)):
+        raise ValueError("checkpoint metadata turbo entry is not a record of parts")
     schema = metadata["schema"]
     if schema not in (
         CHECKPOINT_SCHEMA, SEMILAG_CHECKPOINT_SCHEMA,

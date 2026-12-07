@@ -15,7 +15,9 @@ its stress is GODAS's; the run's rows say so.
 
 Resumable: a state checkpoint (``state-<step>.npz``, every array of the
 state, bitwise) is written every ``checkpoint_days``; a run started again
-in the same folder continues from the newest one.  Rows go to
+in the same folder continues from the newest one, and says so on its first
+line.  ``--fresh`` (``fresh=True``) starts over instead: the run's own files
+in the folder (:data:`RUN_FILES`) are removed first.  Rows go to
 ``rows.jsonl`` once a model day.
 """
 from __future__ import annotations
@@ -60,6 +62,14 @@ class GodasForcing:
         return {k: (1.0 - w) * a[k] + w * b[k] for k in a}
 
 
+#: The frazil (J m-2) an ocean step formed, which the next sea-ice step takes in: carried in the ice checkpoint.
+#: THE BREAKAGE IT PREVENTS: a run resumed from a checkpoint started its first ice step without the last step's
+#: frazil and left the uninterrupted run from there (with init.Targets' restoring-target cache, the other cause:
+#: the 1 degree tripolar run with 5-category ice resumed at day 15 was 0.06 K apart in SST a day later; with
+#: both fixed its day-30 checkpoint and sea-ice state equal the uninterrupted run's as whole files).
+FRAZIL_KEY = "carried_frazil_j_m2"
+
+
 def save_state(path: Path, state: dict, meta: dict) -> None:
     tmp = path.with_suffix(".tmp.npz")
     np.savez(tmp, **{k: _host(v) for k, v in state.items()}, meta_json=json.dumps(meta))
@@ -77,6 +87,29 @@ def load_state(path: Path, xp) -> tuple[dict, dict]:
 GFSV17_PARAMS = dict(dt=900.0, gm=False, kpp=True, mixing_stage2=True, sponge=False,
                      visc_a_min=50.0, visc_smag=0.0, visc_biharmonic=0.06,
                      visc_biharmonic_min=1.0e9, grid="tripolar_025")
+
+
+#: The tripolar grid GFSV17_PARAMS were set for (the quarter degree: 1440 columns).
+GFSV17_NX = 1440
+
+
+def gfsv17_settings(grid) -> dict:
+    """GFSV17_PARAMS for this tripolar grid.  On a grid coarser than the quarter degree (the 1 degree
+    tripolar grid) the Laplacian Smagorinsky viscosity of the package's 1 degree configuration
+    (``visc_smag`` = OceanParams' 2.0) acts beside the biharmonic one; the quarter degree is unchanged.
+
+    THE BREAKAGE IT PREVENTS: the 1 degree tripolar grid ran the quarter degree's lateral friction alone
+    (biharmonic Smagorinsky, a 50 m2 s-1 Laplacian floor and no Laplacian Smagorinsky), and nothing damped the
+    flow the momentum advection drove through a corner of the Canadian Arctic Archipelago's channels at its
+    30 km cells: from day 10 of the 1 degree run from 2026-10-15 a surface jet grew near 76N 275-278E (Jones
+    Sound) to 3.5 m s-1 by day 13 and 6.6 m s-1 by day 18, the same in every numerics, in 0.5.1 as published
+    and with the sea ice off; with the momentum advection off it did not grow, and a twenty-fold Laplacian
+    floor only delayed it (4.2 m s-1 by day 30).  With the Laplacian Smagorinsky the same 30 days stay under
+    1.4 m s-1 everywhere (tests/test_ocean_dyn_tripolar_friction.py holds the setting)."""
+    out = dict(GFSV17_PARAMS)
+    if int(grid.nx) < GFSV17_NX:
+        out["visc_smag"] = OceanParams().visc_smag
+    return out
 
 
 #: GODAS's own SST relaxation as a piston velocity (m/day): its 10 m top level relaxed to the
@@ -128,7 +161,7 @@ def gfsv17_params(grid, sea_ice: str = "none") -> OceanParams:
     if not getattr(grid, "tripolar", False):
         raise ValueError("the gfsv17 configuration runs on the tripolar 1/4 degree grid: build it with "
                          "`gpuwm-global ocean build-grid --kind tripolar_025` and its start with build-init")
-    p = replace(OceanParams(), **GFSV17_PARAMS, sea_ice=sea_ice)
+    p = replace(OceanParams(), **gfsv17_settings(grid), sea_ice=sea_ice)
     return replace(p, substeps=grid.barotropic_substeps(p.dt))
 
 
@@ -200,12 +233,42 @@ def _restoring_rows(grid, flux_sum, steps: int) -> dict:
                                              round(float(f[j, i]), 1)]}
 
 
+#: What a run writes into its folder, and all that ``--fresh`` removes there.
+#: THE BREAKAGE ``--fresh`` PREVENTS (fresh-install walk of 0.5.2): a second
+#: ``ocean run`` into the same ``--out`` resumed from the newest state with
+#: nothing in its help to say so, so a user rerunning to start over got a
+#: resumed run, and its rows appended to the first run's.
+RUN_FILES = ("state-*.npz", "ice-state.npz", "ice-state.tmp.npz", "rows.jsonl", "run.json")
+
+
+def start_over(out: Path) -> list[Path]:
+    """Remove the run's own files and map folders in ``out`` (``--fresh``);
+    returns what was removed.  Nothing else in the folder is touched."""
+    import shutil
+
+    removed = []
+    for pattern in RUN_FILES:
+        for path in sorted(out.glob(pattern)):
+            if path.is_file():
+                path.unlink()
+                removed.append(path)
+    for path in sorted(out.glob("maps-day[0-9][0-9][0-9]")):
+        if path.is_dir():
+            shutil.rmtree(path)
+            removed.append(path)
+    return removed
+
+
 def run(*, grid_path, init_path, godas_dir, start: datetime, days: float, out_dir, xp,
         params: OceanParams | None = None, checkpoint_days: float = 5.0, log=print,
         sst_restore_days: float | None = None, config: str | None = None, sea_ice: str = "none",
-        ice_start=None, maps: bool = False) -> dict:
+        ice_start=None, maps: bool = False, fresh: bool = False) -> dict:
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
+    if fresh:
+        removed = start_over(out)
+        log(f"ocean run: --fresh: starting over in {out}"
+            + (f" (removed {len(removed)} files and folders of the earlier run)" if removed else ""))
     grid = OceanGrid.load(grid_path)
     init = OceanInit(init_path)
     if params is None or config is not None:
@@ -228,12 +291,18 @@ def run(*, grid_path, init_path, godas_dir, start: datetime, days: float, out_di
         params = replace(params, sst_restoring_days=tripolar_sst_restoring_days(grid))
     targets = Targets(init, start, xp)
     model = OceanModel(grid, params, xp, targets=targets.as_model_targets())
+    if getattr(grid, "tripolar", False) and xp is not np:
+        log("ocean run: step kernels " + ("fused (GPUWM_OCEAN_FAST_CUDA, the default on a card; =0 takes the "
+                                          "earlier array kernels)" if model._bt_runner is not None else
+                                          "array (the earlier kernels: GPUWM_OCEAN_FAST_CUDA=0 or strict numerics)")
+            + (", binary32 parts (ARWEN_OCEAN_MIXED_PREC)" if model.mixed_prec else ""))
     forcing = GodasForcing(grid, godas_dir, xp)
     ckpts = sorted(out.glob("state-*.npz"))
     if ckpts:
         state, meta = load_state(ckpts[-1], xp)
         step0 = int(meta["step"])
-        log(f"ocean run: resuming from {ckpts[-1].name} (step {step0})")
+        log(f"ocean run: resuming from {ckpts[-1].name} (step {step0}) in {out}; "
+            "--fresh starts over")
     else:
         a = init.arrays
         state = model.new_state(a["theta"], a["salt"], a["u"], a["v"], a["eta"])
@@ -254,7 +323,11 @@ def run(*, grid_path, init_path, godas_dir, start: datetime, days: float, out_di
         ice_path = out / "ice-state.npz"
         if ckpts and ice_path.exists():
             with np.load(ice_path, allow_pickle=False) as d:
-                ice_st = {k: xp.asarray(d[k]) for k in d.files}
+                ice_st = {k: xp.asarray(d[k]) for k in d.files if k != FRAZIL_KEY}
+                # the frazil the last step formed, which the next ice step takes in (a checkpoint of 0.5.1 and
+                # earlier has none)
+                if FRAZIL_KEY in d.files:
+                    frazil = xp.asarray(d[FRAZIL_KEY])
         else:
             from .tripolar_case import oisst_ice
 
@@ -361,7 +434,8 @@ def run(*, grid_path, init_path, godas_dir, start: datetime, days: float, out_di
                            "valid": (start + timedelta(seconds=(n + 1) * dt)).isoformat()})
                 if ice_st is not None:
                     tmp = out / "ice-state.tmp.npz"
-                    np.savez(tmp, **{k: _host(v) for k, v in ice_st.items()})
+                    carried = {} if frazil is None else {FRAZIL_KEY: _host(frazil)}
+                    np.savez(tmp, **{k: _host(v) for k, v in ice_st.items()}, **carried)
                     tmp.replace(out / "ice-state.npz")
                 for old in sorted(out.glob("state-*.npz"))[:-2]:
                     old.unlink()
@@ -391,6 +465,7 @@ def main(argv=None):
     ap.add_argument("--sea-ice", choices=("none", "mevp_5cat"), default="none")
     ap.add_argument("--ice-start", default=None)
     ap.add_argument("--maps", action="store_true")
+    ap.add_argument("--fresh", action="store_true")
     args = ap.parse_args(argv)
     if args.xp == "cupy":
         import cupy as xp
@@ -400,7 +475,8 @@ def main(argv=None):
     run(grid_path=args.grid, init_path=args.init, godas_dir=args.godas_dir, start=start,
         days=args.days, out_dir=args.out, xp=xp, checkpoint_days=args.checkpoint_days,
         sst_restore_days=args.sst_restore_days, log=lambda s: print(s, flush=True),
-        config=args.preset, sea_ice=args.sea_ice, ice_start=args.ice_start, maps=args.maps)
+        config=args.preset, sea_ice=args.sea_ice, ice_start=args.ice_start, maps=args.maps,
+        fresh=args.fresh)
     return 0
 
 

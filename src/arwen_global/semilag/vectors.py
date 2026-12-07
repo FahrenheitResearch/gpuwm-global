@@ -90,15 +90,12 @@ def _arrival_trigonometry(tables: SphericalGridTables, *, xp=None, dtype=None,
     """``(sin phi, cos phi, sin lambda, cos lambda)`` of the grid points,
     shaped to broadcast over a ``(nlev, nlat, nlon)`` volume, or over a
     band's ``rows`` cut out of the whole grid's values."""
-    xp = tables.xp if xp is None else xp
-    dtype = tables.dtype if dtype is None else dtype
-    nlat, nlon = tables.shape
+    nlat, _nlon = tables.shape
     rows = slice(0, nlat) if rows is None else rows
-    lat = xp.asarray(tables.lat_ext_host[2:nlat + 2], dtype=dtype)
-    lon = xp.asarray(np.arange(nlon) * tables.dlam, dtype=dtype)
+    sin_lat, cos_lat, sin_lon, cos_lon = tables.trigonometry(xp=xp, dtype=dtype)
     return (
-        xp.sin(lat)[None, :, None][:, rows], xp.cos(lat)[None, :, None][:, rows],
-        xp.sin(lon)[None, None, :], xp.cos(lon)[None, None, :],
+        sin_lat[None, :, None][:, rows], cos_lat[None, :, None][:, rows],
+        sin_lon[None, None, :], cos_lon[None, None, :],
     )
 
 

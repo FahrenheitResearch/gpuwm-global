@@ -91,8 +91,39 @@ def module_source(name: str) -> str:
             + (_KDIR / f"{name}.cu").read_text(encoding=_ENCODING))
 
 
-@lru_cache(maxsize=None)
+#: The compile options of a physics module under the experimental
+#: ``ARWEN_GLOBAL_TURBO_PHYSICS`` part (arwen_global.turbo): the sources'
+#: ``#ifdef ARWEN_GLOBAL_TURBO_PHYSICS`` branches (native binary32 in place
+#: of the glibc-exact float32 routines and of four binary64 spots).  Off by
+#: default; the default modules are compiled with the options below,
+#: unchanged.
+#:
+#: NOT --use_fast_math.  Its intrinsic transcendentals (``__expf``,
+#: ``__powf`` and the rest standing in for the library calls) shut Noah's
+#: evaporation down: an afternoon hour over tropical land ended 8.6 K
+#: warmer in the skin on average (14.5 K at most) with 276 W/m2 less latent
+#: heat, and a T255 forecast's land surface ran warm and dry (+0.43 K skin,
+#: +0.14 K 2 m temperature, -10 % convective rain over land at hour 6).
+#: Its flush-to-zero, division and square-root options alone moved nothing.
+TURBO_PHYSICS_OPTIONS = ("-std=c++17", "-DARWEN_GLOBAL_TURBO_PHYSICS=1")
+
+
+def _turbo_physics() -> bool:
+    from ...turbo import enabled
+
+    return enabled("physics")
+
+
 def load_module(name: str):
+    """The compiled module ``name``: the default build, or the experimental
+    turbo build when ``ARWEN_GLOBAL_TURBO_PHYSICS`` is on (each cached)."""
+    if _turbo_physics():
+        return _load_module_turbo(name)
+    return _load_module_default(name)
+
+
+@lru_cache(maxsize=None)
+def _load_module_default(name: str):
     import cupy as cp
     src = module_source(name)
     mod = cp.RawModule(code=src, options=("-std=c++17",), name_expressions=None)
@@ -104,16 +135,30 @@ def load_module(name: str):
 
 
 @lru_cache(maxsize=None)
-def load_module_int_defines(
-        name: str, defines: tuple[tuple[str, int], ...]):
-    """Compile one kernel source with a small, identity-bound integer tier.
-
-    This keeps compile-time local-array bounds specialized without enlarging
-    the common kernel.  Only uppercase C-preprocessor identifiers and positive
-    integer values are accepted; callers cannot inject arbitrary source text.
-    """
-    import re
+def _load_module_turbo(name: str):
     import cupy as cp
+    src = module_source(name)
+    mod = cp.RawModule(code=src, options=TURBO_PHYSICS_OPTIONS,
+                       name_expressions=None)
+    mod.compile()
+    from gpuwm.certify.kernel_manifest import record_module
+    record_module(f"{MODULE_KEY_ROOT}:{name}+turbo",
+                  source=src, options=TURBO_PHYSICS_OPTIONS, module=mod)
+    return mod
+
+
+def _clear_load_module() -> None:
+    _load_module_default.cache_clear()
+    _load_module_turbo.cache_clear()
+
+
+load_module.cache_clear = _clear_load_module
+load_module.cache_info = _load_module_default.cache_info
+
+
+def _int_defines_source(name: str, defines: tuple[tuple[str, int], ...]):
+    """Validate an integer tier and assemble its source: ``(src, tier)``."""
+    import re
 
     normalized = tuple((str(key), int(value)) for key, value in defines)
     if normalized != defines:
@@ -126,14 +171,61 @@ def load_module_int_defines(
                 f"CUDA integer define {key} must be a positive integer")
     prefix = "\n".join(f"#define {key} {value}" for key, value in normalized)
     src = module_source_int_defines(name, normalized, prefix=prefix)
+    tier = ",".join(f"{key}={value}" for key, value in normalized)
+    return src, tier
+
+
+def load_module_int_defines(
+        name: str, defines: tuple[tuple[str, int], ...]):
+    """Compile one kernel source with a small, identity-bound integer tier.
+
+    This keeps compile-time local-array bounds specialized without enlarging
+    the common kernel.  Only uppercase C-preprocessor identifiers and positive
+    integer values are accepted; callers cannot inject arbitrary source text.
+    The experimental turbo build when ``ARWEN_GLOBAL_TURBO_PHYSICS`` is on.
+    """
+    if _turbo_physics():
+        return _load_module_int_defines_turbo(name, defines)
+    return _load_module_int_defines_default(name, defines)
+
+
+@lru_cache(maxsize=None)
+def _load_module_int_defines_default(
+        name: str, defines: tuple[tuple[str, int], ...]):
+    import cupy as cp
+
+    src, tier = _int_defines_source(name, defines)
     mod = cp.RawModule(code=src, options=("-std=c++17",),
                        name_expressions=None)
     mod.compile()
     from gpuwm.certify.kernel_manifest import record_module
-    tier = ",".join(f"{key}={value}" for key, value in normalized)
     record_module(f"{MODULE_KEY_ROOT}:{name}[{tier}]",
                   source=src, options=("-std=c++17",), module=mod)
     return mod
+
+
+@lru_cache(maxsize=None)
+def _load_module_int_defines_turbo(
+        name: str, defines: tuple[tuple[str, int], ...]):
+    import cupy as cp
+
+    src, tier = _int_defines_source(name, defines)
+    mod = cp.RawModule(code=src, options=TURBO_PHYSICS_OPTIONS,
+                       name_expressions=None)
+    mod.compile()
+    from gpuwm.certify.kernel_manifest import record_module
+    record_module(f"{MODULE_KEY_ROOT}:{name}[{tier}]+turbo",
+                  source=src, options=TURBO_PHYSICS_OPTIONS, module=mod)
+    return mod
+
+
+def _clear_load_module_int_defines() -> None:
+    _load_module_int_defines_default.cache_clear()
+    _load_module_int_defines_turbo.cache_clear()
+
+
+load_module_int_defines.cache_clear = _clear_load_module_int_defines
+load_module_int_defines.cache_info = _load_module_int_defines_default.cache_info
 
 
 #: Manifest namespace for the translation units the loaders above compile.
@@ -161,14 +253,37 @@ from ..launch_observer import observe as _observe  # noqa: E402
 
 
 @lru_cache(maxsize=None)
+def _get_kernel_keyed(name: str, func: str, turbo: bool):
+    loader = _load_module_turbo if turbo else _load_module_default
+    return loader(name).get_function(func)
+
+
 def _get_kernel_cached(name: str, func: str):
-    return load_module(name).get_function(func)
+    """The cached handle of the build in effect (default or turbo)."""
+    return _get_kernel_keyed(name, func, _turbo_physics())
+
+
+_get_kernel_cached.cache_clear = _get_kernel_keyed.cache_clear
+_get_kernel_cached.cache_info = _get_kernel_keyed.cache_info
 
 
 @lru_cache(maxsize=None)
+def _get_kernel_int_defines_keyed(
+        name: str, func: str, defines: tuple[tuple[str, int], ...],
+        turbo: bool):
+    loader = (_load_module_int_defines_turbo if turbo
+              else _load_module_int_defines_default)
+    return loader(name, defines).get_function(func)
+
+
 def _get_kernel_int_defines_cached(
         name: str, func: str, defines: tuple[tuple[str, int], ...]):
-    return load_module_int_defines(name, defines).get_function(func)
+    """The cached handle of the build in effect (default or turbo)."""
+    return _get_kernel_int_defines_keyed(name, func, defines, _turbo_physics())
+
+
+_get_kernel_int_defines_cached.cache_clear = _get_kernel_int_defines_keyed.cache_clear
+_get_kernel_int_defines_cached.cache_info = _get_kernel_int_defines_keyed.cache_info
 
 
 def get_kernel(name: str, func: str):

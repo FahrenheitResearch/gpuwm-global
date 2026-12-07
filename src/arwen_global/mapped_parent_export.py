@@ -771,7 +771,7 @@ def export_mapped_parent(
     from .pins import pins_hash
     from .receipt import write_receipt
     from .runner import (
-        adopt_checkpoint_clock, build_model_and_cold_state, build_transform,
+        adopt_checkpoint_clock, build_transform, model_for_checkpoints,
     )
     from .checkpoint import read_checkpoint, state_from_checkpoint
     from .spectral.sampling import regular_latlon_coordinates
@@ -792,8 +792,9 @@ def export_mapped_parent(
     output = Path(os.path.abspath(outdir))
     checkpoints = [Path(os.path.abspath(item)) for item in checkpoints]
     transform = build_transform(cfg)
-    model, _cold = build_model_and_cold_state(
-        cfg, transform, scratch_destination=output)
+    model = model_for_checkpoints(cfg, transform, checkpoints,
+                                  scratch_destination=output,
+                                  door="export-mapped-parent")
     clock = model.forecast_clock
     start = tape_start(clock, given)
     backend = transform.backend

@@ -251,8 +251,13 @@ def test_the_drag_joins_the_identity_only_when_on():
     on = NativePhysicsOptions.from_mapping(_raw(orographic_drag="kim-gwdo"))
     assert on.orographic_drag_enabled
     assert on.identity["orographic_drag"] == "kim-gwdo"
+    # "gsl" (WRF gwd_opt = 3) has been a scheme of its own since the gfsv17
+    # suite (0.5.0): it is admitted and named in the identity, not refused.
+    gsl = NativePhysicsOptions.from_mapping(_raw(orographic_drag="gsl"))
+    assert gsl.orographic_drag_enabled
+    assert gsl.identity["orographic_drag"] == "gsl"
     with pytest.raises(ValueError, match="orographic_drag must be"):
-        NativePhysicsOptions.from_mapping(_raw(orographic_drag="gsl"))
+        NativePhysicsOptions.from_mapping(_raw(orographic_drag="kim-gwdo-2"))
 
 
 # ---------------------------------------------------------------------------

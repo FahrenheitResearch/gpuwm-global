@@ -18,8 +18,10 @@ from .column import _TILE_COLS_MAX, _get_scratch
 from .grid import GRAVITY, RHO0
 
 
-def fast_cuda_enabled(xp) -> bool:
-    return xp.__name__ == "cupy" and os.environ.get("GPUWM_OCEAN_FAST_CUDA", "0").strip() == "1"
+def fast_cuda_enabled(xp, default: bool = False) -> bool:
+    from .fast_switches import fast_cuda_on
+
+    return xp.__name__ == "cupy" and fast_cuda_on(default=default)
 
 
 def _stream_key(cp) -> tuple[int, int, int]:

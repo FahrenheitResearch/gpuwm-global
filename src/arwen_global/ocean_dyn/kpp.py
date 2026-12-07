@@ -38,7 +38,6 @@ papers named here, not from any model's source):
 from __future__ import annotations
 
 from functools import lru_cache
-import os
 
 import numpy as np
 
@@ -219,15 +218,24 @@ def interior(n2, shear2, lat_abs, xp):
     return kappa, nu
 
 
-def _use_cuda_kpp(xp) -> bool:
-    return xp.__name__ == "cupy" and os.environ.get("GPUWM_OCEAN_FAST_CUDA", "0").strip() == "1"
+def _use_cuda_kpp(xp, default: bool = False) -> bool:
+    """The fused KPP column kernel under the fast switch (``default``: the caller's own when the switch is
+    unset, True from the tripolar ocean's fused step); refused by name under strict numerics when set to 1,
+    whoever calls (fast_switches.py)."""
+    from .fast_switches import fast_cuda_on, refuse_under_strict
+
+    if xp.__name__ == "cupy" and fast_cuda_on(default=default):
+        refuse_under_strict()
+        return True
+    return False
 
 
-@lru_cache(maxsize=2)
-def _kpp_kernel(u_is_f32: bool):
+@lru_cache(maxsize=4)
+def _kpp_kernel(u_is_f32: bool, compute_f32: bool = False, io_f32: bool = False):
     import cupy as cp
 
     utype = "float" if u_is_f32 else "double"
+    auxt = "float" if io_f32 else "double"
     code = f"""
     __device__ __forceinline__ double _cbrt_signed(double x) {{
         double ax = fabs(x);
@@ -281,10 +289,10 @@ def _kpp_kernel(u_is_f32: bool):
         const {utype}* __restrict__ uT,
         const {utype}* __restrict__ vT,
         const double* __restrict__ h,
-        const double* __restrict__ depth_w,
-        const double* __restrict__ n2,
-        const double* __restrict__ drho_dt,
-        const double* __restrict__ drho_ds,
+        const {auxt}* __restrict__ depth_w,
+        const {auxt}* __restrict__ n2,
+        const {auxt}* __restrict__ drho_dt,
+        const {auxt}* __restrict__ drho_ds,
         double lat_abs, int mixing_stage2, int has_rough,
         double E_xy, double H_use, double tide_denom, double h_r,
         double* kap_t_out, double* kap_s_out, double* nu_out
@@ -392,16 +400,16 @@ def _kpp_kernel(u_is_f32: bool):
         const {utype}* __restrict__ uT,
         const {utype}* __restrict__ vT,
         const double* __restrict__ h,
-        const double* __restrict__ depth_t,
-        const double* __restrict__ depth_w,
-        const double* __restrict__ n2,
-        const double* __restrict__ drho_dt,
-        const double* __restrict__ drho_ds,
+        const {auxt}* __restrict__ depth_t,
+        const {auxt}* __restrict__ depth_w,
+        const {auxt}* __restrict__ n2,
+        const {auxt}* __restrict__ drho_dt,
+        const {auxt}* __restrict__ drho_ds,
         const double* __restrict__ ustar_arr,
         const double* __restrict__ q_ns_arr,
         const double* __restrict__ q_sw_arr,
         const double* __restrict__ salt_flux_arr,
-        const double* __restrict__ sw_frac_w,
+        const {auxt}* __restrict__ sw_frac_w,
         const double* __restrict__ f_abs_arr,
         const double* __restrict__ lat_abs_arr,
         const unsigned char* __restrict__ wet_arr,
@@ -409,13 +417,13 @@ def _kpp_kernel(u_is_f32: bool):
         const double* __restrict__ ice_frac_arr,
         const double* __restrict__ H_col_arr,
         const double* __restrict__ h_rough_arr,
-        double* __restrict__ out_kappa_t,
-        double* __restrict__ out_kappa_s,
-        double* __restrict__ out_kappa_m,
-        double* __restrict__ out_nonlocal,
+        {auxt}* __restrict__ out_kappa_t,
+        {auxt}* __restrict__ out_kappa_s,
+        {auxt}* __restrict__ out_kappa_m,
+        {auxt}* __restrict__ out_nonlocal,
         double* __restrict__ out_hbl,
         int nz, long long ncols,
-        int mixing_stage2, int has_stokes, int has_ice, int has_Hcol, int has_rough
+        int mixing_stage2, int has_stokes, int has_ice, int has_Hcol, int has_rough, int pre_zeroed
     ) {{
         long long col = (long long)blockIdx.x * blockDim.x + threadIdx.x;
         if (col >= ncols) return;
@@ -434,7 +442,21 @@ def _kpp_kernel(u_is_f32: bool):
         const double TIDE_U_RMS = {TIDE_U_RMS!r};
         const double LANGMUIR_ENH_MAX = {LANGMUIR_ENH_MAX!r};
 
+        // a dry column writes zeros and leaves (the same values as the loops below give it)
         int wet = wet_arr[col] != 0;
+        if (!wet) {{
+            if (!pre_zeroed) {{
+                for (int k = 0; k < nz; ++k) {{
+                    long long idx = (long long)k * ncols + col;
+                    if (mixing_stage2) out_kappa_t[idx] = 0.0;
+                    out_kappa_s[idx] = 0.0;
+                    out_kappa_m[idx] = 0.0;
+                    out_nonlocal[idx] = 0.0;
+                }}
+            }}
+            out_hbl[col] = 0.0;
+            return;
+        }}
         double ustar = ustar_arr[col];
         double q_ns = q_ns_arr[col];
         double q_sw = q_sw_arr[col];
@@ -487,52 +509,64 @@ def _kpp_kernel(u_is_f32: bool):
             long long idx = (long long)k * ncols + col;
             double hk = h[idx];
             int wet_k = (hk > 0.0);
-            if (wet_k) kmt += 1;
-
-            double n2k = n2[idx];
-            if (wet_k && n2k > n2_max) n2_max = n2k;
-
-            double frac_above = 1.0 - sw_frac_w[idx];
-            double frac_top = (k == 0) ? 0.0 : prev_frac_above;
-            double absorbed = 0.5 * (frac_top + frac_above);
-            double bflux_t = b_ns + b_sw * absorbed;
-            double dtk = depth_t[idx];
-
-            double wm_tmp, ws_t;
-            _vel_scales(EPS * dtk, ustar, bflux_t, &wm_tmp, &ws_t);
-            if (mixing_stage2) ws_t *= enh;
-
-            double n2_up = (k == 0) ? n2k : prev_n2;
-            double n2_avg = 0.5 * (n2k + n2_up);
-            double n_t = (n2_avg > 0.0) ? sqrt(n2_avg) : 0.0;
-            double vt2 = VT_COEFF * dtk * n_t * ws_t;
-
-            double dB = -(G / RHO0) * (drho_dt[idx] * (th0 - theta[idx]) + drho_ds[idx] * (sa0 - salt[idx]));
-            double du = u0 - (double)uT[idx];
-            double dv = v0 - (double)vT[idx];
-            double dV2 = du * du + dv * dv;
-            double den = dV2 + vt2;
-            if (den < 1.0e-14) den = 1.0e-14;
-            double rib = (k == 0) ? 0.0 : (wet_k ? (dB * dtk / den) : 1.0e9);
-
-            if (!found && rib > RIC) {{
-                found = 1;
-                first = k;
-                if (k >= 1) {{
+            if (!wet_k) {{
+                // Seafloor reached: wet cells are contiguous [0..kmt-1].
+                if (!found && k >= 1) {{
+                    found = 1;
+                    first = k;
                     r0 = prev_rib;
-                    r1 = rib;
+                    r1 = 1.0e9;
                     d0 = prev_dt;
-                    d1 = dtk;
+                    d1 = depth_t[idx];
                 }}
+                break;
             }}
-            if (k == 1 && !found) {{
-                // keep fallback kk=1 values if needed (unused when !found)
-                r0 = prev_rib; r1 = rib; d0 = prev_dt; d1 = dtk;
+            kmt += 1;
+            double n2k = n2[idx];
+            if (n2k > n2_max) n2_max = n2k;
+
+            if (!found) {{
+                double frac_above = 1.0 - sw_frac_w[idx];
+                double frac_top = (k == 0) ? 0.0 : prev_frac_above;
+                double absorbed = 0.5 * (frac_top + frac_above);
+                double bflux_t = b_ns + b_sw * absorbed;
+                double dtk = depth_t[idx];
+
+                double wm_tmp, ws_t;
+                _vel_scales(EPS * dtk, ustar, bflux_t, &wm_tmp, &ws_t);
+                if (mixing_stage2) ws_t *= enh;
+
+                double n2_up = (k == 0) ? n2k : prev_n2;
+                double n2_avg = 0.5 * (n2k + n2_up);
+                double n_t = (n2_avg > 0.0) ? sqrt(n2_avg) : 0.0;
+                double vt2 = VT_COEFF * dtk * n_t * ws_t;
+
+                double dB = -(G / RHO0) * (drho_dt[idx] * (th0 - theta[idx]) + drho_ds[idx] * (sa0 - salt[idx]));
+                double du = u0 - (double)uT[idx];
+                double dv = v0 - (double)vT[idx];
+                double dV2 = du * du + dv * dv;
+                double den = dV2 + vt2;
+                if (den < 1.0e-14) den = 1.0e-14;
+                double rib = (k == 0) ? 0.0 : (dB * dtk / den);
+
+                if (rib > RIC) {{
+                    found = 1;
+                    first = k;
+                    if (k >= 1) {{
+                        r0 = prev_rib;
+                        r1 = rib;
+                        d0 = prev_dt;
+                        d1 = dtk;
+                    }}
+                }}
+                if (k == 1 && !found) {{
+                    r0 = prev_rib; r1 = rib; d0 = prev_dt; d1 = dtk;
+                }}
+                prev_rib = rib;
+                prev_dt = dtk;
+                prev_frac_above = frac_above;
+                prev_n2 = n2k;
             }}
-            prev_rib = rib;
-            prev_dt = dtk;
-            prev_frac_above = frac_above;
-            prev_n2 = n2k;
         }}
 
         int kb = kmt - 1;
@@ -624,20 +658,19 @@ def _kpp_kernel(u_is_f32: bool):
         double a2_s = -2.0 + 3.0 * g1_s;
         double a3_s = 1.0 - 2.0 * g1_s;
 
-        // Pass 2: emit diffusivities and nonlocal flux per interface
-        for (int k = 0; k < nz; ++k) {{
+        // Pass 2: emit diffusivities and nonlocal flux per wet interface [0..kmt-2]
+        int n_iface = (kmt > 0) ? (kmt - 1) : 0;
+        int k_end = pre_zeroed ? n_iface : nz;
+        for (int k = 0; k < k_end; ++k) {{
             long long idx = (long long)k * ncols + col;
-            double hk = h[idx];
-            double h_below = (k + 1 < nz) ? h[idx + ncols] : 0.0;
-            int wet_k = (hk > 0.0);
-            int iface = wet_k && (h_below > 0.0);
-            if (!iface) {{
+            if (k >= n_iface) {{
                 if (mixing_stage2) out_kappa_t[idx] = 0.0;
                 out_kappa_s[idx] = 0.0;
                 out_kappa_m[idx] = 0.0;
                 out_nonlocal[idx] = 0.0;
                 continue;
             }}
+            int wet_k = 1;
             double kt_i, ks_i, nu_i;
             _interior_level(
                 k, nz, col, ncols, theta, salt, uT, vT, h, depth_w, n2, drho_dt, drho_ds,
@@ -683,13 +716,38 @@ def _kpp_kernel(u_is_f32: bool):
         out_hbl[col] = wet ? hbl : 0.0;
     }}
     """
+    if compute_f32:
+        # ARWEN_OCEAN_MIXED_PREC=1: the same kernel with its internal arithmetic in binary32 (the outputs keep
+        # their types; with binary32 inputs from the workspace they are binary32 too)
+        import re as _re
+        # Split into device helpers + kernel signature + kernel body
+        idx_k = code.index('extern "C" __global__')
+        idx_b = code.index('{', idx_k)
+        helpers = code[:idx_k]
+        sig = code[idx_k:idx_b]
+        body = code[idx_b:]
+
+        def _to_f32(txt: str) -> str:
+            txt = _re.sub(r'(?<!const )\bdouble\b', 'float', txt)
+            txt = txt.replace('pow(ax, 1.0 / 3.0)', 'cbrtf(ax)')
+            txt = _re.sub(r'\bpow\(', 'powf(', txt)
+            txt = _re.sub(r'\bsqrt\(', 'sqrtf(', txt)
+            txt = _re.sub(r'\bexp\(', 'expf(', txt)
+            txt = _re.sub(r'\bfabs\(', 'fabsf(', txt)
+            txt = _re.sub(r'\bfmax\(', 'fmaxf(', txt)
+            txt = _re.sub(r'\bfmin\(', 'fminf(', txt)
+            txt = _re.sub(r'(?<![A-Za-z0-9_])(\d+\.\d*(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)(?![fFlL0-9A-Za-z_])', r'\1f', txt)
+            return txt
+
+        code = _to_f32(helpers) + sig + _to_f32(body)
+        return cp.RawKernel(code, "kpp_fused_col", options=("-std=c++17", "--use_fast_math"))
     return cp.RawKernel(code, "kpp_fused_col", options=("--fmad=false",))
 
 
 def _kpp_cuda(*, theta, salt, uT, vT, h, depth_t, depth_w, n2, drho_dt, drho_ds, ustar,
               q_ns, q_sw, salt_flux, sw_frac_w, f_abs, lat_abs, wet, xp,
               mixing_stage2: bool = False, u_stokes=None, ice_frac=None,
-              H_col=None, h_rough_m=None):
+              H_col=None, h_rough_m=None, _out_ws=None, _compute_f32: bool = False):
     shape3 = np.broadcast_shapes(
         theta.shape, salt.shape, uT.shape, vT.shape, h.shape,
         depth_t.shape, depth_w.shape, n2.shape, drho_dt.shape, drho_ds.shape, sw_frac_w.shape,
@@ -699,14 +757,29 @@ def _kpp_cuda(*, theta, salt, uT, vT, h, depth_t, depth_w, n2, drho_dt, drho_ds,
     ncols = int(np.prod(col_shape)) if col_shape else 1
     u_is_f32 = (uT.dtype == np.float32 and vT.dtype == np.float32)
     utype = xp.float32 if u_is_f32 else xp.float64
+    compute_f32 = bool(_compute_f32)
+    io_f32 = bool(
+        compute_f32
+        and depth_t.dtype == np.float32
+        and depth_w.dtype == np.float32
+        and n2.dtype == np.float32
+        and drho_dt.dtype == np.float32
+        and drho_ds.dtype == np.float32
+        and sw_frac_w.dtype == np.float32
+    )
+    aux_dt = xp.float32 if io_f32 else xp.float64
 
     def _c3(a, dt=xp.float64):
+        if isinstance(a, xp.ndarray) and a.dtype == dt and a.shape == shape3 and a.flags.c_contiguous:
+            return a
         arr = xp.asarray(a, dtype=dt)
         if arr.shape != shape3:
             arr = xp.broadcast_to(arr, shape3)
         return xp.ascontiguousarray(arr)
 
     def _c2(a):
+        if isinstance(a, xp.ndarray) and a.dtype == xp.float64 and a.shape == col_shape and a.flags.c_contiguous:
+            return a
         arr = xp.asarray(a, dtype=xp.float64)
         if arr.shape != col_shape:
             arr = xp.broadcast_to(arr, col_shape)
@@ -717,12 +790,12 @@ def _kpp_cuda(*, theta, salt, uT, vT, h, depth_t, depth_w, n2, drho_dt, drho_ds,
     u_c = _c3(uT, utype)
     v_c = _c3(vT, utype)
     h_c = _c3(h)
-    dt_c = _c3(depth_t)
-    dw_c = _c3(depth_w)
-    n2_c = _c3(n2)
-    rt_c = _c3(drho_dt)
-    rs_c = _c3(drho_ds)
-    sw_c = _c3(sw_frac_w)
+    dt_c = _c3(depth_t, aux_dt)
+    dw_c = _c3(depth_w, aux_dt)
+    n2_c = _c3(n2, aux_dt)
+    rt_c = _c3(drho_dt, aux_dt)
+    rs_c = _c3(drho_ds, aux_dt)
+    sw_c = _c3(sw_frac_w, aux_dt)
 
     us_c = _c2(ustar)
     qns_c = _c2(q_ns)
@@ -733,19 +806,30 @@ def _kpp_cuda(*, theta, salt, uT, vT, h, depth_t, depth_w, n2, drho_dt, drho_ds,
     wet_u8 = xp.ascontiguousarray(xp.broadcast_to(xp.asarray(wet), col_shape).astype(xp.uint8))
 
     dummy = xp.empty(1, dtype=xp.float64, order="C")
+    dummy_aux = xp.empty(1, dtype=aux_dt, order="C")
     stokes_c = _c2(u_stokes) if u_stokes is not None else dummy
     ice_c = _c2(ice_frac) if ice_frac is not None else dummy
     hcol_c = _c2(H_col) if H_col is not None else dummy
     rough_c = _c2(h_rough_m) if h_rough_m is not None else dummy
 
-    out_ks = xp.empty(shape3, dtype=xp.float64, order="C")
-    out_km = xp.empty(shape3, dtype=xp.float64, order="C")
-    out_nl = xp.empty(shape3, dtype=xp.float64, order="C")
-    out_kt = xp.empty(shape3, dtype=xp.float64, order="C") if mixing_stage2 else dummy
-    out_hbl = xp.empty(col_shape, dtype=xp.float64, order="C")
+    # The kernel leaves dry columns, the levels below the floor and each column's bottom interface unwritten
+    # only on the workspace's own buffers, which are kept zero there; fresh outputs are written whole.
+    pre_zeroed = (_out_ws is not None and _out_ws.kappa_s.shape == shape3 and _out_ws.kappa_s.dtype == aux_dt)
+    if pre_zeroed:
+        out_ks = _out_ws.kappa_s
+        out_km = _out_ws.kappa_m
+        out_nl = _out_ws.nonlocal_arr
+        out_kt = _out_ws.kappa_t if mixing_stage2 else dummy_aux
+        out_hbl = _out_ws.hbl
+    else:
+        out_ks = xp.empty(shape3, dtype=aux_dt, order="C")
+        out_km = xp.empty(shape3, dtype=aux_dt, order="C")
+        out_nl = xp.empty(shape3, dtype=aux_dt, order="C")
+        out_kt = xp.empty(shape3, dtype=aux_dt, order="C") if mixing_stage2 else dummy_aux
+        out_hbl = xp.empty(col_shape, dtype=xp.float64, order="C")
 
     if ncols > 0:
-        kern = _kpp_kernel(u_is_f32)
+        kern = _kpp_kernel(u_is_f32, compute_f32, io_f32)
         threads = 256
         blocks = (ncols + threads - 1) // threads
         kern(
@@ -759,7 +843,8 @@ def _kpp_cuda(*, theta, salt, uT, vT, h, depth_t, depth_w, n2, drho_dt, drho_ds,
              np.int32(u_stokes is not None),
              np.int32(ice_frac is not None),
              np.int32(H_col is not None),
-             np.int32(h_rough_m is not None)),
+             np.int32(h_rough_m is not None),
+             np.int32(pre_zeroed)),
         )
     if mixing_stage2:
         return {"kappa_t": out_kt, "kappa_s": out_ks, "kappa_m": out_km,
@@ -770,7 +855,8 @@ def _kpp_cuda(*, theta, salt, uT, vT, h, depth_t, depth_w, n2, drho_dt, drho_ds,
 def kpp(*, theta, salt, uT, vT, h, depth_t, depth_w, n2, drho_dt, drho_ds, ustar,
         q_ns, q_sw, salt_flux, sw_frac_w, f_abs, lat_abs, wet, xp,
         mixing_stage2: bool = False, u_stokes=None, ice_frac=None,
-        H_col=None, h_rough_m=None, _allow_cuda_fused: bool = True):
+        H_col=None, h_rough_m=None, _allow_cuda_fused: bool = True, _out_ws=None,
+        _compute_f32: bool = False, _fused_default: bool = False):
     """The KPP diffusivities.
 
     When ``mixing_stage2=False`` (default), executes the EXACT Stage-1 LMD94
@@ -781,13 +867,13 @@ def kpp(*, theta, salt, uT, vT, h, depth_t, depth_w, n2, drho_dt, drho_ds, ustar
     * LMD94 double diffusion (salt fingering & diffusive convection) with
       distinct ``kappa_t`` (temperature) and ``kappa_s`` (salinity) diffusivities.
     """
-    if _allow_cuda_fused and _use_cuda_kpp(xp):
+    if _allow_cuda_fused and _use_cuda_kpp(xp, _fused_default):
         return _kpp_cuda(
             theta=theta, salt=salt, uT=uT, vT=vT, h=h, depth_t=depth_t, depth_w=depth_w,
             n2=n2, drho_dt=drho_dt, drho_ds=drho_ds, ustar=ustar, q_ns=q_ns, q_sw=q_sw,
             salt_flux=salt_flux, sw_frac_w=sw_frac_w, f_abs=f_abs, lat_abs=lat_abs,
             wet=wet, xp=xp, mixing_stage2=mixing_stage2, u_stokes=u_stokes,
-            ice_frac=ice_frac, H_col=H_col, h_rough_m=h_rough_m,
+            ice_frac=ice_frac, H_col=H_col, h_rough_m=h_rough_m, _out_ws=_out_ws, _compute_f32=_compute_f32,
         )
     g = GRAVITY
     nz = theta.shape[0]

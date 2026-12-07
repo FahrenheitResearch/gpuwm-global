@@ -1430,6 +1430,77 @@ another folder, or `off` turns the cache off. Truncations below 127,
 tables over 1 GiB, a transform split over several cards and a streaming
 transform are never cached. The folder can be deleted at any time.
 
+## Experimental fast parts (off by default)
+
+Seven parts of the step have a faster form that does not give the default's
+words. Each is off unless its variable is set to `1` (any other value is off);
+`ARWEN_GLOBAL_TURBO=1` turns on all seven, and the dynamic ocean's two fast
+switches with them (`docs/ARWEN_GLOBAL_DYNAMIC_OCEAN.md`). With none set the run is the default run, byte for byte.
+They change no config hash. A run that used one says so in its receipt and in
+each checkpoint's metadata (`turbo`: the parts and the variables; a default
+run's receipt and checkpoints have no such entry). Strict numerics
+(`GPUWM_NUMERICS=strict` or `GPUWM_WRF_EXACT=1`) refuses each of them by name
+before the run allocates anything, and so do the adjoint doors (the gradient,
+`adjoint-test` and `sensitivity`): every part changes the forward step, and
+the derivatives are of the default step, so a gradient or a gradient check
+under one would not be the run's.
+
+| variable | what it does |
+|---|---|
+| `ARWEN_GLOBAL_TURBO_PHYSICS` | the carried physics kernels in native binary32: hardware `expf`/`logf`/`powf` in place of the glibc-exact float32 routines (Grell-Freitas, new Tiedtke), the surface layer's log ratio, Noah's energy residuals and the McICA cloud generator in binary32 where they were binary64, the RTE g-point fold by warp shuffle (reached on every solver call, including the shipped 12,500- and 5,000-column radiation chunks, because the solvers cut each chunk into spans of at most 32 columns per SM so the g-point tile lands on 32 or more) |
+| `ARWEN_GLOBAL_TURBO_SPECTRAL` | the Legendre contraction as one GEMM per order over the real and imaginary parts together, against whole dense tables held on the card: `(T+1)^2 x nlat` elements per layout read (0.1 GB at T255 float32, 6.4 GB at T1023), up to five layouts, which the run door adds to its price; refused on a transform split over cards by order |
+| `ARWEN_GLOBAL_TURBO_TRACER_FIXER` | the semi-Lagrangian tracer mass fixer (`bermejo_conde`, `mass_proportional`, `none`) with every species in one launch per stage and the masses summed in binary64 |
+| `ARWEN_GLOBAL_TURBO_POSITIVITY` | the vapour hole filler and the level water readings in one kernel each; on one band, no re-analysis of the vapour when the step left none negative; the model-top pressure averaged on the card |
+| `ARWEN_GLOBAL_TURBO_SPONGE` | with no physics suite, the lid absorber synthesizes and analyzes its own top levels only; the levels below keep their spectral words instead of their round trip |
+| `ARWEN_GLOBAL_TURBO_LIPSCHITZ` | the trajectory fold gate's derivatives, norms and determinants in one kernel (its readings, not the forecast, move) |
+| `ARWEN_GLOBAL_TURBO_SKIP_CHECKS` | the native physics bridge skips its per-call self-checks (the caller-mutation fingerprints and the value checks the suite has already made): the same forecast, and an adapter that wrote into the caller's state would no longer be refused at the call |
+
+What each part does to a forecast, measured: the first six hours of the
+T255 L40 GDAS 2026-09-01 day (`arwen_global_gdas_t255_native_sl_si_24h`)
+and of the T255 dry baroclinic wave (`arwen_global_jw06_t255_sl_si`), the
+part alone against the default on the same card, differences on the
+0.5 degree render grid at hour 6 (RMS, largest). The `PHYSICS` row ran on a
+16 GB sm_120 card, the other day rows on a 24 GB sm_89 card, the wave's on a
+32 GB sm_120 card.
+
+| part | day: surface pressure (Pa) | day: 2 m temperature (K) | wave: surface pressure (Pa) |
+|---|---|---|---|
+| `PHYSICS` | 0.66, 19 | 0.024, 1.4 | (no physics) |
+| `SPECTRAL` | 0.68, 23 | 0.024, 1.4 | 0.32, 1.6 |
+| `TRACER_FIXER` | 0.68, 27 | 0.023, 1.9 | (no tracers) |
+| `POSITIVITY` | 0.71, 26 | 0.023, 1.6 | (no vapour) |
+| `SPONGE` | (physics on) | (physics on) | 0.26, 1.6 |
+| `LIPSCHITZ` | identical | identical | identical |
+| `SKIP_CHECKS` | identical | identical | (no physics) |
+
+Every part changes the arithmetic at rounding level, or (`PHYSICS`'s McICA
+generator, seeded from the column's pressures in binary32) draws another
+sample of the same cloud; the rows are what six hours of the day's
+convection make of that. None moves the land or the ocean as a whole: with
+all seven on, the hour-6 land means of skin temperature, 2 m temperature,
+2 m humidity and convective rain differ from the default's by
++0.0006 K, +0.0002 K, +0.0002 g/kg and +0.3 %. `LIPSCHITZ` and `SKIP_CHECKS` leave the forecast's values as
+they were; they stay opt-in because the first changes the fold gate's
+readings (and so, at its threshold, what the gate refuses) and the second
+removes refusals.
+
+All seven on, on a 16 GB sm_120 card, three repetitions interleaved with the
+default: the day's median step 347.6 ms against 474.9 ms with none set (30.6
+s against 40.7 s over steps 3 to 72); at hour 6 the day differs by RMS
+0.70 Pa (largest 24 Pa) in surface pressure and 0.024 K (largest 1.1 K) in 2 m temperature, the
+wave by 0.30 Pa (largest 1.6 Pa).
+
+`--use_fast_math` is not one of the parts. Compiled with it, Noah's
+evaporation shuts down (an afternoon hour over tropical land ends 8.6 K
+warmer in the skin with 276 W/m2 less latent heat), and the T255 day's land
+runs warm and dry: +0.43 K in skin temperature, +0.14 K at 2 m and -10 % in
+convective rain over land at hour 6, visible over Borneo and Indochina. It
+bought 2 to 3 % of the step on top of `PHYSICS` (median 453.1 against 463.2
+ms, same card and repetitions).
+
+None of them turns on TF32 tensor-core contractions; that remains the
+transform's own `tensor_core_contractions` setting, as before.
+
 ## Sizing
 
 `gpuwm-global run`, `gpuwm-global go`, `gpuwm-global cycle` and

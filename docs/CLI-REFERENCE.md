@@ -322,6 +322,8 @@ the tool after changing an option and commit what it writes.
 
 ### `gpuwm-global ocean run`
 
+The ocean-only run forced by GODAS pentad fluxes. RESUMES BY DEFAULT: a run into an --out folder that already holds state-*.npz continues from the newest of them (bit for bit the uninterrupted run) and says so on its first line; --fresh starts over instead.
+
 | option | what it does | default |
 |---|---|---|
 | `--grid` `GRID` | _(the parser declares no help text for this option)_ |  |
@@ -329,7 +331,8 @@ the tool after changing an option and commit what it writes.
 | `--godas-dir` `GODAS_DIR` | _(the parser declares no help text for this option)_ |  |
 | `--start` `START` | YYYYMMDDHH |  |
 | `--days` `DAYS` | _(the parser declares no help text for this option)_ |  |
-| `--out` `OUT` | _(the parser declares no help text for this option)_ |  |
+| `--out` `OUT` | the run's folder; when it already holds state-*.npz the run resumes from the newest (see --fresh) |  |
+| `--fresh` | start over from --init: remove this run's own files in --out first (state-*.npz, ice-state.npz, rows.jsonl, run.json, maps-day*/) instead of resuming from the newest state-*.npz there |  |
 | `--xp` `{cupy,numpy}` | _(the parser declares no help text for this option)_ | `cupy` |
 | `--checkpoint-days` `CHECKPOINT_DAYS` | _(the parser declares no help text for this option)_ | `5.0` |
 | `--sst-restore-days` `SST_RESTORE_DAYS` | restore the top cell toward GODAS's own SST over this many days (the restored arm); on a tripolar grid it is on by default at GODAS's own rate (its 10 m over 5 days: 1 day on the 2 m top level); 0 turns it off |  |

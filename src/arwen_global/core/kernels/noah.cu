@@ -1287,7 +1287,11 @@ void noah_column(const int* __restrict__ ivgtyp,
     for (int k = 0; k < NSOIL; ++k) et1k[k] = 0.0f;
     real etns = 0.0f, esnow = 0.0f, snomlt = 0.0f;
     int ebal_case;
+#ifdef ARWEN_GLOBAL_TURBO_PHYSICS
+    float reslin;
+#else
     double reslin;
+#endif
 
     if (sneqv == 0.0f) {
         // =================== NOPAC ===================================
@@ -1555,6 +1559,10 @@ void noah_column(const int* __restrict__ ivgtyp,
         sh2o_a[k * plane + idx] = swc[k];
         smcrel_a[k * plane + idx] = smav[k];
     }
+#ifdef ARWEN_GLOBAL_TURBO_PHYSICS
+    float t1d = t1;
+    noahres_a[idx] = ((solnet + lwdn) - sheat + ssoil_out - eta_e - (emissi * NSTBOLT * t1d * t1d * t1d * t1d) - flx1 - flx2 - flx3);
+#else
     double t1d = (double)t1;
     noahres_a[idx] = (real)(((double)solnet + (double)lwdn)
                             - (double)sheat + (double)ssoil_out
@@ -1563,6 +1571,7 @@ void noah_column(const int* __restrict__ ivgtyp,
                                * t1d * t1d * t1d * t1d)
                             - (double)flx1 - (double)flx2
                             - (double)flx3);
+#endif
     reslin_a[idx] = (real)reslin;
     ebal_a[idx] = ebal_case;
     chklowq_a[idx] = 1.0f;

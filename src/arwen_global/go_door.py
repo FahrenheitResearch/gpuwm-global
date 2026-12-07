@@ -200,7 +200,12 @@ def go(args: argparse.Namespace) -> int:
             products=args.products or _default_products(),
             size="1600x1000", nlat=360, nlon=720, bbox=None,
             tapes_dir=None, keep_tapes=False, overwrite=args.overwrite)
-        code = render(leg)
+        try:
+            code = render(leg)
+        except MemoryError as exc:
+            if cli.host_memory_refusal(exc) is None:
+                raise
+            return _render_refused(outdir, status, exc, len(checkpoints))
         if code != 0:
             status.failed("the render stage did not finish")
             return code
@@ -209,6 +214,33 @@ def go(args: argparse.Namespace) -> int:
     except Exception as exc:
         status.failed(f"{type(exc).__name__}: {exc}")
         raise
+
+
+def _render_refused(outdir: Path, status: StatusWriter, exc, checkpoints: int,
+                    stopped: str | None = None) -> int:
+    """The render stage refused for memory after the forecast wrote its
+    checkpoints: one line that says the forecast is on disk and names the
+    command that draws it, exit ``cli.EXIT_HOST_MEMORY``, no traceback.
+
+    A run directory this release wrote carries its render context and the
+    render reads no analysis, so this is reached only by a run directory
+    without one (written by an earlier release, or one whose context could
+    not be written)."""
+    import sys
+
+    from . import cli
+
+    done = (f"the forecast is complete ({checkpoints} checkpoints in {outdir})"
+            if stopped is None else
+            f"the forecast stopped ({stopped}) after writing {checkpoints} "
+            f"checkpoints in {outdir}")
+    line = cli.host_memory_sentence(
+        "go", exc, after=f"{done} and its pictures were not drawn")
+    line += (f"; draw them later with: gpuwm-global render {outdir} "
+             f"--outdir {outdir / 'pictures'}")
+    print(line, file=sys.stderr, flush=True)
+    status.failed(f"{done}; the render was refused for memory: {exc}")
+    return cli.EXIT_HOST_MEMORY
 
 
 def _partial(args, cfg, outdir: Path, status: StatusWriter, stopped,
@@ -237,7 +269,14 @@ def _partial(args, cfg, outdir: Path, status: StatusWriter, stopped,
         products=args.products or _default_products(),
         size="1600x1000", nlat=360, nlon=720, bbox=None,
         tapes_dir=None, keep_tapes=False, overwrite=args.overwrite)
-    code = render(leg)
+    try:
+        code = render(leg)
+    except MemoryError as exc:
+        from . import cli
+
+        if cli.host_memory_refusal(exc) is None:
+            raise
+        return _render_refused(outdir, status, exc, len(reached), stopped=reason)
     if code != 0:
         status.failed(f"the forecast stopped ({reason}) and the render of "
                       "the hours it reached did not finish")

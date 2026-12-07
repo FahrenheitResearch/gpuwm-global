@@ -237,7 +237,8 @@ __device__ __forceinline__ void sl_meridional_weights6(
    bracket and every floating-point expression are the BAND = 0 ones in the
    same order; only the integer address of a data row differs, so a band
    returns the whole-grid gather's bits at every point it computes. */
-template <typename T, int QM, int UNROLL, int DEFICIT, int NH, int BAND>
+template <typename T, int QM, int UNROLL, int DEFICIT, int NH, int BAND,
+          int PTRS = 0>
 __device__ __forceinline__ void sl_gather_body(
     const T* __restrict__ src,
     const T* __restrict__ xis, const T* __restrict__ phi,
@@ -247,7 +248,8 @@ __device__ __forceinline__ void sl_gather_body(
     const int* __restrict__ rowshift,
     T* __restrict__ out, T* __restrict__ dev,
     int F, int nk, int nj, int ni, int nb, T lut_scale,
-    int njs, int nja, int* __restrict__ esc)
+    int njs, int nja, int* __restrict__ esc,
+    const unsigned long long* __restrict__ src_ptrs = 0)
 {
     const int rows_out = BAND ? nja : nj;
     const int rows_src = BAND ? njs : nj;
@@ -333,7 +335,11 @@ __device__ __forceinline__ void sl_gather_body(
     const int kn = min(max((int)sl_traits<T>::floor_(xk + (T)0.5), 0), nk - 1);
     const long long centre = (long long)kn * plane + adr[NH * cy + cx];
     for (int f = 0; f < F; ++f) {
-        const T* s = src + (long long)f * nsrc;
+        /* PTRS: field f is read where the caller holds it (an array of
+           device addresses) instead of from a stacked copy; every address
+           inside the field and every expression below are the same. */
+        const T* s = PTRS ? reinterpret_cast<const T*>(src_ptrs[f])
+                          : src + (long long)f * nsrc;
         const T base = s[centre];
         T acc = (T)0;
         T lo = sl_traits<T>::big();
@@ -616,14 +622,15 @@ extern "C" __global__ void sl_gather5_qm_band_f64(
  * and a low order interpolant is large exactly where the field is not
  * resolved, which is where the interpolation made its mass error.
  */
-template <typename T>
+template <typename T, int PTRS = 0>
 __device__ __forceinline__ void sl_linear_body(
     const T* __restrict__ src,
     const T* __restrict__ xis, const T* __restrict__ phi,
     const T* __restrict__ zk,
     const T* __restrict__ lat_ext, const int* __restrict__ mlut,
     const int* __restrict__ rowoff, const int* __restrict__ rowshift,
-    T* __restrict__ out, int F, int nk, int nj, int ni, int nb, T lut_scale)
+    T* __restrict__ out, int F, int nk, int nj, int ni, int nb, T lut_scale,
+    const unsigned long long* __restrict__ src_ptrs = 0)
 {
     const long long n = (long long)nk * (long long)nj * (long long)ni;
     const long long gid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -661,7 +668,8 @@ __device__ __forceinline__ void sl_linear_body(
     const long long o1 = o0 + plane;
     const T bx = (T)1 - ax, by = (T)1 - ay, bz = (T)1 - az;
     for (int f = 0; f < F; ++f) {
-        const T* s = src + (long long)f * n;
+        const T* s = PTRS ? reinterpret_cast<const T*>(src_ptrs[f])
+                          : src + (long long)f * n;
         const T t0 = by * (bx * s[o0 + i00] + ax * s[o0 + i01])
                    + ay * (bx * s[o0 + i10] + ax * s[o0 + i11]);
         const T t1 = by * (bx * s[o1 + i00] + ax * s[o1 + i01])
@@ -685,6 +693,124 @@ extern "C" __global__ void sl_linear_f64(
     int F, int nk, int nj, int ni, int nb, double lut_scale)
 { sl_linear_body<double>(src, xis, phi, zk, lat_ext, mlut, rowoff, rowshift,
                          out, F, nk, nj, ni, nb, lut_scale); }
+
+/* ------------------------------------------------------------------ */
+/* The same gathers reading each field where it already lies.            */
+/*
+ * ``src_ptrs[f]`` is the device address of field f, each a C-contiguous
+ * (nk, nj, ni) volume, so a batch of fields is read without first being
+ * stacked into one block (interpolate.gather_batch: at T255 L40 the
+ * stack copied 15 fields of 47 MB, 705 MB, every step).  The bodies are
+ * the ones above with PTRS = 1: the same weights, addresses inside a
+ * field and expressions in the same order, so each entry point returns
+ * its stacked twin's bits (test_arwen_global_fast_default_cuda.py).
+ * Whole-grid only; a latitude band's window keeps the stacked block.
+ */
+extern "C" __global__ void sl_gather_ptrs_f32(
+    const unsigned long long* src_ptrs, const float* xis, const float* phi,
+    const float* zk, const float* lat_ext, const float* mrden, const int* mlut,
+    const int* rowoff, const int* rowshift, float* out,
+    int F, int nk, int nj, int ni, int nb, float lut_scale)
+{ sl_gather_body<float, 0, 2, 0, 4, 0, 1>((float*)0, xis, phi, zk, lat_ext,
+    mrden, mlut, rowoff, rowshift, out, (float*)0, F, nk, nj, ni, nb,
+    lut_scale, 0, 0, (int*)0, src_ptrs); }
+
+extern "C" __global__ void sl_gather_ptrs_f64(
+    const unsigned long long* src_ptrs, const double* xis, const double* phi,
+    const double* zk, const double* lat_ext, const double* mrden, const int* mlut,
+    const int* rowoff, const int* rowshift, double* out,
+    int F, int nk, int nj, int ni, int nb, double lut_scale)
+{ sl_gather_body<double, 0, 2, 0, 4, 0, 1>((double*)0, xis, phi, zk, lat_ext,
+    mrden, mlut, rowoff, rowshift, out, (double*)0, F, nk, nj, ni, nb,
+    lut_scale, 0, 0, (int*)0, src_ptrs); }
+
+extern "C" __global__ void sl_gather_qm_ptrs_f32(
+    const unsigned long long* src_ptrs, const float* xis, const float* phi,
+    const float* zk, const float* lat_ext, const float* mrden, const int* mlut,
+    const int* rowoff, const int* rowshift, float* out,
+    int F, int nk, int nj, int ni, int nb, float lut_scale)
+{ sl_gather_body<float, 1, 2, 0, 4, 0, 1>((float*)0, xis, phi, zk, lat_ext,
+    mrden, mlut, rowoff, rowshift, out, (float*)0, F, nk, nj, ni, nb,
+    lut_scale, 0, 0, (int*)0, src_ptrs); }
+
+extern "C" __global__ void sl_gather_qm_ptrs_f64(
+    const unsigned long long* src_ptrs, const double* xis, const double* phi,
+    const double* zk, const double* lat_ext, const double* mrden, const int* mlut,
+    const int* rowoff, const int* rowshift, double* out,
+    int F, int nk, int nj, int ni, int nb, double lut_scale)
+{ sl_gather_body<double, 1, 2, 0, 4, 0, 1>((double*)0, xis, phi, zk, lat_ext,
+    mrden, mlut, rowoff, rowshift, out, (double*)0, F, nk, nj, ni, nb,
+    lut_scale, 0, 0, (int*)0, src_ptrs); }
+
+extern "C" __global__ void sl_gather_qmd_ptrs_f32(
+    const unsigned long long* src_ptrs, const float* xis, const float* phi,
+    const float* zk, const float* lat_ext, const float* mrden, const int* mlut,
+    const int* rowoff, const int* rowshift, float* out, float* dev,
+    int F, int nk, int nj, int ni, int nb, float lut_scale)
+{ sl_gather_body<float, 1, 2, 1, 4, 0, 1>((float*)0, xis, phi, zk, lat_ext,
+    mrden, mlut, rowoff, rowshift, out, dev, F, nk, nj, ni, nb,
+    lut_scale, 0, 0, (int*)0, src_ptrs); }
+
+extern "C" __global__ void sl_gather_qmd_ptrs_f64(
+    const unsigned long long* src_ptrs, const double* xis, const double* phi,
+    const double* zk, const double* lat_ext, const double* mrden, const int* mlut,
+    const int* rowoff, const int* rowshift, double* out, double* dev,
+    int F, int nk, int nj, int ni, int nb, double lut_scale)
+{ sl_gather_body<double, 1, 2, 1, 4, 0, 1>((double*)0, xis, phi, zk, lat_ext,
+    mrden, mlut, rowoff, rowshift, out, dev, F, nk, nj, ni, nb,
+    lut_scale, 0, 0, (int*)0, src_ptrs); }
+
+extern "C" __global__ void sl_gather5_ptrs_f32(
+    const unsigned long long* src_ptrs, const float* xis, const float* phi,
+    const float* zk, const float* lat_ext, const float* mrden, const int* mlut,
+    const int* rowoff, const int* rowshift, float* out,
+    int F, int nk, int nj, int ni, int nb, float lut_scale)
+{ sl_gather_body<float, 0, 2, 0, 6, 0, 1>((float*)0, xis, phi, zk, lat_ext,
+    mrden, mlut, rowoff, rowshift, out, (float*)0, F, nk, nj, ni, nb,
+    lut_scale, 0, 0, (int*)0, src_ptrs); }
+
+extern "C" __global__ void sl_gather5_ptrs_f64(
+    const unsigned long long* src_ptrs, const double* xis, const double* phi,
+    const double* zk, const double* lat_ext, const double* mrden, const int* mlut,
+    const int* rowoff, const int* rowshift, double* out,
+    int F, int nk, int nj, int ni, int nb, double lut_scale)
+{ sl_gather_body<double, 0, 2, 0, 6, 0, 1>((double*)0, xis, phi, zk, lat_ext,
+    mrden, mlut, rowoff, rowshift, out, (double*)0, F, nk, nj, ni, nb,
+    lut_scale, 0, 0, (int*)0, src_ptrs); }
+
+extern "C" __global__ void sl_gather5_qm_ptrs_f32(
+    const unsigned long long* src_ptrs, const float* xis, const float* phi,
+    const float* zk, const float* lat_ext, const float* mrden, const int* mlut,
+    const int* rowoff, const int* rowshift, float* out,
+    int F, int nk, int nj, int ni, int nb, float lut_scale)
+{ sl_gather_body<float, 1, 2, 0, 6, 0, 1>((float*)0, xis, phi, zk, lat_ext,
+    mrden, mlut, rowoff, rowshift, out, (float*)0, F, nk, nj, ni, nb,
+    lut_scale, 0, 0, (int*)0, src_ptrs); }
+
+extern "C" __global__ void sl_gather5_qm_ptrs_f64(
+    const unsigned long long* src_ptrs, const double* xis, const double* phi,
+    const double* zk, const double* lat_ext, const double* mrden, const int* mlut,
+    const int* rowoff, const int* rowshift, double* out,
+    int F, int nk, int nj, int ni, int nb, double lut_scale)
+{ sl_gather_body<double, 1, 2, 0, 6, 0, 1>((double*)0, xis, phi, zk, lat_ext,
+    mrden, mlut, rowoff, rowshift, out, (double*)0, F, nk, nj, ni, nb,
+    lut_scale, 0, 0, (int*)0, src_ptrs); }
+
+extern "C" __global__ void sl_linear_ptrs_f32(
+    const unsigned long long* src_ptrs, const float* xis, const float* phi,
+    const float* zk, const float* lat_ext, const int* mlut,
+    const int* rowoff, const int* rowshift, float* out,
+    int F, int nk, int nj, int ni, int nb, float lut_scale)
+{ sl_linear_body<float, 1>((float*)0, xis, phi, zk, lat_ext, mlut, rowoff,
+    rowshift, out, F, nk, nj, ni, nb, lut_scale, src_ptrs); }
+
+extern "C" __global__ void sl_linear_ptrs_f64(
+    const unsigned long long* src_ptrs, const double* xis, const double* phi,
+    const double* zk, const double* lat_ext, const int* mlut,
+    const int* rowoff, const int* rowshift, double* out,
+    int F, int nk, int nj, int ni, int nb, double lut_scale)
+{ sl_linear_body<double, 1>((double*)0, xis, phi, zk, lat_ext, mlut, rowoff,
+    rowshift, out, F, nk, nj, ni, nb, lut_scale, src_ptrs); }
 
 /* ------------------------------------------------------------------ */
 /* trilinear gather of four fields at one point, used by the search    */

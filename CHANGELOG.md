@@ -1,6 +1,284 @@
 # Changelog
 
-## 0.5.1 (unreleased)
+## 0.5.2
+
+Needs `gpuwm>=3.0.8,<3.1` and `gpuwm-data>=3.0.8,<3.1` (the PyTorch front
+needs gpuwm 3.0.9); the engine seam is pinned at gpuwm 3.0.12 (Changed).
+The companion bundle carries ten Rust doors (v0.1.3), unchanged.
+
+### New (experimental, opt-in; off by default, but for the fused binary64 step: see Changed)
+
+- `ARWEN_GLOBAL_TURBO=1`, the package's one switch for its experimental
+  fast parts, turns on all of them at once: the seven parts of the
+  atmosphere step below and both ocean switches (`GPUWM_OCEAN_FAST_CUDA`,
+  `ARWEN_OCEAN_MIXED_PREC`).  Every switch is on when set to `1` and off
+  for any other value.  `ARWEN_GLOBAL_TURBO_<PART>=1` turns on one
+  atmosphere part (`docs/ARWEN_GLOBAL.md`, "Experimental fast parts").
+  Each changes the forecast's values; unset, the atmosphere run is the 0.5.1 run byte for byte.  Strict
+  numerics and the adjoint doors (the gradient, `adjoint-test`,
+  `sensitivity`) refuse each by name; a run that used one carries a `turbo`
+  row in its receipt and a `turbo` entry in each checkpoint's metadata.
+  All seven on, a 16 GB sm_120 card, the first six hours of the T255 L40
+  GDAS 2026-09-01 day, three repetitions interleaved with the default: a
+  median step of 347.6 ms against 474.9 ms with none set, 30.6 s against
+  40.7 s over steps 3 to 72; at hour 6 the day's surface pressure differs
+  by RMS 0.70 Pa (largest 24 Pa), its 2 m temperature by RMS 0.024 K (largest 1.1 K), and the T255
+  dry baroclinic wave's surface pressure by RMS 0.30 Pa (largest 1.6 Pa).
+- `ARWEN_GLOBAL_TURBO_PHYSICS=1`: the carried physics kernels in native
+  binary32 (hardware `expf`/`logf`/`powf` for the glibc-exact float32
+  routines, the surface layer's log ratio, Noah's energy residuals and the
+  McICA generator in binary32, the RTE g-point fold by warp shuffle), cached
+  apart from the default build.  Not compiled with `--use_fast_math`, which
+  shuts Noah's evaporation down and warms and dries the land surface.
+- `ARWEN_GLOBAL_TURBO_SPECTRAL=1`: the Legendre contraction as one GEMM per
+  order over the real and imaginary parts together, against whole dense
+  tables held on the card (`(T+1)^2 x nlat` per layout read, up to five,
+  added to the run door's price); refused on a transform split over cards
+  by order.
+- `ARWEN_GLOBAL_TURBO_TRACER_FIXER=1`: the semi-Lagrangian tracer mass fixer
+  (`bermejo_conde`, `mass_proportional`, `none`) with every species in one
+  launch per stage and its masses summed in binary64 in a fixed order.
+- `ARWEN_GLOBAL_TURBO_POSITIVITY=1`: the vapour hole filler and the level
+  water readings in one kernel each, no re-analysis of vapour that had no
+  negative value (one band), the model-top pressure averaged on the card.
+- `ARWEN_GLOBAL_TURBO_SPONGE=1`: with no physics suite, the lid absorber
+  transforms its own top levels only.
+- `ARWEN_GLOBAL_TURBO_LIPSCHITZ=1`: the trajectory fold gate in one kernel;
+  its readings move, the forecast does not.
+- `ARWEN_GLOBAL_TURBO_SKIP_CHECKS=1`: the native physics bridge skips its
+  per-call self-checks; the same forecast, and an adapter that wrote into
+  the caller's state would no longer be refused at the call.
+- `GPUWM_OCEAN_FAST_CUDA=1` (the default on a tripolar grid since this release: see Changed) runs more of the
+  dynamic tripolar ocean through fused binary64 kernels: the
+  viscosity, the baroclinic momentum tendencies, the barotropic-baroclinic reconciliation with the tracer
+  transports, the pre-KPP fields, N^2 and the tracers' surface forcing; on a grid of at most 80 levels
+  without GM (the GFSv17-class configuration) the whole step on a persistent workspace that skips dry
+  columns; and the 5-category sea ice's advection, ridging and rebinning and thermodynamics.  The values
+  differ from the default at rounding level and grow apart over a run as before: sea-surface temperature
+  1.7e-5 K rms after a day of the 1 degree tripolar run on a 24 GB sm_89 card (0.5.1's switch 1.2e-5 K) and
+  0.016 K after 30 days (0.5.1's switch the same); 1.4e-5 K rms after a day on a 32 GB sm_120 card (0.5.1's
+  switch 2.1e-6 K).  The books close to 4.6e-16.  The ocean and sea-ice step took 22.4 ms against 119.1 ms
+  with 0.5.1's switch and 206.3 ms unset (1 degree x 75 tripolar with 5-category ice, the 24 GB sm_89 card).
+  `docs/ARWEN_GLOBAL_DYNAMIC_OCEAN.md`, "Fused ocean kernels".
+- `ARWEN_OCEAN_MIXED_PREC=1`: the fused ocean step with its auxiliaries, fluxes, KPP, momentum and the sea
+  ice's mEVP subcycles in binary32; the Wright equation of state is evaluated in binary64 and only its
+  outputs are stored in binary32, the tracer advection takes the default's unsplit 3-D form (binary32 face
+  fluxes, binary64 flux divergence), and the prognostic state, the barotropic subcycles and every flux
+  divergence stay binary64, so heat, salt and volume close (the heat book within 1.7e-15 over three days
+  of the 1 degree tripolar run; within 2e-14 over 30 days at 0.25 degree, on a 96 GB sm_120 card).  It moves the run further than
+  rounding: on the 1 degree tripolar run (a 16 GB sm_120 card) sea-surface temperature 0.027 K rms
+  (0.87 K at most) and sea level 0.025 mm rms after a day, 0.031 K rms (1.09 K) after three days, in
+  single cells and small clusters.  Over 30 days at 0.25 degree (a 96 GB sm_120 card; no smaller card holds
+  that run) its sea level stays within 0.03 m of the binary64 fused step; with the split advection and binary32 equation of state it replaced, a dipole of
+  0.74 m grew at the tripolar join row near 65N.  The unsplit form costs 0.3 % of the step at 0.25 degree
+  (119.55 against 119.21 ms, a 96 GB sm_120 card held alone, three interleaved pairs).
+
+- The coupled ocean's exchange (`ocean_dyn/exchange.py`, the door gpuwm-hex's `--ocean-mode coupled`
+  takes): wind stress to the ocean and surface currents back are remapped as 3-D tangent vectors and turned
+  into and out of the tripolar grid's own axes, so they hold north of 65N and across the pole; land runoff
+  goes to the nearest owned sea cell with its mass kept to rounding (on cells of unequal area); the books
+  judge the window against the gross flux, which cannot cross zero over a day as the net flux does, so a
+  healthy window is not refused and a loss of 1e-4 of the flux still is; and the 5-category mEVP sea ice
+  steps with the ocean (`OceanStepper(sea_ice="mevp")`, opt-in), its state and the frazil in the restart
+  (a run split in two is the uninterrupted run, every array) and the heat it exchanges with the ocean in
+  the books.  `tests/test_ocean_exchange_contracts.py`.
+
+### Changed
+
+- The engine seam (`arwen_global/data/engine-seam.json`, the files `gpuwm-global doctor` checks) is pinned at
+  gpuwm 3.0.12, the engine `pip` installs today; it was pinned at 3.0.9.  12 of its 49 files moved between
+  the two (`gpuwm/config.py`, `core/preflight.py`, `physics_vertical_contract.py`, `core/kf.py`,
+  `core/health_ledger.py`, `core/microphysics.py`, `core/refl.py`, `core/wsm6_constants.py`,
+  `core/noahmp_runtime.py`, `core/mynn_pbl_runtime.py`, `core/rrtmg_legacy.py`, `core/mpas_column_batch.py`).
+  Of the names this package takes from them only `mynn_pbl_step` and `RRTMGLegacyRadiation` changed, and
+  the package binds them without calling them (it runs YSU and RTE+RRTMGP); `core/constants.py`, which every
+  carried kernel's preamble reads, did not move; `tools/measure_boundary.py` reads 273 symbols with 0 gaps.
+  The T255 L40 GDAS 2026-09-01 day, 6 h, gives the same checkpoints, every array, on gpuwm 3.0.9 and
+  3.0.12, in fast and in strict numerics (a 16 GB sm_120 card).
+- A whole-grid batch of semi-Lagrangian gathers reads each field where it
+  lies (a pointer-array twin of every whole-grid entry point) instead of
+  first copying the batch into one block.  With the five changes below,
+  interleaved against 0.5.1 on idle cards: on a 16 GB sm_120 card, the
+  first six hours of the T255 L40 GDAS 2026-09-01 day took a median step
+  of 474.9 ms against 490.2 ms (-3.1 %, three pairs); on a 96 GB sm_120
+  card, T255 L40 took a median step of 252.1 ms against 260.5 ms (-3.2 %,
+  mean 292.7 ms against 301.6 ms, 2.81 against 2.72 SYPD, four pairs) and
+  T511 L40 took a median step of 1125.3 ms against 1163.9 ms (-3.3 %,
+  mean 1539.2 ms against 1573.7 ms, 0.534 against 0.522 SYPD, three
+  pairs).  Every checkpoint array of that day is byte-identical to 0.5.1's
+  in fast and in strict numerics, as is every array of the T255 dry
+  baroclinic wave.
+- The Cartesian wind of the semi-Lagrangian step is one launch, with the
+  array form's roundings in the same order.
+- The grid's latitude and longitude sines and cosines are built once per
+  table.
+- The tracer floor reads every grid tracer's minimum and maximum in one
+  launch.
+- The native suite's result check reads its fourteen volumes in one launch
+  and clips the bounded ones in place where the clip changes a value.
+- The terrain height handed to the native suite takes its half-layer
+  integral from the bottom two levels.
+- **The tripolar ocean and its 5-category sea ice now run through the fused binary64 kernels by default on a
+  card** (the step that was opt-in as `GPUWM_OCEAN_FAST_CUDA=1`, described under New above).
+  `GPUWM_OCEAN_FAST_CUDA=0` takes the earlier array kernels (0.5.1's arithmetic; the three ocean and sea-ice
+  fixes under Fixed apply to both); strict numerics
+  (`GPUWM_NUMERICS=strict` or `GPUWM_WRF_EXACT=1`) take them by themselves, with nothing to set; a regular
+  (stage 1) grid is unchanged.  The run's log names the kernels it took.  How far values move (the kernels
+  alone, measured before the fixes under Fixed), on the 1 degree tripolar run with 5-category ice from 2026-10-15 for 30 days (a 16 GB sm_120 card), against
+  the earlier kernels: sea-surface temperature 2.0e-5 K rms (2.8e-3 K at most) after a day, 7.2e-3 K rms
+  after 10 days and 0.017 K rms (0.81 K at most, single cells) after 30 days; the area means of SST in the
+  tropics, either hemisphere's extratropics, the Arctic and the Southern Ocean within 3e-4 K of each other at
+  day 30; sea level 1.0e-4 m rms; the ocean's heat, salt and volume books and the ice's energy and volume
+  books within 4e-16 every day in both; ice extent within 0.013 million km2 and ice volume within 0.002
+  thousand km3 every day; the mean SST error against OISST v2.1 over days 1 to 30 the same within 3e-5 K
+  globally and 7e-5 K in every region.  Day-30 maps show scattered single cells, no stripe, dipole or
+  shift along the tripolar join row or in the Arctic.  With the fixes, the same run on the released kernels
+  against `GPUWM_OCEAN_FAST_CUDA=0`: sea-surface temperature 9.3e-6 K rms (1.9e-3 K at most) after a day,
+  2.0e-4 K rms (0.029 K) after three and 0.018 K rms (0.99 K) after 30 days.  This release's default
+  against 0.5.1's, the kernels and the three fixes together: sea-surface temperature 0.0057 K rms (0.32 K
+  at most), sea level 1.3 mm rms (45 mm), surface currents 0.0046 m/s rms (0.096 m/s) and ice concentration
+  0.0009 rms (0.042) after a day; 0.013 K rms (0.84 K), 2.7 mm rms (49 mm), 0.0064 m/s rms (0.29 m/s) and
+  0.0027 rms (0.19) after three days, nearly all of it the fixes (`GPUWM_OCEAN_FAST_CUDA=0` against 0.5.1
+  gives the same figures to two digits); after 30 days sea-surface temperature 0.091 K rms (3.6 K at most,
+  near 66N 27W between Greenland and Iceland), and sea level and currents apart most where
+  0.5.1 grew the jet under Fixed (0.53 m and 2.2 m/s at most).  Strict numerics give the
+  `GPUWM_OCEAN_FAST_CUDA=0` run bit for bit (a day).  Earlier path: `GPUWM_OCEAN_FAST_CUDA=0`.
+- On a card the sea ice's mEVP stress kernel takes the ice-free cells' stress relaxation without the
+  strain rates, with the same bytes as before (the 1 degree tripolar run with 5-category ice, every array:
+  30 days in the default numerics, a day under `GPUWM_WRF_EXACT=1`); the sea-ice step took 38.5 ms against
+  44.9 ms and the whole ocean and ice step 231.0 ms against 237.2 ms (a 16 GB sm_120 card held alone, the
+  median model day of three).
+- Under strict numerics (`GPUWM_NUMERICS=strict` or `GPUWM_WRF_EXACT=1`) `GPUWM_OCEAN_FAST_CUDA=1`,
+  `ARWEN_OCEAN_MIXED_PREC=1` and `ARWEN_GLOBAL_TURBO=1` are refused by name on every grid, the regular
+  (stage 1) grid included, whose KPP and vertical diffusion take the fused column kernels under them.
+- `docs/ARWEN_GLOBAL_DYNAMIC_OCEAN.md` says that a regular (stage 1) grid under the fast switch takes the
+  fused KPP and vertical-diffusion column kernels (it said the array code).
+
+### Fixed
+
+- **`render` and `export` of a finished run no longer decode the analysis.**  They rebuilt the whole model,
+  the 0.25 degree analysis decode included, only to read the run's terrain and clock, so on a host with less
+  free memory than one GDAS source time needs (4,762,606,533 bytes) `gpuwm-global go` ended its README day in
+  a traceback after the forecast had finished, with no pictures.  A run now leaves
+  `arwen-global-render-context.npz` beside its checkpoints (the surface geopotential the run used, its
+  forecast clock and the config's hash; the checkpoints are unchanged, byte for byte); `render`, `export`,
+  `export-parent` and `export-mapped-parent` read it and build the model's dynamics without physics, and say
+  so in one line.  The tapes are the tapes the rebuilt model writes, byte for byte (the CPU test and the
+  T255 day on a card, Gate evidence).  Without the file (a run of 0.5.1 or earlier, or checkpoints moved
+  away from it) they rebuild as before and say why.
+- **A door that must decode the analysis and finds too little free memory says so in one line and exits
+  6.**  `run`, `go`, `render`, `export` and the other doors print one line naming the bytes needed and free
+  and the command to run once memory is free, with no traceback.  From `go` after a finished forecast:
+  "go: the forecast is complete (N checkpoints in OUT) and its pictures were not drawn: ...; draw them later
+  with: gpuwm-global render OUT --outdir OUT/pictures".
+- **`gpuwm-global ocean run` says that it resumes, and `--fresh` starts over.**  A run into an `--out` that
+  already held `state-*.npz` resumed from the newest of them with nothing in its help to say so; a user
+  running again to start over got a resumed run, its rows appended to the first one's.  Resuming stays the
+  default (bit for bit the run that was not stopped), its first line now names the checkpoint and `--fresh`,
+  and the help says it.  `--fresh` removes the run's own files in `--out` first (`state-*.npz`,
+  `ice-state.npz`, `rows.jsonl`, `run.json`, `maps-day*/`) and is then a first run into an empty folder,
+  bit for bit (`tests/test_ocean_dyn_resume.py`).
+- **The coupled ocean's ice thickness is capped at 50 m where it is handed to the atmosphere and its
+  tapes** (`ICETHICK`, and `ICEDEPTH` on the ocean's columns), the cap the analysis start puts on its own
+  ice.  gpuwm-ocean's air-side mean thickness is the ice volume over the concentration above 1e-3
+  concentration, and nothing bounds that ratio (Known issues).  Below the cap nothing changes: the 72 hour
+  coupled T255 day's largest was 11.09 m.  The atmosphere's ice physics already read it clipped to 0.1 to
+  5 m; a non-finite ocean was already refused before the hand-off.
+- **Turbo is announced on the console.**  A run with any experimental fast part on prints one line at its
+  start naming the parts and the variables that set them, and that its values differ from the default
+  run's; before, only the receipt's row said so.
+- `gpuwm-global doctor`'s `cuda runtime` row says it is the runtime CuPy reports for itself, which a CuPy
+  wheel links in; it read 13.2 beside a pip `nvidia-cuda-runtime` 13.4.92 and looked wrong.
+- Docs: the coupled-ocean page's case command carries `--ocean-only`, which gpuwm-ocean 0.1.1 needs (it
+  decodes the GFS air slab with `pygrib`, which none of its extras installs), and the page says what the
+  flag leaves out.  The dynamic-ocean page gives the commands that build its `climatology` and `slab_qflux`
+  files, and says that the 1 degree tripolar grid enters the dynamic coupled door as
+  `dynamic_grid_kind = "tripolar_025"`.  The README's links point at this release, its boundary count is
+  one figure (274 symbols, against gpuwm 3.0.12), it says scipy arrives with the engine, and it says which
+  release made its demo pictures.
+- **The 1 degree tripolar ocean no longer grows a 4-7 m/s surface jet in the Canadian Arctic Archipelago.**
+  From day 10 of the 1 degree tripolar run from 2026-10-15 (0.5.1 as published and every fast switch alike,
+  with or without the sea ice) the momentum advection drove a jet through a corner of Jones Sound near 76N
+  275-278E, 3.5 m/s at the surface by day 13 and 6.6 m/s by day 18, with the sea ice dragged to 8 m/s; the
+  grid took the quarter degree's lateral friction alone (biharmonic Smagorinsky and a 50 m2/s floor), which
+  does not damp it at 30 km cells.  The 1 degree tripolar grid (any tripolar grid coarser than the quarter
+  degree), in the ocean-only run, in the dynamic coupled door (`[ocean] mode = "dynamic"`, which takes it as
+  `dynamic_grid_kind = "tripolar_025"`: the friction is read from the grid file) and in the exchange stepper,
+  now adds the Laplacian Smagorinsky viscosity of the package's 1 degree configuration (`visc_smag` 2.0); the
+  quarter degree is unchanged.  The same 30 days: no
+  current above 1.4 m/s anywhere and no sea ice above 0.9 m/s; the mean SST error against OISST v2.1 over days
+  1 to 30 0.913 K globally (was 0.915 K) and 0.975 K north of 60N (was 0.996 K), each other region within
+  1 mK of before.
+- **A run resumed from its checkpoint is the uninterrupted run.**  Two things a resumed ocean-only run with
+  the 5-category sea ice did not carry: the frazil the last ocean step formed (the next ice step took none;
+  now kept in `ice-state.npz`, and a checkpoint without it still resumes), and the SSS restoring target, which
+  was cached at the time of the first step that asked for it (now taken at the cache slot's own time; this
+  moves a run by SST 4e-4 K rms after a day and 0.014 K rms after 30 days on the 1 degree case).  The 1 degree
+  tripolar run with ice resumed at day 15 now gives the uninterrupted run's day-30 checkpoint and sea-ice
+  state, whole files equal; before, its SST was 0.06 K apart a day after the resume.
+
+- **New sea ice in fresh coastal water no longer grows without bound.**  The 5-category sea ice gave ice
+  formed at its base and as frazil a fixed salinity (7 and 4 psu).  In water fresher than that the water
+  freezes above the new ice's melting point, the new ice's enthalpy fell to its 1 J m-3 floor, and one
+  900 s step grew 72 km of ice in a cell at 5.6 psu (173 km at 2 psu; the case of
+  `tests/test_ocean_exchange_contracts.py`).  The new ice's salinity is now at most half the water's, in
+  the array code and the fused kernel alike: unchanged where the water holds at least 14 psu (8 psu for
+  frazil), and under 5 cm of growth in the same step.
+  `tests/test_ocean_dyn_fused_kernels.py::test_ice_thermodynamics_in_brackish_water_are_the_array_thermodynamics`
+  holds the fused kernel to the array code there.
+- `tests/test_arwen_global_engine_seam.py::test_a_moved_seam_file_is_a_gap_never_no_gaps_beside_it` held only on
+  the pinned engine (gpuwm 3.0.9) and failed beside any other, 0.5.1 with gpuwm 3.0.11 included (the version
+  `pip` installs for it): it now plants one moved file among files read as pinned, so it tests the doctor and
+  not the installed engine.
+- `tests/test_arwen_global_orographic_drag.py` failed when run alone: it still held `gsl` to be an unknown
+  orographic drag scheme, which it has not been since 0.5.0's `gfsv17` suite; it now checks that `gsl` is
+  taken and that an unknown name is refused.
+- `tests/test_ocean_dyn_fused_kernels.py` judged an energy the array code gives as exactly zero (the heat
+  the brackish case's ice hands the ocean) against a scale of 1e-300, so the fused kernel's 1.7e-11 J m-2 of
+  rounding there failed it on a 24 GB sm_89 card; such
+  energies are now judged on the scale of the ice enthalpy they move, and the test still fails with the
+  brackish bound taken out of the fused kernel.
+
+### Known issues
+
+- On gpuwm 3.0.8 to 3.0.11, which the package still admits, `gpuwm-global doctor` exits 1 naming the
+  engine-seam files that moved before 3.0.12 (12 of 49 against 3.0.9) as moved; the run is not refused: the
+  T127 L40 GDAS 2026-09-01 day on gpuwm 3.0.8 gives every checkpoint array of the same day on 3.0.12 (a 16 GB
+  sm_120 card).
+- `ARWEN_OCEAN_MIXED_PREC=1` (opt-in): the sea-level and current dipole near 65N at the tripolar join row
+  (between Iceland and Norway) on the quarter-degree grid after 30 days was the mixed step's first form (New,
+  above); the released form's quarter-degree figures come from one 30-day run on a 96 GB sm_120 card, and no
+  smaller card holds that run (it needs about 48 GB or more).  At 1 degree for 30 days on the released form
+  (with the fix under Fixed; a 16 GB sm_120 card) no such dipole forms: on every day the mixed step's sea
+  level stays within 6.0 mm and its surface currents within 0.08 m/s of the binary64 step's within eight rows
+  of the join row; the largest differences anywhere (0.021 m, 0.31 m/s) sit in one cell off the North
+  American east coast (40N 286.5E) on day 3; at day 30 its sea-surface temperature differs by 0.032 K rms
+  (1.06 K at most), and no current anywhere exceeds 1.34 m/s.
+- Sea ice of near-zero concentration carries an unphysical mean thickness in a coupled run.  gpuwm-ocean's
+  thin-ice cells keep volume with almost no area.  With `--coupled-ocean` on the 1 degree ocean case (the
+  T255 L40 GDAS 2026-09-01 day run for 72 hours, a 16 GB sm_120 card), the ocean's own state at hour 72
+  holds: 176 cells at 1e-3 to 1e-2 concentration with mean thickness (volume over concentration) up to
+  11.1 m, median 3.4 m; 289 cells at 1e-6 to 1e-3 up to 3,430 m, median 34.8 m, holding at most 1.2 cm of
+  ice per cell area; and 5,810 cells at 1e-6 or less reaching 6e293 m.  The 11.1 m an earlier text of this
+  note gave is the figure on the atmosphere's tape (11.09 m at 0.0012 concentration): the atmosphere is
+  handed a thickness only above 1e-3 concentration, now capped at 50 m (Fixed), and its ice physics reads it
+  clipped to 0.1 to 5 m.  The ocean's own state is gpuwm-ocean's and is not changed here.  Through
+  `OceanStepper(sea_ice="mevp")` (New, opt-in) one near-zero-concentration cell in the Amundsen Sea reached
+  46.6 m in a five-day coupled run at 1 degree (a 16 GB sm_120 card).
+- The 1 degree tripolar ocean-only run with the 5-category sea ice (opt-in) draws thin straight streaks of
+  lower concentration across the Pacific side of the Arctic pack from day 15, still there at day 30 of the
+  run from 2026-10-15: along grid row j = 232, i = 128 to 140 (74.4-75.4N, 216-223E), concentration 0.62 to
+  0.79 against 0.88 to 0.90 on either side; along column i = 136, j = 236 to 238; and along column i = 110,
+  j = 250 to 252 near 83N.  They are not at the join row (j = 203); day 1 is clean, and the ice thickness
+  (a near-uniform 1.5 m from the OISST start) shows none.  Over the same 30 days the extent (concentration
+  0.15 or more) drifts from OISST's: the north 6.94 to 7.29 million km2 against OISST's 6.32 to 8.82, the
+  south 20.24 to 21.18 against 19.49 to 17.79.  Not fixed in this release.
+- The adjoint's G3 check (`docs/adjoint.md`) still fails for some whole-state and single-field
+  directions of the shipped T42 case, at one step and at six; this release's gate gives
+  0.5.1's verdicts and ratios line for line (a 32 GB sm_120 card).  Atmospheric sensitivities, those of
+  cloud and rain above all, remain unverified.
+
+## 0.5.1
 
 Needs `gpuwm>=3.0.8,<3.1` and `gpuwm-data>=3.0.8,<3.1` (the PyTorch front
 needs gpuwm 3.0.9).  The companion bundle carries ten Rust doors (v0.1.3),

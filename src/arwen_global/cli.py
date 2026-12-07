@@ -8,6 +8,7 @@ import glob
 import json
 import os
 from pathlib import Path
+import shlex
 import sys
 
 import numpy as np
@@ -3168,15 +3169,77 @@ _DOOR_REFUSALS = tuple(
 #:      cause, the free memory, what else holds the card and the flags to
 #:      resume with
 #:
+#:   5  (``go`` only) the forecast stopped before its end and the hours it
+#:      reached were drawn (``go_door.EXIT_PARTIAL``)
+#:   6  the HOST declined the analysis decode: too little free host memory
+#:      for one source time.  stderr is one line with the bytes needed and
+#:      usable.  From ``go`` this means the forecast before it is complete
+#:      and on disk and only its pictures were not drawn, and the line names
+#:      the command that draws them later
+#:
 #: 3 and 4 are split out of 1 because they are the two refusals a caller can
 #: ACT on without a human: stage a bundle, or ask for a smaller truncation.
 #: Folded into 1 they are indistinguishable from a bad config, and the caller
-#: has to parse prose to tell them apart.
+#: has to parse prose to tell them apart.  6 is split out for the same
+#: reason: the remedy is to wait for the host to free memory and run again,
+#: and from ``go`` the forecast is not to be run again at all.
 EXIT_OK = 0
 EXIT_REFUSED = 1
 EXIT_ARGUMENTS = 2
 EXIT_DOOR = 3
 EXIT_DEVICE = 4
+EXIT_HOST_MEMORY = 6
+
+
+def host_memory_refusal(exc: BaseException) -> str | None:
+    """``"host"`` or ``"card"`` when ``exc`` is the engine's typed refusal
+    to start an initialization it measured would not fit
+    (``gpuwm.ingest.memory_refusal.InitializationMemoryRefused``, a
+    ``MemoryError``), else None.  ``"card"`` for its two card subclasses
+    (a domain held whole on the card, the preparation's card budget).
+
+    THE BREAKAGE THIS PREVENTS (fresh-install walk of 0.5.2): the refusal
+    is a MemoryError, which no handler here caught, so the README's first
+    forecast ended in a 50-line traceback, exit 1, after the forecast had
+    passed.  Matched by class name along the MRO, so an engine that does not
+    define the class (or a test double) needs no import here."""
+    names = {kind.__name__ for kind in type(exc).__mro__}
+    if "InitializationMemoryRefused" not in names:
+        return None
+    if names & {"ResidentMemoryRefused", "PreparationDeviceRefused"}:
+        return "card"
+    return "host"
+
+
+def host_memory_sentence(door: str, exc: BaseException, *, after: str) -> str:
+    """The one line a host-memory refusal prints: ``door``, what is already
+    done (``after``), the engine's own measured sentence, and the remedy."""
+    where = ("the card" if host_memory_refusal(exc) == "card" else "this host")
+    return (f"{door}: {after}: {where} has too little free memory to decode "
+            f"the analysis now ({exc})")
+
+
+def _host_memory_line(args: argparse.Namespace, exc: BaseException) -> str:
+    """The one line for a host-memory refusal that reached ``main``: what is
+    on disk for this command, and the command that finishes the job later."""
+    door = _door_name(args)
+    command = getattr(args, "command", "")
+    if command == "render":
+        after = ("the checkpoints are on disk and were not drawn")
+        typed = getattr(args, "typed_argv", None) or []
+        if typed[:1] == ["render"]:
+            again = shlex.join(typed)
+        else:
+            inputs = " ".join(str(item) for item in getattr(args, "inputs", ()) or ())
+            again = f"render {inputs} --outdir {getattr(args, 'outdir', '<outdir>')}"
+        tail = f"; free host memory, then draw them with: gpuwm-global {again}"
+    elif command in ("export", "export-wrfout", "export-mapped-parent", "export-parent"):
+        after = "the checkpoints are on disk and nothing was exported"
+        tail = "; free host memory, then run the same command again"
+    else:
+        after = "nothing was run"
+        tail = "; free host memory, then run the same command again"
+    return host_memory_sentence(door, exc, after=after) + tail
 
 
 def _door_is_missing(exc: BaseException) -> bool:
@@ -3290,6 +3353,9 @@ def _door(handler, args: argparse.Namespace) -> int:
     try:
         return handler(args)
     except Exception as exc:  # noqa: BLE001 - re-raised unless it is a refusal
+        if host_memory_refusal(exc) is not None:
+            print(_host_memory_line(args, exc), file=sys.stderr)
+            return EXIT_HOST_MEMORY
         if _card_out_of_memory(exc):
             print(f"{_door_name(args)}: {card_out_of_memory_message(args, exc)}",
                   file=sys.stderr)
@@ -3377,6 +3443,11 @@ def register_cli(subparsers) -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    # The words as typed, so a refusal that names the command finishing the
+    # job names it with every argument given: the render line once rebuilt it
+    # from the inputs and --outdir only, so running it again rendered the
+    # default products instead of the --products asked for.
+    args.typed_argv = list(sys.argv[1:] if argv is None else argv)
     # Point this process at the doors this package publishes before anything
     # resolves one.  It sets the engine's own per-binary variables, never
     # overwrites one the operator set, and `doctor` prints what it bound, so
@@ -3627,6 +3698,9 @@ def main(argv: list[str] | None = None) -> int:
             ))
             return 0
     except Exception as exc:  # noqa: BLE001 - re-raised unless it is a refusal
+        if host_memory_refusal(exc) is not None:
+            print(_host_memory_line(args, exc), file=sys.stderr)
+            return EXIT_HOST_MEMORY
         if _card_out_of_memory(exc):
             print(f"{_door_name(args)}: {card_out_of_memory_message(args, exc)}",
                   file=sys.stderr)

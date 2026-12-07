@@ -209,6 +209,15 @@ class DynamicOceanProvider(SlabProvider):
         if self.oinit.provenance.get("grid_sha256") not in (None, self.ogrid.sha256):
             raise ValueError("the ocean initial file was built on another ocean grid")
         self.oparams = params_from_options(options)
+        if getattr(self.ogrid, "tripolar", False):
+            from dataclasses import replace
+
+            from .driver import GFSV17_PARAMS, gfsv17_settings
+
+            # this grid's own GFSv17-class lateral friction (driver.gfsv17_settings: the Laplacian
+            # Smagorinsky on a grid coarser than the quarter degree)
+            if self.oparams.visc_smag == GFSV17_PARAMS["visc_smag"]:
+                self.oparams = replace(self.oparams, visc_smag=gfsv17_settings(self.ogrid)["visc_smag"])
         if getattr(self.ogrid, "tripolar", False) and self.oparams.substeps is None:
             from dataclasses import replace
 

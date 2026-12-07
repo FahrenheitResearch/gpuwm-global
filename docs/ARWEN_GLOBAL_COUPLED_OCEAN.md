@@ -32,22 +32,129 @@ degree grid (gpuwm-ocean 0.1.0 refuses 0.5 degree by name).
 
 ## Use
 
+From a fresh install to a finished coupled run, in order: the atmosphere is the README's T255 day
+(GDAS 2026-09-01 00Z) run for 72 hours, and the ocean and sea ice start on the same day.
+
 ```bash
 pip install "gpuwm-global[gpu,ocean]"
+gpuwm fetch-bridges
+gpuwm-global fetch-doors
 
-# a real-Earth ocean and sea-ice start for the day (public NOAA data, no login)
-gpuwm-ocean fetch --date 2026-11-08
-gpuwm-ocean init --date 2026-11-08 --res 1 --out cases/ocean-1deg
+# the atmosphere's start (the README's day) and the land surface's source data
+gpuwm-global fetch-analysis --cycle 2026-09-01T00 --out cases/baseline-2026090100
+gpuwm fetch-geog
 
-# the switch, on any run whose physics is arwen-native
-gpuwm-global run CONFIG.toml --coupled-ocean cases/ocean-1deg --outdir out/coupled
+# a real-Earth ocean and sea-ice start for the same day (public NOAA data, no login)
+gpuwm-ocean fetch --date 2026-09-01 --ocean-only
+gpuwm-ocean init --date 2026-09-01 --res 1 --ocean-only --out cases/ocean-1deg
 ```
+
+Then save the config below as `coupled-t255-72h.toml`. It is the shipped
+`arwen_global_gdas_t255_native_sl_si_24h` (`gpuwm-global configs` lists it) without its comments, with
+two lines changed: `name`, and `duration_s` from 86400 to 259200 (72 hours). Its `analysis_grib` is the
+file `fetch-analysis` wrote above, and its start (`start_time_utc`) is the ocean case's day; a case built
+for another day is refused by name.
+
+```toml
+[arwen_global]
+schema = "gpuwm.arwen-global-run/v1"
+name = "arwen-global-gdas-t255-native-sl-si-72h-coupled"
+acknowledgement = "research-only-arwen-global-v1"
+backend = "cupy"
+precision = "float32"
+
+[grid]
+truncation = 255
+dealias_factor = 1.5
+
+[time]
+dt_s = 300.0
+duration_s = 259200.0
+output_interval_s = 10800.0
+integrator = "sl_si"
+minimum_fold_determinant = 0.2
+
+[semilag]
+quasi_monotone = true
+trajectory_iterations = 3
+
+[vertical]
+coordinate = "surface_stretched"
+nlev = 40
+p_top_pa = 100.0
+
+[initial]
+mode = "analysis"
+analysis_grib = "cases/baseline-2026090100/gdas.t00z.pgrb2.0p25.f000"
+analysis_mapping = "gdas-global"
+surface_water_kg_m2 = 500.0
+
+[physics]
+mode = "arwen-native"
+native_adapter_name = "arwen-cuda-column-suite-v1"
+native_adapter_options = { acknowledgement = "device-pending-arwen-native-physics-v1", start_time_utc = "2026-09-01T00:00:00Z", radiation = "rrtmgp", radiation_interval_s = 3000.0, radiation_column_chunk = 12500, radiation_validation_mode = "fused", surface_layer = "sfclay", sfclay_option = 1, land_surface = "noah", land_surface_interval_s = 300.0, pbl = "ysu", ysu_topdown_pblmix = 1, microphysics = "morrison", morr_rimed_ice = 1, dx_m = 52100.0, orographic_drag = "kim-gwdo" }
+
+[diffusion]
+enabled = true
+order = 16
+e_folding_time_s_at_truncation = 720.0
+preserve_degree = 1
+
+[semi_implicit]
+enabled = true
+weight = 1.0
+off_centring_weight = 0.55
+
+[repair]
+mass_fixer = true
+water_fixer = true
+positivity_repair = true
+
+[gates]
+transform_roundtrip_relative_linf = 1.0e-6
+transform_parseval_relative_error = 5.0e-7
+mass_relative_drift = 1.0e-4
+total_water_relative_drift = 1.0e-3
+physics_water_repair_max_step_kg_m2 = 0.010498046875
+```
+
+Then the statics for its grid, the coupled run (the switch, on any run whose physics is arwen-native)
+and its maps:
+
+```bash
+gpuwm-global statics coupled-t255-72h.toml
+gpuwm-global run coupled-t255-72h.toml --coupled-ocean cases/ocean-1deg --outdir out/coupled
+gpuwm-global render out/coupled --outdir out/coupled-maps --products var:wrf_sst,var:wrf_iceconc,var:wrf_ssh,mslp_10m_winds,2m_temperature
+```
+
+Another day works the same way: `fetch-analysis --cycle YYYY-MM-DDT00` for that day, the config's
+`analysis_grib` and `start_time_utc` set to it, and the ocean case built with `--date YYYY-MM-DD`.
+
+`--ocean-only` is needed with gpuwm-ocean 0.1.1, and it is the case this door runs from. What it leaves
+out of the case:
+
+- the GFS air slab (2 m air temperature and humidity, 10 m wind, surface pressure, downward short and
+  long wave and precipitation on gpuwm-ocean's own icosahedral mesh), and the four GFS files `fetch`
+  downloads for it. Only gpuwm-ocean's own standalone coupled run reads the slab. This door takes its air
+  from ArWen's atmosphere and never opens it;
+- the GFS rule for the ice's starting skin temperature, min(GFS 2 m temperature, 271 K), with the ice's
+  layer temperatures running from it to -1.8 C. The flag puts the skin at 266.15 K in the north and
+  270.15 K in the south instead. For 2026-09-01 at 1 degree this touched the 4,817 ice cells: the GFS rule
+  gives 265.0 to 271.0 K in the north (mean 270.6) and 231.6 to 271.0 K in the south (mean 256.8). From
+  the first step the ice's skin answers the atmosphere's fluxes either way. The ocean, the sea floor and the
+  ice's concentration, thickness and snow are the same bytes with or without the flag.
+
+Without the flag, gpuwm-ocean 0.1.1 decodes the slab with `pygrib`, which none of its extras installs,
+and `init` stops with `ModuleNotFoundError: No module named 'pygrib'`. gpuwm-ocean 0.1.2 is to decode
+the slab through gpuwm's own GRIB2 reader instead.
 
 The same at 0.25 degree, from the RTOFS analysis, on a 16 GB card (measured 2026-12-01 with a
 T127 day: 253 s, a 10.70 GiB live peak). Since 0.5.1 the run door prices the ocean with the
 atmosphere (`sizing.coupled_ocean_phase_bytes`): 136 bytes a cell held and 218 more in the coupling
 call, so this day is priced at 12.21 GiB of card at eight bands (0.5.0 priced it at 6.43, the
-atmosphere alone) and a card with less free is refused before the run starts rather than partway:
+atmosphere alone) and a card with less free is refused before the run starts rather than partway.
+`CONFIG.toml` is a config whose start is the case's day (2026-11-08 here), made from that day's
+analysis as under "Use":
 
 ```bash
 gpuwm-ocean fetch --date 2026-11-08 --ocean-only --analysis rtofs
@@ -69,8 +176,11 @@ coupled_ocean_rivers = "routed"  # the default; "table": the case's river table 
 
 **The ocean step limit.** The ocean's tracer and momentum steps are explicit, so its step is
 limited by its narrowest wet cell (the rows under the closed polar cap): `coupled_dt_ocn_s` may
-be at most `0.5 dx / 2.5 m/s` (a Courant number of 0.5 for a 2.5 m/s current; the fastest
-surface current in two 15-day coupled runs at 1 degree was 2.6 m/s). gpuwm-ocean smooths rows
+be at most `0.5 dx / 2.5 m/s` (a Courant number of 0.5 for a 2.5 m/s current). The fastest
+surface currents measured at 1 degree: 2.6 m/s in two 15-day coupled runs; in 72-hour T255 L40 coupled
+runs of gpuwm-global 0.5.2, 3.64 m/s at hour 57 from GDAS 2026-09-01 00Z (read every 3 hours) and
+3.67 m/s at hour 48 from 2026-11-08 00Z (read at hours 24, 48 and 72), a Courant number of 0.20 at the
+900 s step on the narrowest wet cell. gpuwm-ocean smooths rows
 narrower than `min(2.5 dt / 0.45, 12 km)` with a conservative high-latitude zonal filter (its
 docs), and where the filter acts `dx` is the filter's width instead of the narrowest cell. A
 larger step is refused by name (gpuwm-ocean refuses it, and the refusal is said again in this
@@ -265,6 +375,19 @@ its own wet cells).
   Sea comes within 7 % of GFS's own flux and 18 % of ERA5's (8-12 November). The Persian Gulf
   evaporated 4.6 against 3.2, mostly because the 1 degree ocean keeps it about 1.5 K too warm (a
   depth floor of 100 m under a sea about 35 m deep). The Mediterranean is within 15 % of both.
+- **Sea ice of near-zero concentration carries an unphysical mean thickness.** gpuwm-ocean's air-side mean
+  thickness is the ice volume over the ice concentration, wherever the concentration is above 1e-3. Its
+  thin-ice cells keep volume with almost no area. In the T255 L40 GDAS 2026-09-01 day run for 72 hours on the
+  1 degree case (a 16 GB sm_120 card), the ocean's own state at hour 72 had:
+  - 176 cells at concentration 1e-3 to 1e-2, with mean thickness up to 11.1 m (median 3.4 m);
+  - 289 cells at 1e-6 to 1e-3, up to 3,430 m (median 34.8 m), holding at most 1.2 cm of ice per cell area;
+  - 5,810 cells at 1e-6 or less, reaching 6e293 m.
+
+  The atmosphere is handed a thickness only where the concentration is above 1e-3. Its largest on the tape
+  was 11.09 m, at concentration 0.0012. Its ice physics reads the thickness clipped to 0.1 to 5 m, and only
+  on columns at or above the sea-ice threshold. Since 0.5.2 the hand-off and the tapes' `ICETHICK` and
+  `ICEDEPTH` are also capped at 50 m, the analysis start's own cap. Below the cap nothing changes; the 72 h
+  run stays under it.
 - One card, `backend = "cupy"`, `arwen-native` physics, one coupled ocean.
 - No derivative of the coupled run is offered in this release. gpuwm-ocean offers the coupled
   ocean step's tangent-linear and adjoint through its own interface (its docs/coupling.md). A

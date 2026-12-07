@@ -72,9 +72,14 @@ __device__ __forceinline__ real sf_log_zratio(real num, real z0)
     // into a defined huge-but-finite contrast (gz1 ~ 90) whose drag and
     // exchange coefficients go to zero smoothly.  Documented divergence:
     // defined behaviour where WRF is undefined.
+#ifdef ARWEN_GLOBAL_TURBO_PHYSICS
+    real zf = (z0 > 1.17549435e-38f) ? z0 : 1.17549435e-38f;
+    return logf(num) - logf(zf);
+#else
     double zd = sf_f2d(z0);
     if (!(zd > 0.0)) zd = 1.1754943508222875e-38;   // FLT_MIN
     return (real)(log((double)num) - log(zd));
+#endif
 }
 
 __device__ __forceinline__ real sf_psim_classic_full(real z)

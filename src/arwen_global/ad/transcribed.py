@@ -15,16 +15,16 @@ from pathlib import Path
 PACKAGE = Path(__file__).resolve().parent.parent
 
 PINS = {
-    "core/kernels/sfclay.cu": "29a31c98ff3d0af1b19b27b46bdb3b90c456c7d37800b810b5a05bc97b77c407",
+    "core/kernels/sfclay.cu": "eb924522e03db3cb6fa3dee906659d3168cd8f5a288b7517a26848bcb038a8f6",
     "core/kernels/ysu.cu": "4a346e92b6d33aa76833fbef22c3bcee657f18d8f28b8b1e612f931d117e081e",
     "core/kernels/terrain_drag.cu": "bfd7b5d16071faaa03d7e76d5f4ea383a276784ff9cbc602d9910d1d5d9c66c0",
     "core/kernels/rrtmgp_cloud.cu": "015aec6065be8a23bcec1ce5421ae28cfbc74de1d6a7713a75bc1a78d1f7bc08",
     "core/kernels/rrtmgp_gas.cu": "7dd5ac4db690b4cf3825091fd661e40f1e0f51183b4b85c6b10f5de6b756f0c6",
-    "core/kernels/rrtmgp_mcica.cu": "e59fe155d595c74a8c17619758091633652773a509a56030d3dc1a7d90b11039",
-    "core/kernels/rrtmgp_rte.cu": "bcea2684d3f1e3bd3f220af0dbc963659e975bec7ce6af90c3301461a72d8492",
+    "core/kernels/rrtmgp_mcica.cu": "25723c613eeac694b11111fbaa033aec637872b048356815d011f3b5a30c5662",
+    "core/kernels/rrtmgp_rte.cu": "01da8e87cbd0b8b59f1d96f5366d45bf6d4b66b702ed3a10766f69d87aa19025",
     "core/kernels/rrtmgp_planck_common.cuh": "48f7a09c7a39adcb962e45fee8fb573fccc5f56c82abe33b42331e9286d3443b",
     "core/kernels/rrtmgp_validation.cu": "c3a2554827e7c39db269d0fa1d5ad594d1623d6974be859a1ae3a044d438951f",
-    "semilag/kernels.cu": "f678e3d2df3cc88b7c33b1d961a6bdd52c4d71ba3ca96a4043d5c551de3fd449",
+    "semilag/kernels.cu": "3acca06498e45a7869f7ea67a5ff56371097b187a302e52219e9ac1c9ecc03b0",
     "physics/nonorographic_gwd.py": "00227184d57a2a54af92388652566fb5cb64af79651b2245dfe5f84213f94987",
     # the frozen-surface column the adjoint re-expresses on its tape (ad/ops/frozen_surface_ad.py)
     "physics/frozen_surface.py": "8d3c61ab530864ed3130bf54b321c0f3a096d6638aabf8975c697943df9216bf",

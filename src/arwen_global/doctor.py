@@ -384,7 +384,12 @@ def _device_section(report: Report) -> None:
     rows.append(Row("cupy", cp.__version__))
     try:
         runtime = int(cp.cuda.runtime.runtimeGetVersion())
-        rows.append(Row("cuda runtime", f"{runtime // 1000}.{(runtime % 1000) // 10}"))
+        # THE CONFUSION THIS PREVENTS (fresh-install walk of 0.5.2): the row read 13.2 beside a pip
+        # nvidia-cuda-runtime 13.4.92, and looked wrong.  It is the runtime CuPy reports for itself
+        # (cudaRuntimeGetVersion), which a CuPy wheel links in; the pip runtime beside it is not it.
+        rows.append(Row("cuda runtime", f"{runtime // 1000}.{(runtime % 1000) // 10}", detail=(
+            "the runtime CuPy reports for itself (cudaRuntimeGetVersion): a CuPy wheel links it in, "
+            "so a pip nvidia-cuda-runtime of another version beside it is not the one it runs on",)))
     except Exception as exc:
         rows.append(Row("cuda runtime", f"unreadable ({exc})", verdict="note"))
         return

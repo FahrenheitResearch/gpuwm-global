@@ -38,6 +38,7 @@ from .constants import DRY_TARGET_MASS_RELATIVE_DRIFT_FLOOR, EARTH_RADIUS_M
 #: A measuring instrument: when set, every step's model.step wall
 #: is appended to this file as "step seconds" (host timing only).
 _STEP_WALL_LOG = os.environ.get("ARWEN_GLOBAL_STEP_WALL_LOG", "")
+from . import turbo as _turbo
 from .device_memory import (
     device_memory_receipt,
     keep_fft_plans,
@@ -738,6 +739,227 @@ def add_unresolved_terrain_variance(physics, variance_m2, provenance) -> None:
     }
 
 
+def _dynamics_settings(cfg: ArwenGlobalConfig, transform, *, bands: int,
+                       session, diffusion) -> dict:
+    """Every argument of :class:`MoistHybridModel` the config decides apart
+    from the terrain, the physics, the cold start's provenance and the
+    stochastic physics.  One list for the forecast's model
+    (:func:`build_model_and_cold_state`) and the model a render or an export
+    builds from a run's own record (:func:`build_render_model`), so the two
+    cannot drift into different arithmetic."""
+    return dict(
+        transform=transform,
+        vertical=cfg.vertical,
+        physics_split=cfg.physics_split,
+        integrator=cfg.integrator,
+        diffusion=diffusion,
+        divergence_diffusion_strength=cfg.divergence_diffusion_strength,
+        pressure_diffusion_strength=cfg.pressure_diffusion_strength,
+        water_diffusion_strength=cfg.water_diffusion_strength,
+        semi_implicit=build_semi_implicit(
+            cfg.semi_implicit_scheme,
+            enabled=cfg.semi_implicit_enabled,
+            weight=cfg.semi_implicit_weight,
+            external_wave_speed_m_s=cfg.external_wave_speed_m_s,
+            reference_temperature_k=cfg.semi_implicit_reference_temperature_k,
+            reference_surface_pressure_pa=cfg.semi_implicit_reference_surface_pressure_pa,
+            off_centring_weight=cfg.semi_implicit_off_centring_weight,
+        ),
+        mass_fixer=cfg.mass_fixer,
+        mass_fixer_target=cfg.mass_fixer_target,
+        energy_fixer=cfg.energy_fixer,
+        vapour_fixer=cfg.vapour_fixer,
+        water_fixer=cfg.water_fixer,
+        open_water_exchange=books_open_water_exchange(cfg),
+        positivity_repair=cfg.positivity_repair,
+        maximum_cfl=cfg.maximum_cfl,
+        minimum_fold_determinant=cfg.minimum_fold_determinant,
+        semilag=cfg.semilag,
+        sponge_base_pa=cfg.sponge_base_pa,
+        sponge_lid_relaxation_time_s=cfg.sponge_lid_relaxation_time_s,
+        sponge_heat_booking=cfg.sponge_heat_booking,
+        sponge_mean_drag_base_pa=cfg.sponge_mean_drag_base_pa,
+        sponge_mean_drag_time_s=cfg.sponge_mean_drag_time_s,
+        sponge_absorber_ramp=cfg.sponge_absorber_ramp,
+        spectral_chunk=cfg.spectral_chunk,
+        synthesis_memo=cfg.synthesis_memo,
+        skip_unread_planes=cfg.skip_unread_planes,
+        divergence_only_mass_flux=cfg.divergence_only_mass_flux,
+        latitude_bands=bands,
+        cards=None if session is None else _row_exchange(session),
+        card_halo_rows=int(getattr(cfg, "card_halo_rows", 16)),
+    )
+
+
+#: What a run leaves beside its checkpoints so a render or an export of them
+#: needs neither the analysis nor the physics: the model's terrain (the
+#: surface geopotential on the Gaussian grid, in the run's precision) and the
+#: two facts of the cold start a tape reads, the analysis valid time and the
+#: world statement.
+#:
+#: THE BREAKAGE IT PREVENTS (fresh-install walk of 0.5.2, 7 Dec 2026): the
+#: render stage of `gpuwm-global go` rebuilt the whole model from the 0.25
+#: degree analysis before drawing the checkpoints the forecast had just
+#: written, which decodes the analysis a second time (4.76 GB of host memory
+#: for the GDAS T255 day).  On a 31 GB host with another job holding 20 GB
+#: the decode was refused after the forecast had passed, and the user got a
+#: traceback and no picture.  Everything a tape is made of is in the
+#: checkpoint except the terrain and those two facts; this file carries them.
+RENDER_CONTEXT_NAME = "arwen-global-render-context.npz"
+RENDER_CONTEXT_SCHEMA = "arwen-global-render-context-v1"
+#: The cold-start provenance a tape reads: the clock's analysis valid time
+#: (clock.analysis_valid_time reads "mode" and "valid_time") and a world's
+#: statement hash (wrfout_export._recorded_statement_sha256).
+RENDER_CONTEXT_PROVENANCE_KEYS = ("mode", "valid_time", "world_statement")
+
+
+@dataclass(frozen=True)
+class RenderContext:
+    path: Path
+    surface_geopotential: object
+    provenance: dict
+    record: dict
+
+
+def write_render_context(outdir: str | Path, cfg: ArwenGlobalConfig, model) -> Path | None:
+    """Write the run's render context into ``outdir``; returns its path.
+
+    Failure here never fails a run: the forecast is on disk, and a render
+    without the context rebuilds the model from the analysis as before.
+    The file is written whole under a temporary name and renamed."""
+    import numpy as np
+
+    output = Path(outdir)
+    target = output / RENDER_CONTEXT_NAME
+    try:
+        phi = np.ascontiguousarray(
+            model.transform.backend.to_numpy(model.surface_geopotential))
+        provenance = dict(getattr(model, "initial_provenance", None) or {})
+        kept = json.loads(json.dumps(
+            {key: provenance[key] for key in RENDER_CONTEXT_PROVENANCE_KEYS
+             if key in provenance},
+            sort_keys=True, default=str))
+        clock = getattr(model, "forecast_clock", None)
+        record = {
+            "schema": RENDER_CONTEXT_SCHEMA,
+            "config_hash": cfg.config_hash,
+            "truncation": int(model.transform.grid.truncation),
+            "grid_shape": [int(n) for n in phi.shape],
+            "dtype": phi.dtype.str,
+            "surface_geopotential_sha256": hashlib.sha256(phi.tobytes()).hexdigest(),
+            "provenance": kept,
+            "clock": None if clock is None else clock.metadata(),
+        }
+        blob = np.frombuffer(
+            json.dumps(record, sort_keys=True).encode("utf-8"), dtype=np.uint8)
+        output.mkdir(parents=True, exist_ok=True)
+        partial = output / (RENDER_CONTEXT_NAME + ".partial")
+        with partial.open("wb") as handle:
+            np.savez(handle, surface_geopotential=phi, record=blob)
+        os.replace(partial, target)
+        return target
+    except Exception as exc:  # noqa: BLE001 - a missing context costs a rebuild, never the run
+        print(f"gpuwm-global: the render context was not written ({type(exc).__name__}: "
+              f"{exc}); a render of this run rebuilds the model from its analysis",
+              file=sys.stderr, flush=True)
+        return None
+
+
+def read_render_context(directory: str | Path, cfg: ArwenGlobalConfig,
+                        transform) -> tuple[RenderContext | None, str]:
+    """The render context a run left in ``directory`` for this config and
+    grid, or ``(None, why not)``.  A context of another config, another
+    grid or another precision, or one whose terrain does not hash to its
+    record, is not used."""
+    import numpy as np
+
+    path = Path(directory) / RENDER_CONTEXT_NAME
+    if not path.is_file():
+        return None, f"{path.parent} holds no {RENDER_CONTEXT_NAME}"
+    try:
+        with np.load(path, allow_pickle=False) as data:
+            phi = np.array(data["surface_geopotential"])
+            record = json.loads(bytes(data["record"]).decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001 - an unreadable context is a rebuild
+        return None, f"{path} could not be read ({type(exc).__name__}: {exc})"
+    if record.get("schema") != RENDER_CONTEXT_SCHEMA:
+        return None, f"{path} is schema {record.get('schema')!r}"
+    if record.get("config_hash") != cfg.config_hash:
+        return None, f"{path} was written under another config"
+    if tuple(phi.shape) != tuple(transform.grid.shape):
+        return None, f"{path} is on another grid ({tuple(phi.shape)})"
+    if np.dtype(phi.dtype) != np.dtype(transform.backend.float_dtype):
+        return None, f"{path} is in another precision ({phi.dtype})"
+    if hashlib.sha256(np.ascontiguousarray(phi).tobytes()).hexdigest() != \
+            record.get("surface_geopotential_sha256"):
+        return None, f"{path} does not match its own record"
+    return RenderContext(path=path, surface_geopotential=phi,
+                         provenance=dict(record.get("provenance") or {}),
+                         record=record), ""
+
+
+def build_render_model(cfg: ArwenGlobalConfig, transform, context: RenderContext):
+    """The model a render or an export reads checkpoints with, from the
+    run's own render context: the forecast's dynamics settings
+    (:func:`_dynamics_settings`) on the run's terrain, with no physics, no
+    cold state and no analysis.  A tape reads the model's terrain, its
+    grid-state syntheses, its mass-flux continuity and its guards
+    (``enforce``), and none of those reads the physics."""
+    from .clock import resolve_forecast_clock
+
+    world = world_of(cfg)
+    spin = {}
+    if world.changes_rotation:
+        spin = _world_spin(cfg, world)
+    model = MoistHybridModel(
+        **spin,
+        **_dynamics_settings(cfg, transform, bands=resolve_latitude_bands(cfg),
+                             session=None, diffusion=build_diffusion(cfg)),
+        surface_geopotential=context.surface_geopotential,
+        physics=None,
+        initial_provenance=dict(context.provenance),
+        stochastic=None,
+    )
+    clock = resolve_forecast_clock(cfg, context.provenance)
+    recorded = context.record.get("clock")
+    if recorded is not None and clock.metadata() != recorded:
+        raise ValueError(
+            f"{context.path} records the clock {recorded} and this config "
+            f"resolves {clock.metadata()}; the run and the config disagree")
+    model.forecast_clock = clock
+    model.world_spec = world
+    return model
+
+
+def model_for_checkpoints(cfg: ArwenGlobalConfig, transform, checkpoints, *,
+                          scratch_destination: str | Path | None = None,
+                          door: str = "export"):
+    """The model to read ``checkpoints`` with.
+
+    From the run's render context when every checkpoint sits in one run
+    directory that carries one for this config (no analysis decode, no
+    physics); otherwise the forecast's own model, rebuilt from the config
+    and its analysis, as every render did before 0.5.2.  One line on stderr
+    says which, so a slow render is never a mystery."""
+    folders = {Path(item).resolve().parent for item in checkpoints}
+    why = "the checkpoints sit in more than one folder"
+    if int(getattr(cfg, "cards", 1) or 1) > 1:
+        why = "a multi-card config rebuilds its card session"
+    elif len(folders) == 1:
+        context, why = read_render_context(next(iter(folders)), cfg, transform)
+        if context is not None:
+            print(f"gpuwm-global {door}: the model's terrain and clock from "
+                  f"{context.path}; the analysis is not decoded again",
+                  file=sys.stderr, flush=True)
+            return build_render_model(cfg, transform, context)
+    print(f"gpuwm-global {door}: rebuilding the model from the config"
+          + (" and its analysis" if getattr(cfg, "initial_mode", None) == "analysis" else "")
+          + f" ({why})", file=sys.stderr, flush=True)
+    model, _cold = build_model_and_cold_state(
+        cfg, transform, scratch_destination=scratch_destination)
+    return model
+
+
 def build_model_and_cold_state(cfg: ArwenGlobalConfig, transform=None, *,
                                scratch_destination: str | Path | None = None,
                                card_session=None):
@@ -805,51 +1027,17 @@ def build_model_and_cold_state(cfg: ArwenGlobalConfig, transform=None, *,
     spin = {}
     if world.changes_rotation:
         spin = _world_spin(cfg, world)
+    # Built in the order it always was: the physics, then the dynamics'
+    # settings (the semi-implicit solver, the card exchange), then the
+    # stochastic physics.
+    physics = build_physics(cfg, transform.backend, clock, transform.grid)
     model = MoistHybridModel(
         **spin,
-        transform=transform,
-        vertical=cfg.vertical,
+        **_dynamics_settings(cfg, transform, bands=bands, session=session,
+                             diffusion=diffusion),
         surface_geopotential=surface_geopotential,
-        physics=build_physics(cfg, transform.backend, clock, transform.grid),
-        physics_split=cfg.physics_split,
-        integrator=cfg.integrator,
-        diffusion=diffusion,
-        divergence_diffusion_strength=cfg.divergence_diffusion_strength,
-        pressure_diffusion_strength=cfg.pressure_diffusion_strength,
-        water_diffusion_strength=cfg.water_diffusion_strength,
-        semi_implicit=build_semi_implicit(
-            cfg.semi_implicit_scheme,
-            enabled=cfg.semi_implicit_enabled,
-            weight=cfg.semi_implicit_weight,
-            external_wave_speed_m_s=cfg.external_wave_speed_m_s,
-            reference_temperature_k=cfg.semi_implicit_reference_temperature_k,
-            reference_surface_pressure_pa=cfg.semi_implicit_reference_surface_pressure_pa,
-            off_centring_weight=cfg.semi_implicit_off_centring_weight,
-        ),
-        mass_fixer=cfg.mass_fixer,
-        mass_fixer_target=cfg.mass_fixer_target,
-        energy_fixer=cfg.energy_fixer,
-        vapour_fixer=cfg.vapour_fixer,
-        water_fixer=cfg.water_fixer,
-        open_water_exchange=books_open_water_exchange(cfg),
-        positivity_repair=cfg.positivity_repair,
-        maximum_cfl=cfg.maximum_cfl,
-        minimum_fold_determinant=cfg.minimum_fold_determinant,
-        semilag=cfg.semilag,
-        sponge_base_pa=cfg.sponge_base_pa,
-        sponge_lid_relaxation_time_s=cfg.sponge_lid_relaxation_time_s,
-        sponge_heat_booking=cfg.sponge_heat_booking,
-        sponge_mean_drag_base_pa=cfg.sponge_mean_drag_base_pa,
-        sponge_mean_drag_time_s=cfg.sponge_mean_drag_time_s,
-        sponge_absorber_ramp=cfg.sponge_absorber_ramp,
+        physics=physics,
         initial_provenance=initial_provenance,
-        spectral_chunk=cfg.spectral_chunk,
-        synthesis_memo=cfg.synthesis_memo,
-        skip_unread_planes=cfg.skip_unread_planes,
-        divergence_only_mass_flux=cfg.divergence_only_mass_flux,
-        latitude_bands=bands,
-        cards=None if session is None else _row_exchange(session),
-        card_halo_rows=int(getattr(cfg, "card_halo_rows", 16)),
         stochastic=_build_stochastic(cfg, transform),
     )
     if unresolved_variance is not None:
@@ -975,6 +1163,7 @@ def _owned_files(outdir: Path) -> list[Path]:
     return [
         outdir / RECEIPT_NAME,
         outdir / DIAGNOSTICS_NAME,
+        outdir / RENDER_CONTEXT_NAME,
         *sorted(outdir.glob(f"{CHECKPOINT_PREFIX}*.npz")),
         *insitu_owned_files(outdir),
     ]
@@ -2250,6 +2439,15 @@ def run(
     # multi-card run narrows CUDA_VISIBLE_DEVICES to its own card.  The
     # door has already done it; this is for a caller that came in here.
     place_rank_for(cfg)
+    # An experimental fast part under strict numerics is refused here, by
+    # name, before the first device byte (arwen_global.turbo).
+    _turbo.refuse_under_strict()
+    # A run under a fast part says so on its console once, before its first
+    # step: before 0.5.2's walk only the receipt's row and a higher price
+    # showed it.  Nothing is printed when no part is asked for.
+    announced = _turbo.console_line()
+    if announced is not None:
+        print(announced, flush=True)
     # ONE prediction per run, priced against the door's own reading of the
     # card when the door took one: the door read it before anything was
     # allocated, which is the instant a pre-run prediction is defined at.
@@ -2857,6 +3055,9 @@ def _run_tracked(
     transform = build_transform(cfg)
     model, cold = build_model_and_cold_state(
         cfg, transform, scratch_destination=output)
+    # Beside the checkpoints, before the first is written: what a render or
+    # an export needs besides them, so neither decodes the analysis again.
+    write_render_context(output, cfg, model)
     cold_diag = model.diagnostics(cold)
     # The boundary rule is built from the cold state on every segment, and a
     # restart written under another rule is refused here, before any of its
@@ -3526,6 +3727,10 @@ def _run_tracked(
         },
         "software_stack": stack,
         "segment_until_s": until_s,
+        # The experimental fast parts in effect (arwen_global.turbo); the
+        # key exists only when one is asked for, so a default receipt is
+        # the one it was.
+        **({"turbo": _turbo.receipt()} if _turbo.requested_parts() else {}),
         **({"branch": {
             "opt_in": "branch_config (--branch-from-other-config)",
             "parent_config_hash": restart_metadata["config_hash"],
@@ -3790,8 +3995,10 @@ def run_gates(
 
 __all__ = [
     "adopt_checkpoint_clock",
-    "build_model_and_cold_state", "build_physics", "build_transform",
-    "frame_world_reason", "run", "run_gates", "world_of",
+    "RENDER_CONTEXT_NAME", "build_model_and_cold_state", "build_physics",
+    "build_render_model", "build_transform", "frame_world_reason",
+    "model_for_checkpoints", "read_render_context", "run", "run_gates",
+    "world_of", "write_render_context",
 ]
 
 

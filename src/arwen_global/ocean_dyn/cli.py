@@ -7,7 +7,8 @@
 * ``init-from-state --grid G --base-init F --state S --out F2``: an initial
   file from an ocean-only run's state (a spun-up start), the targets kept
 * ``run --grid G --init F --godas-dir D --start YYYYMMDDHH --days N --out DIR``
-  (the ocean-only driver, forced by GODAS pentad fluxes)
+  (the ocean-only driver, forced by GODAS pentad fluxes; into a DIR that holds
+  ``state-*.npz`` it resumes from the newest, ``--fresh`` starts over)
 
 All of them run on a Linux host; ``run`` on a card (``--xp cupy``) or the CPU.
 """
@@ -48,13 +49,24 @@ def add_arguments(parser) -> None:
     fs.add_argument("--base-init", type=Path, required=True)
     fs.add_argument("--state", type=Path, required=True)
     fs.add_argument("--out", type=Path, required=True)
-    run = legs.add_parser("run", help="the ocean-only run forced by GODAS pentad fluxes")
+    run = legs.add_parser(
+        "run", help="the ocean-only run forced by GODAS pentad fluxes",
+        description="The ocean-only run forced by GODAS pentad fluxes.  RESUMES BY DEFAULT: a run "
+                    "into an --out folder that already holds state-*.npz continues from the newest "
+                    "of them (bit for bit the uninterrupted run) and says so on its first line; "
+                    "--fresh starts over instead.")
     run.add_argument("--grid", type=Path, required=True)
     run.add_argument("--init", type=Path, required=True)
     run.add_argument("--godas-dir", type=Path, required=True)
     run.add_argument("--start", required=True, help="YYYYMMDDHH")
     run.add_argument("--days", type=float, required=True)
-    run.add_argument("--out", type=Path, required=True)
+    run.add_argument("--out", type=Path, required=True,
+                     help="the run's folder; when it already holds state-*.npz the run resumes from the "
+                          "newest (see --fresh)")
+    run.add_argument("--fresh", action="store_true",
+                     help="start over from --init: remove this run's own files in --out first "
+                          "(state-*.npz, ice-state.npz, rows.jsonl, run.json, maps-day*/) instead of "
+                          "resuming from the newest state-*.npz there")
     run.add_argument("--xp", choices=("cupy", "numpy"), default="cupy")
     run.add_argument("--checkpoint-days", type=float, default=5.0)
     run.add_argument("--sst-restore-days", type=float, default=None,
@@ -116,7 +128,8 @@ def main(args) -> int:
                         + ([] if args.preset is None else ["--preset", args.preset])
                         + ["--sea-ice", args.sea_ice]
                         + ([] if args.ice_start is None else ["--ice-start", str(args.ice_start)])
-                        + (["--maps"] if args.maps else []))
+                        + (["--maps"] if args.maps else [])
+                        + (["--fresh"] if getattr(args, "fresh", False) else []))
     raise ValueError(args.ocean_command)
 
 

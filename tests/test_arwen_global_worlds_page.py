@@ -246,6 +246,14 @@ def test_the_credits_name_the_record_and_licence_the_reader_uses(page):
 
 def test_the_readme_links_the_page():
     # Absolute from 0.4.0, so the page also resolves on PyPI, which does not
-    # resolve a README's relative links.
-    assert ("](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.0/"
-            "docs/ARWEN_GLOBAL_WORLDS.md)") in README.read_text(encoding="utf-8")
+    # resolve a README's relative links.  At this release's tag: 0.5.2 as
+    # first cut still pointed every link at v0.5.0 (the fresh-install walk).
+    import re
+
+    from arwen_global import __version__
+
+    text = README.read_text(encoding="utf-8")
+    assert (f"](https://github.com/FahrenheitResearch/gpuwm-global/blob/v{__version__}/"
+            "docs/ARWEN_GLOBAL_WORLDS.md)") in text
+    tags = set(re.findall(r"FahrenheitResearch/gpuwm-global/(?:blob/)?(v\d+\.\d+\.\d+)/", text))
+    assert tags == {f"v{__version__}"}, tags

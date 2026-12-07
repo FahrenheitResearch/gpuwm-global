@@ -26,7 +26,7 @@ from .constants import (
     WATER_SPECIES,
 )
 from .pins import KNOWN_PINS_HASHES, pins_hash
-from .runner import build_model_and_cold_state, build_transform
+from .runner import build_transform, model_for_checkpoints
 from .transport import sample_grid_field
 
 #: The door's name in a refusal on another world.
@@ -80,8 +80,9 @@ def export_parent(
         refuse_on_world(header, door=PARENT_EXPORT_DOOR, family="regional",
                         source=f"checkpoint {checkpoint}")
     transform = build_transform(cfg)
-    model, _cold = build_model_and_cold_state(
-        cfg, transform, scratch_destination=Path(output))
+    model = model_for_checkpoints(cfg, transform, [checkpoint],
+                                  scratch_destination=Path(output),
+                                  door="export-parent")
     metadata, arrays = read_checkpoint(
         checkpoint,
         expected_config_hash=cfg.config_hash,

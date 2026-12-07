@@ -116,6 +116,17 @@ def river_kwargs(model_cls, rivers: str, case_dir) -> dict:
         raise ValueError(f'[ocean] coupled_ocean_rivers must be "routed" or "table"; got {rivers!r}')
     return {"runoff": False} if takes else {}
 TAPE_PREFIX = PREFIX + "tape_"
+
+#: The most mean ice thickness (m) the coupled ocean hands the atmosphere and its tapes: the
+#: cap the analysis start puts on its own sea ice (surface_seeding.MAX_SEA_ICE_THICKNESS_M).
+#: THE BREAKAGE THIS PREVENTS: gpuwm-ocean's air-side thickness is the remapped ice volume over
+#: the remapped concentration wherever the concentration is above 1e-3, and its thin-ice
+#: cells hold volume with almost no area (1 degree grid, 72 h: 176 cells at 1e-3 to 1e-2
+#: concentration up to 11.1 m; the ice per cell area there grew 0.021, 0.028, 0.035 m over
+#: the three days, so the ratio has no bound of its own).  The ice physics reads the
+#: thickness clipped to 0.1 to 5 m (frozen_surface), so only the written products saw it.
+#: Under the cap nothing changes (the 72 h run's largest is 11.09 m).
+ICE_THICK_CAP_M = 50.0
 #: tape name -> (interface field, physics array)
 TAPE_FIELDS = {
     "SST": "sst_k", "SSH": "ssh_m", "UOCE": "u_m_s", "VOCE": "v_m_s", "HBL": "hbl_m",
@@ -434,9 +445,12 @@ class CoupledOceanIceProvider:
 
         out[PREFIX + "sst_atm"] = on_air(fields["sst"])
         out[PREFIX + "ice_frac_atm"] = xp.clip(on_air(fields["ice_frac"]), 0.0, 1.0)
-        out[PREFIX + "ice_thick_atm"] = xp.maximum(on_air(fields["ice_thick"]), 0.0)
+        out[PREFIX + "ice_thick_atm"] = xp.clip(on_air(fields["ice_thick"]), 0.0, ICE_THICK_CAP_M)
         for tape, key in _TAPE_FROM_FIELDS.items():
-            out[TAPE_PREFIX + tape] = on_air(fields[key]).astype(xp.float32)
+            plane = on_air(fields[key])
+            if key == "ice_thick":
+                plane = xp.minimum(plane, ICE_THICK_CAP_M)
+            out[TAPE_PREFIX + tape] = plane.astype(xp.float32)
         return out
 
     def _ocean_state(self, physics, xp):

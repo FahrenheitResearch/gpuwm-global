@@ -7,7 +7,6 @@ solved in the same pass."""
 from __future__ import annotations
 
 from functools import lru_cache
-import os
 import threading
 
 import numpy as np
@@ -66,10 +65,16 @@ _TILE_COLS_MAX = 262144
 _SCRATCH_TLS = threading.local()
 
 
-def _use_cuda_column(xp) -> bool:
-    """Experimental, opt-in: the fused implicit-diffusion column under
-    ``GPUWM_OCEAN_FAST_CUDA=1`` (off by default)."""
-    return xp.__name__ == "cupy" and os.environ.get("GPUWM_OCEAN_FAST_CUDA", "0").strip() == "1"
+def _use_cuda_column(xp, default: bool = False) -> bool:
+    """The fused implicit-diffusion column under the fast switch (fast_switches.py): set to 1, or unset with
+    ``default`` (True from the tripolar ocean's fused step; a direct caller's unset switch is off); refused
+    by name under strict numerics when set to 1, whoever calls."""
+    from .fast_switches import fast_cuda_on, refuse_under_strict
+
+    if xp.__name__ == "cupy" and fast_cuda_on(default=default):
+        refuse_under_strict()
+        return True
+    return False
 
 
 def _get_scratch(cp, dtype_str: str, nz: int, ncols: int):
@@ -249,7 +254,7 @@ def thomas(a, b, c, d, xp):
 
 
 def implicit_diffusion(phi, h, kappa, dt, xp, *, top_flux=None, bottom_drag=None,
-                       top_drag=None, w_adv=None, h_old=None, w_flux=None):
+                       top_drag=None, w_adv=None, h_old=None, w_flux=None, _fused_default=False):
     """Backward-Euler vertical diffusion of ``phi`` (nz, ...) with cell
     thicknesses ``h`` (0 below the floor) and interface diffusivities
     ``kappa`` (nz, ...; entry k is the interface below level k, 0 at and
@@ -275,7 +280,7 @@ def implicit_diffusion(phi, h, kappa, dt, xp, *, top_flux=None, bottom_drag=None
     if w_flux is not None:
         shape = np.broadcast_shapes(shape, w_flux.shape, h_old.shape)
     nz = shape[0]
-    if _use_cuda_column(xp):
+    if _use_cuda_column(xp, _fused_default):
         # Match NumPy 2 / CuPy 14 NEP-50 scalar promotion: Python float with
         # all-FP32 array operands preserves float32; explicit np.float64 dt promotes.
         arrs = [a for a in (phi, h, kappa, top_flux, bottom_drag, top_drag, w_adv, h_old, w_flux) if a is not None]
@@ -399,8 +404,8 @@ def by_rows(fn, nchunks: int, ny: int, _xp, *args, **kwargs):
     # which has level reductions, and for large ocean grids.
     # Under GPUWM_OCEAN_FAST_CUDA=1 the fused column kernels tile internally with bounded
     # scratch and write straight into the final output, so no row blocks are needed.
-    if (_use_cuda_column(_xp) and getattr(fn, "_cuda_fused_column", False)
-            and kwargs.get("_allow_cuda_fused", True)):
+    if (_use_cuda_column(_xp, kwargs.get("_fused_default", False))
+            and getattr(fn, "_cuda_fused_column", False) and kwargs.get("_allow_cuda_fused", True)):
         return fn(*args, **kwargs)
     if (nchunks <= 1 or
             (_xp.__name__ == "cupy" and fn in (thomas, implicit_diffusion)

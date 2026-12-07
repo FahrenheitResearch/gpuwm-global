@@ -706,15 +706,44 @@ class ArwenCudaColumnSuite:
         # were twenty-four synchronisations per call (profile
         # 2026-09-04).  Same values (a minimum and an all-finite flag are
         # exact in either place), same checks in the same order.
-        finite = [xp.all(xp.isfinite(batch.arrays[name])) for name in prognostics]
-        finite += [xp.all(xp.isfinite(value)) for value in surface.values()]
-        minima = [xp.min(batch.arrays[name]) for name in bounded]
-        readings = self._host(xp, xp.concatenate([
-            xp.stack(finite).astype(xp.float64),
-            xp.stack(minima).astype(xp.float64),
-        ]))
-        finite_host = readings[: len(finite)] != 0.0
-        minima_host = dict(zip(bounded, readings[len(finite):]))
+        #
+        # On the card the fourteen volumes are read in ONE launch
+        # (batched_reductions.validate_and_clip): each volume once, the
+        # finiteness flag, the bounded minima and the clip at zero in the
+        # same pass, the clip written in place where it changes a word.
+        # The readings are exact in any order and the clip is the function
+        # ``xp.maximum`` evaluates, so the checks read the same numbers and
+        # the volumes hold the same bits; the clip of a call that is then
+        # refused lands on a batch the refusal discards.
+        volumes = [batch.arrays[name] for name in prognostics]
+        clipped_in_place = self._result_check_in_place(xp, volumes)
+        if clipped_in_place:
+            from ..batched_reductions import validate_and_clip
+
+            nonfinite, clip_minima = validate_and_clip(
+                xp, volumes, [name in bounded for name in prognostics])
+            finite = [nonfinite == 0]
+            if surface:
+                finite.append(xp.stack([xp.all(xp.isfinite(value))
+                                        for value in surface.values()]))
+            minima = [clip_minima[[prognostics.index(name) for name in bounded]]]
+            readings = self._host(xp, xp.concatenate([
+                xp.concatenate(finite).astype(xp.float64),
+                xp.concatenate(minima).astype(xp.float64),
+            ]))
+            nfinite = len(prognostics) + len(surface)
+        else:
+            finite = [xp.all(xp.isfinite(batch.arrays[name])) for name in prognostics]
+            finite += [xp.all(xp.isfinite(value)) for value in surface.values()]
+            minima = [xp.min(batch.arrays[name]) for name in bounded]
+            readings = self._host(xp, xp.concatenate([
+                xp.stack(finite).astype(xp.float64),
+                xp.stack(minima).astype(xp.float64),
+            ]))
+            nfinite = len(finite)
+        del volumes
+        finite_host = readings[:nfinite] != 0.0
+        minima_host = dict(zip(bounded, readings[nfinite:]))
         for index, name in enumerate(prognostics):
             if not bool(finite_host[index]):
                 raise FloatingPointError(
@@ -727,12 +756,28 @@ class ArwenCudaColumnSuite:
                     raise FloatingPointError(
                         f"native physics produced negative {name}: {minimum:.9g}"
                     )
-                batch.arrays[name] = xp.maximum(batch.arrays[name], 0.0)
+                if not clipped_in_place:
+                    batch.arrays[name] = xp.maximum(batch.arrays[name], 0.0)
         for index, name in enumerate(surface):
             if not bool(finite_host[len(prognostics) + index]):
                 raise FloatingPointError(
                     f"native physics produced non-finite surface field {name}"
                 )
+
+    @staticmethod
+    def _result_check_in_place(xp, volumes) -> bool:
+        """Whether :meth:`_validate_result` reads and clips ``volumes`` in
+        one launch (batched_reductions.validate_and_clip): CuPy, float32,
+        C-contiguous, one shape, no two volumes the same memory.  Otherwise
+        each volume is read and clipped by its own array expressions."""
+        return (
+            getattr(xp, "__name__", "") == "cupy"
+            and all(np.dtype(value.dtype) == np.float32
+                    and bool(value.flags.c_contiguous)
+                    and tuple(value.shape) == tuple(volumes[0].shape)
+                    for value in volumes)
+            and len({int(value.data.ptr) for value in volumes}) == len(volumes)
+        )
 
     def _non_finite_column(self, batch, name: str) -> str:
         """Where a non-finite prognostic sits, for the refusal's message (the

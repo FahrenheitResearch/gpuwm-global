@@ -68,6 +68,17 @@ def unit_xyz(lat_deg, lon_deg) -> np.ndarray:
     return np.stack([cl * np.cos(lo), cl * np.sin(lo), np.sin(la)], axis=-1)
 
 
+def geo_tangent_basis(lat_deg, lon_deg) -> tuple[np.ndarray, np.ndarray]:
+    """Local geographic (east, north) unit 3D vectors on the unit sphere."""
+    la = np.deg2rad(np.asarray(lat_deg, dtype=np.float64))
+    lo = np.deg2rad(np.asarray(lon_deg, dtype=np.float64))
+    sl, cl = np.sin(la), np.cos(la)
+    so, co = np.sin(lo), np.cos(lo)
+    east = np.stack([-so, co, np.zeros_like(so)], axis=-1)
+    north = np.stack([-sl * co, -sl * so, cl], axis=-1)
+    return east, north
+
+
 def _solid_angle(a, b, c) -> np.ndarray:
     """Area of the unit-sphere triangle (a, b, c) (Van Oosterom and Strackee 1983)."""
     num = np.abs(np.einsum("...i,...i->...", a, np.cross(b, c)))
@@ -393,7 +404,8 @@ class Exchange:
     ocean takes exactly what the atmosphere handed over on its own cells: ArWen Global's remap
     rule (``remap.py``), carried here."""
 
-    def __init__(self, weights: ExchangeWeights, xp=np, atm_area_m2=None):
+    def __init__(self, weights: ExchangeWeights, xp=np, atm_area_m2=None, *,
+                 grid=None, atm_lat_deg=None, atm_lon_deg=None):
         self.w = weights
         self.xp = xp
         names = ("wet_index", "area_o", "a2o_indptr", "a2o_cols", "a2o_w", "o2a_indptr", "o2a_cols", "o2a_w",
@@ -405,13 +417,56 @@ class Exchange:
         self.shape_o = (int(weights.ny), int(weights.nx))
         self.wet_area = float(np.asarray(weights.area_o, dtype=np.float64).sum())
         self.d["area_a"] = None
+        area_a_host = None
         if atm_area_m2 is not None:
-            a = np.asarray(atm_area_m2, dtype=np.float64).ravel()
-            if a.shape != (self.n_atm,):
-                raise ValueError(f"atm_area_m2 must have one value per atmosphere cell ({self.n_atm}); got {a.shape}")
-            self.d["area_a"] = xp.asarray(a)
+            area_a_host = np.asarray(atm_area_m2, dtype=np.float64).ravel()
+            if area_a_host.shape != (self.n_atm,):
+                raise ValueError(f"atm_area_m2 must have one value per atmosphere cell ({self.n_atm}); got {area_a_host.shape}")
+            self.d["area_a"] = xp.asarray(area_a_host)
         #: the last spread residual (units of the field times m2): what the coast moved
         self.last_residual = 0.0
+        self.tripolar = bool(getattr(grid, "tripolar", False)) if grid is not None else False
+        self._vec_ready = False
+        self._runoff_ready = False
+        if atm_lat_deg is not None and atm_lon_deg is not None:
+            ea, na = geo_tangent_basis(np.asarray(atm_lat_deg, dtype=np.float64).ravel(),
+                                       np.asarray(atm_lon_deg, dtype=np.float64).ravel())
+            self.d["atm_east"] = xp.asarray(np.ascontiguousarray(ea))
+            self.d["atm_north"] = xp.asarray(np.ascontiguousarray(na))
+            if grid is not None:
+                if self.tripolar:
+                    lat_o = np.asarray(grid.lat_t2, dtype=np.float64)
+                    lon_o = np.asarray(grid.lon_t2, dtype=np.float64)
+                    self.d["cos_rot"] = xp.asarray(np.asarray(grid.cos_rot, dtype=np.float64))
+                    self.d["sin_rot"] = xp.asarray(np.asarray(grid.sin_rot, dtype=np.float64))
+                else:
+                    lat_o, lon_o = np.meshgrid(np.asarray(grid.lat_t, dtype=np.float64),
+                                               np.asarray(grid.lon_t, dtype=np.float64), indexing="ij")
+                eo, no = geo_tangent_basis(lat_o, lon_o)
+                self.d["ocn_east"] = xp.asarray(np.ascontiguousarray(eo))
+                self.d["ocn_north"] = xp.asarray(np.ascontiguousarray(no))
+                self._vec_ready = True
+            if area_a_host is not None:
+                owned_host = np.asarray(weights.owned, dtype=bool)
+                owned_idx = np.flatnonzero(owned_host)
+                non_owned = np.flatnonzero(~owned_host)
+                if owned_idx.size and non_owned.size:
+                    from scipy.spatial import cKDTree
+
+                    gen_a = unit_xyz(atm_lat_deg, atm_lon_deg)
+                    tree = cKDTree(gen_a[owned_idx])
+                    _, near = tree.query(gen_a[non_owned], k=1, workers=-1)
+                    dst = owned_idx[np.asarray(near, dtype=np.int64)]
+                    order = np.lexsort((non_owned, dst))
+                    dst_s = dst[order]
+                    src_s = non_owned[order]
+                    indptr = np.zeros(self.n_atm + 1, dtype=np.int64)
+                    np.cumsum(np.bincount(dst_s, minlength=self.n_atm), out=indptr[1:])
+                    rw = area_a_host[src_s] / np.maximum(area_a_host[dst_s], 1.0e-300)
+                    self.d["runoff_indptr"] = xp.asarray(indptr)
+                    self.d["runoff_cols"] = xp.asarray(src_s.astype(np.int64))
+                    self.d["runoff_w"] = xp.asarray(rw.astype(np.float64))
+                    self._runoff_ready = True
 
     def _mv(self, which: str, x, n):
         d = self.d
@@ -462,46 +517,118 @@ class Exchange:
         gw = xp.asarray(g_ocean, dtype=xp.float64).ravel()[self.d["wet_index"]]
         return float(xp.sum(gw * self.d["area_o"]))
 
+    def to_ocean_vector(self, u_east, v_north, *, to_grid: bool = True):
+        """Remap geographic (east, north) atmosphere vector field to the ocean grid via 3D Cartesian
+        tangent-vector projection (singularity-free across the North Pole), and rotate into the
+        Murray tripolar (+i, +j) frame when ``to_grid`` is True on a tripolar grid."""
+        if not self._vec_ready:
+            raise ValueError("to_ocean_vector requires Exchange(..., grid=grid, atm_lat_deg=..., atm_lon_deg=...)")
+        xp = self.xp
+        u = xp.where(self.d["owned"], xp.asarray(u_east, dtype=xp.float64).ravel(), 0.0)
+        v = xp.where(self.d["owned"], xp.asarray(v_north, dtype=xp.float64).ravel(), 0.0)
+        ea, na = self.d["atm_east"], self.d["atm_north"]
+        vx = self.to_ocean(u * ea[:, 0] + v * na[:, 0], spread=False)
+        vy = self.to_ocean(u * ea[:, 1] + v * na[:, 1], spread=False)
+        vz = self.to_ocean(u * ea[:, 2] + v * na[:, 2], spread=False)
+        eo, no = self.d["ocn_east"], self.d["ocn_north"]
+        u_geo = vx * eo[..., 0] + vy * eo[..., 1] + vz * eo[..., 2]
+        v_geo = vx * no[..., 0] + vy * no[..., 1] + vz * no[..., 2]
+        if to_grid and self.tripolar:
+            from .tripolar import rotate_geo_to_grid
+
+            return rotate_geo_to_grid(u_geo, v_geo, self.d["cos_rot"], self.d["sin_rot"])
+        return u_geo, v_geo
+
+    def to_atmosphere_vector(self, u_ocean, v_ocean, *, from_grid: bool = True):
+        """Remap ocean vector field (tripolar (+i, +j) when ``from_grid`` on a tripolar grid, else
+        geographic) to atmosphere geographic (east, north) on owned sea cells (0 elsewhere)."""
+        if not self._vec_ready:
+            raise ValueError("to_atmosphere_vector requires Exchange(..., grid=grid, atm_lat_deg=..., atm_lon_deg=...)")
+        xp = self.xp
+        uo = xp.asarray(u_ocean, dtype=xp.float64)
+        vo = xp.asarray(v_ocean, dtype=xp.float64)
+        if from_grid and self.tripolar:
+            from .tripolar import rotate_grid_to_geo
+
+            u_geo, v_geo = rotate_grid_to_geo(uo, vo, self.d["cos_rot"], self.d["sin_rot"])
+        else:
+            u_geo, v_geo = uo, vo
+        eo, no = self.d["ocn_east"], self.d["ocn_north"]
+        vx = self.to_atmosphere(u_geo * eo[..., 0] + v_geo * no[..., 0])
+        vy = self.to_atmosphere(u_geo * eo[..., 1] + v_geo * no[..., 1])
+        vz = self.to_atmosphere(u_geo * eo[..., 2] + v_geo * no[..., 2])
+        ea, na = self.d["atm_east"], self.d["atm_north"]
+        u_atm = vx * ea[:, 0] + vy * ea[:, 1] + vz * ea[:, 2]
+        v_atm = vx * na[:, 0] + vy * na[:, 1] + vz * na[:, 2]
+        return xp.where(self.d["owned"], u_atm, 0.0), xp.where(self.d["owned"], v_atm, 0.0)
+
+    def route_runoff(self, runoff_atm):
+        """Conservatively route non-owned (land) runoff onto each cell's nearest owned coastal sea cell
+        in deterministic fixed-order float64 CSR arithmetic (sum_owned A_a * out == sum_land A_a * runoff)."""
+        xp = self.xp
+        if not self._runoff_ready:
+            return xp.zeros(self.n_atm, dtype=xp.float64)
+        src = xp.where(~self.d["owned"], xp.maximum(xp.asarray(runoff_atm, dtype=xp.float64).ravel(), 0.0), 0.0)
+        return self._mv("runoff", src, self.n_atm)
+
 
 # -- the ocean ----------------------------------------------------------------------------------
-def coupled_params(grid, dt_s: float):
+def coupled_params(grid, dt_s: float, *, sea_ice: str = "none"):
     """The dynamic ocean's parameters in a coupled run: the GFSv17 class on a tripolar grid (its
     900 s step), the stage-1 class on the 1 degree grid at the same step; restoring, sponge and the
     SSS piston off; the grid's barotropic substeps for the step."""
     from .model import OceanParams
 
+    if sea_ice not in ("none", "mevp", "mevp_5cat"):
+        raise ValueError(f"coupled ocean sea_ice must be 'none' or 'mevp'; got {sea_ice!r}")
+    ocean_sea_ice = "mevp_5cat" if sea_ice in ("mevp", "mevp_5cat") else "none"
+    if ocean_sea_ice != "none" and not getattr(grid, "tripolar", False):
+        raise ValueError("coupled sea_ice='mevp' requires a tripolar ocean grid")
     if getattr(grid, "tripolar", False):
-        from .driver import GFSV17_PARAMS
+        from .driver import gfsv17_settings
 
-        p = replace(OceanParams(), **GFSV17_PARAMS)
+        p = replace(OceanParams(), **gfsv17_settings(grid))
         if abs(float(dt_s) - float(p.dt)) > 1.0e-9:
             raise ValueError(f"the coupled tripolar ocean steps at its GFSv17-class {p.dt:g} s and couples every "
                              f"step; a coupling of {dt_s:g} s is refused (a one-hour step blew up the bipolar cap)")
     else:
         p = replace(OceanParams(), dt=float(dt_s))
-    p = replace(p, sss_piston_m_per_day=None, sst_restoring_days=None, sponge=False, sea_ice="none")
+    p = replace(p, sss_piston_m_per_day=None, sst_restoring_days=None, sponge=False, sea_ice=ocean_sea_ice)
     return replace(p, substeps=grid.barotropic_substeps(p.dt))
 
 
 class OceanStepper:
-    """The dynamic ocean in a coupled run, on the card it is built on."""
+    """The dynamic ocean (and optional 5-category mEVP sea ice) in a coupled run, on the card it is built on."""
 
-    def __init__(self, grid_path, init_path, *, dt_s: float = 900.0, xp=np, device: int | None = None):
+    _ICE_PREFIX = "ice__"
+    _FRAZIL_KEY = "ice__carried_frazil_j_m2"
+
+    def __init__(self, grid_path, init_path, *, dt_s: float = 900.0, xp=np, device: int | None = None,
+                 sea_ice: str = "none"):
         from .grid import OceanGrid
         from .init import OceanInit
         from .model import OceanModel
 
         self.xp = xp
         self.device = device
+        self.sea_ice_mode = "mevp" if str(sea_ice) in ("mevp", "mevp_5cat") else str(sea_ice)
         self.grid = OceanGrid.load(grid_path)
         self.init = OceanInit(init_path)
         if self.init.provenance.get("grid_sha256") not in (None, self.grid.sha256):
             raise ValueError(f"the ocean initial file {init_path} was built on another ocean grid "
                              f"({self.init.provenance.get('grid_sha256')}, not {self.grid.sha256})")
-        self.params = coupled_params(self.grid, dt_s)
+        self.params = coupled_params(self.grid, dt_s, sea_ice=self.sea_ice_mode)
         with self._on():
             self.model = OceanModel(self.grid, self.params, xp, targets=None)
+        self.ice_model = getattr(self.model, "sea_ice_model", None)
+        if self.sea_ice_mode == "mevp" and self.ice_model is None:
+            raise RuntimeError(
+                "coupled sea_ice='mevp' requested, but OceanModel.sea_ice_model was not initialized"
+            )
         self.state = None
+        self.ice_state = None
+        self.carried_frazil = None
+        self.last_ice_heat_to_ocean_j = 0.0
         self.steps = 0
         self.seconds = 0.0
 
@@ -512,7 +639,8 @@ class OceanStepper:
             return contextlib.nullcontext()
         return self.xp.cuda.Device(int(self.device))
 
-    def start(self, theta_delta_top=None, mixed_layer=True):
+    def start(self, theta_delta_top=None, mixed_layer=True, *,
+              ice_conc=None, ice_thickness=None, ice_snow_m=None):
         """The initial state from the init file; ``theta_delta_top`` (ny, nx, C) is added over each
         column's mixed layer (the atmosphere's analysis SST matched on its open sea)."""
         a = self.init.arrays
@@ -525,21 +653,125 @@ class OceanStepper:
             theta = np.where(within, theta + delta[None], theta)
         with self._on():
             self.state = self.model.new_state(theta, a["salt"], a["u"], a["v"], a["eta"])
+            if self.ice_model is not None:
+                from .sea_ice_mevp import CAT_BOUNDS_M, NCAT
+
+                g = self.grid
+                wet = np.asarray(g.wet, dtype=bool)
+                a_host = np.zeros((NCAT, g.ny, g.nx), dtype=np.float64)
+                v_host = np.zeros_like(a_host)
+                vs_host = np.zeros_like(a_host)
+                if ice_conc is not None:
+                    conc = np.where(wet, np.clip(np.asarray(ice_conc, dtype=np.float64), 0.0, 1.0), 0.0)
+                    if ice_thickness is not None:
+                        h_np = np.where(conc > 0.01, np.maximum(np.asarray(ice_thickness, dtype=np.float64), 0.30), 0.0)
+                    else:
+                        nh = np.asarray(g.lat_t2) > 0.0
+                        h_np = np.where(conc > 0.01, np.where(nh, 1.5, 1.0), 0.0)
+                    sn_np = (np.where(conc > 0.01, np.clip(np.asarray(ice_snow_m, dtype=np.float64), 0.0, 1.0), 0.0)
+                             if ice_snow_m is not None else np.zeros_like(conc))
+                    for n in range(NCAT):
+                        lo, hi = CAT_BOUNDS_M[n], CAT_BOUNDS_M[n + 1]
+                        in_cat = (conc > 0.01) & (h_np >= lo) & (h_np < hi)
+                        a_host[n] = np.where(in_cat, conc, 0.0)
+                        v_host[n] = a_host[n] * np.where(in_cat, h_np, 0.0)
+                        vs_host[n] = a_host[n] * np.where(in_cat, sn_np, 0.0)
+                self.ice_state = self.ice_model.new_state(
+                    a_cat=a_host, v_cat=v_host, vs_cat=vs_host, t_ice_c=-5.0, t_snow_c=-8.0
+                )
+                self.carried_frazil = self.xp.zeros((g.ny, g.nx), dtype=self.xp.float64)
         return self.state
 
     def top_c(self):
         return self.state["theta"][0]
 
+    def surface_currents_grid(self):
+        """Top-level ocean velocity averaged to T-points in grid (+i, +j) coordinates (m s-1)."""
+        with self._on():
+            u0 = self.state["u"][0].astype(self.xp.float64)
+            v0 = self.state["v"][0].astype(self.xp.float64)
+            u_t = 0.5 * (u0 + self.model.wx(u0))
+            v_t = 0.5 * (v0 + self.model.sj(v0))
+            wet = self.model.g["wet"]
+            return self.xp.where(wet, u_t, 0.0), self.xp.where(wet, v_t, 0.0)
+
+    def sea_ice_fields(self) -> dict | None:
+        """Current mEVP sea-ice concentration, mean thickness (m), surface temp (K), and snow (kg m-2)."""
+        if self.ice_model is None or self.ice_state is None:
+            return None
+        xp = self.xp
+        with self._on():
+            st = self.ice_state
+            wet = self.model.g["wet"]
+            a_cat = st["a_cat"]
+            a_sum = xp.clip(a_cat.sum(axis=0), 0.0, 1.0)
+            v_sum = st["v_cat"].sum(axis=0)
+            vs_sum = st["vs_cat"].sum(axis=0)
+            has = wet & (a_sum > 1.0e-6)
+            denom = xp.where(has, a_sum, 1.0)
+            h_mean = xp.where(has, v_sum / denom, 0.0)
+            tsf_c = xp.where(has, (a_cat * st["t_sf"]).sum(axis=0) / denom, -1.8)
+            snow_weasd = xp.where(has, vs_sum * 330.0 / denom, 0.0)
+            return {
+                "ice_conc": xp.where(wet, a_sum, 0.0),
+                "ice_thickness_m": h_mean,
+                "ice_tsfc_k": tsf_c + 273.15,
+                "snow_weasd_kg_m2": snow_weasd,
+            }
+
     def step(self, fc: dict) -> dict:
         t0 = time.perf_counter()
+        self.last_ice_heat_to_ocean_j = 0.0
         with self._on():
-            if getattr(self.grid, "tripolar", False):
+            fc = dict(fc)
+            pre_rotated = bool(fc.pop("_stress_rotated", False))
+            if getattr(self.grid, "tripolar", False) and not pre_rotated:
                 from .tripolar import rotate_geo_to_grid
 
                 g = self.model.g
-                fc = dict(fc)
                 fc["taux"], fc["tauy"] = rotate_geo_to_grid(fc["taux"], fc["tauy"], g["cos_rot"], g["sin_rot"])
+                if "taux_ice" in fc and "tauy_ice" in fc:
+                    fc["taux_ice"], fc["tauy_ice"] = rotate_geo_to_grid(
+                        fc["taux_ice"], fc["tauy_ice"], g["cos_rot"], g["sin_rot"]
+                    )
+            if self.ice_model is not None and self.ice_state is not None:
+                xp = self.xp
+                dt = float(self.params.dt)
+                taux_i = fc.pop("taux_ice", fc["taux"])
+                tauy_i = fc.pop("tauy_ice", fc["tauy"])
+                ice_fc = {
+                    "taux_air": taux_i,
+                    "tauy_air": tauy_i,
+                    "u_ocn": self.state["u"][0].astype(xp.float64),
+                    "v_ocn": self.state["v"][0].astype(xp.float64),
+                    "eta": self.state["eta"],
+                    "t_ocn_c": self.state["theta"][0],
+                    "s_ocn": self.state["salt"][0],
+                }
+                for k in ("f_sw_down", "f_lw_down", "t_air_c", "q_sens_lat_up", "snowfall_kg_m2_s"):
+                    if k in fc:
+                        ice_fc[k] = fc.pop(k)
+                if self.carried_frazil is not None:
+                    ice_fc["frazil_j_m2"] = self.carried_frazil
+                self.ice_state, idg = self.ice_model.step(self.ice_state, ice_fc)
+                a_i = idg["ice_fraction"]
+                fc["ice"] = a_i
+                fc["ice_u"], fc["ice_v"] = self.ice_state["u_ice"], self.ice_state["v_ice"]
+                q_ice_ocn = idg["q_ocn_delta_j_m2"]
+                fc["q_ns"] = fc["q_ns"] + q_ice_ocn / dt
+                fc["ice_growth_m"] = idg["ice_vol_change_m"]
+                wet = self.model.g["wet"]
+                area2 = self.model.g["area"] * wet
+                self.last_ice_heat_to_ocean_j = float((xp.where(wet, q_ice_ocn, 0.0) * area2).sum())
+            else:
+                for k in ("taux_ice", "tauy_ice", "f_sw_down", "f_lw_down", "t_air_c",
+                          "q_sens_lat_up", "snowfall_kg_m2_s"):
+                    fc.pop(k, None)
             self.state, diag = self.model.step(self.state, fc, consume=True)
+            if self.ice_model is not None:
+                frazil = diag.get("frazil_j_m2")
+                self.carried_frazil = (self.xp.zeros((self.grid.ny, self.grid.nx), dtype=self.xp.float64)
+                                       if frazil is None else frazil)
         self.steps += 1
         self.seconds += time.perf_counter() - t0
         return diag
@@ -562,7 +794,13 @@ class OceanStepper:
     def flat_state(self) -> dict:
         from .model import STATE_DTYPES
 
-        return {k: self.state[k] for k in STATE_DTYPES}
+        out = {k: self.state[k] for k in STATE_DTYPES}
+        if self.ice_model is not None and self.ice_state is not None:
+            for k, v in self.ice_state.items():
+                out[self._ICE_PREFIX + k] = v
+            if self.carried_frazil is not None:
+                out[self._FRAZIL_KEY] = self.carried_frazil
+        return out
 
     def restore(self, arrays: dict) -> None:
         from .model import STATE_DTYPES
@@ -572,6 +810,18 @@ class OceanStepper:
             raise ValueError(f"the coupled ocean restart has no {', '.join(missing)}")
         with self._on():
             self.state = {k: self.xp.asarray(np.asarray(arrays[k]), dtype=STATE_DTYPES[k]) for k in STATE_DTYPES}
+            if self.ice_model is not None:
+                ice_keys = [k for k in arrays if k.startswith(self._ICE_PREFIX) and k != self._FRAZIL_KEY]
+                if not ice_keys:
+                    raise ValueError("the coupled ocean restart has no sea-ice state arrays")
+                self.ice_state = {
+                    k[len(self._ICE_PREFIX):]: self.xp.asarray(np.asarray(arrays[k]))
+                    for k in ice_keys
+                }
+                if self._FRAZIL_KEY in arrays:
+                    self.carried_frazil = self.xp.asarray(np.asarray(arrays[self._FRAZIL_KEY]), dtype=self.xp.float64)
+                else:
+                    self.carried_frazil = self.xp.zeros((self.grid.ny, self.grid.nx), dtype=self.xp.float64)
 
     def identity(self) -> dict:
         return {"ocean": "arwen_global.ocean_dyn", "grid_sha256": self.grid.sha256,
@@ -592,23 +842,35 @@ def _mixed_layer_depth(theta, salt, grid, drho=0.03):
 
 
 def coupling_books(ex: Exchange, *, heat_atm_j_m2, water_atm_kg_m2, fc: dict, window_s: float,
-                   ocean_books_before=None, ocean_books_after=None, own_area: bool = False) -> dict:
+                   ocean_books_before=None, ocean_books_after=None, own_area: bool = False,
+                   heat_gross_j_m2=None, water_gross_kg_m2=None, ice_heat_to_ocean_j: float = 0.0) -> dict:
     """The window's books: heat (J) and water (kg) the owned atmosphere cells handed over
     (sum S_a x the window's integral; with ``own_area``, sum A_a x it: what the atmosphere itself
     lost, which the ocean takes in full when heat and water were remapped with ``spread``) against
-    what the ocean took (sum A_o x forcing x window), and their relative difference (rounding:
-    asserted below :data:`BOOKS_REL_TOL`)."""
+    what the ocean took (sum A_o x forcing x window), and their relative differences on both the
+    net scale (legacy) and the strictly non-zero gross-flux scale (``heat_gross_rel``,
+    ``water_gross_rel``: cannot cross zero diurnally, still catches any conservation leak)."""
+    xp = ex.xp
     h_atm = ex.integral_atm(heat_atm_j_m2, own_area=own_area)
     w_atm = ex.integral_atm(water_atm_kg_m2, own_area=own_area)
-    xp = ex.xp
+    h_gross = ex.integral_atm(xp.abs(heat_atm_j_m2) if heat_gross_j_m2 is None else xp.abs(heat_gross_j_m2),
+                              own_area=own_area)
+    w_gross = ex.integral_atm(xp.abs(water_atm_kg_m2) if water_gross_kg_m2 is None else xp.abs(water_gross_kg_m2),
+                              own_area=own_area)
     h_ocn = ex.integral_ocean((xp.asarray(fc["q_ns"]) + xp.asarray(fc["q_sw"])) * window_s)
     w_ocn = ex.integral_ocean(xp.asarray(fc["fw"]) * window_s)
+    h_scale = max(h_gross, abs(h_atm), abs(h_ocn), 1.0e-300)
+    w_scale = max(w_gross, abs(w_atm), abs(w_ocn), 1.0e-300)
     out = {
         "atm_area": "own" if own_area else "exchange",
         "heat_atm_j": h_atm, "heat_ocean_j": h_ocn,
+        "heat_gross_j": h_gross,
         "heat_rel": abs(h_atm - h_ocn) / max(abs(h_atm), abs(h_ocn), 1.0e-300),
+        "heat_gross_rel": abs(h_atm - h_ocn) / h_scale,
         "water_atm_kg": w_atm, "water_ocean_kg": w_ocn,
+        "water_gross_kg": w_gross,
         "water_rel": abs(w_atm - w_ocn) / max(abs(w_atm), abs(w_ocn), 1.0e-300),
+        "water_gross_rel": abs(w_atm - w_ocn) / w_scale,
     }
     if ocean_books_before is not None and ocean_books_after is not None:
         from .model import BOOKS
@@ -620,12 +882,14 @@ def coupling_books(ex: Exchange, *, heat_atm_j_m2, water_atm_kg_m2, fc: dict, wi
         out["ocean_frazil_j"] = float(b1[ii("frazil_j")] - b0[ii("frazil_j")])
         out["ocean_restoring_heat_j"] = float(b1[ii("restoring_heat_j")] - b0[ii("restoring_heat_j")])
         out["ocean_sponge_heat_j"] = float(b1[ii("sponge_heat_j")] - b0[ii("sponge_heat_j")])
+        out["ocean_ice_heat_j"] = float(ice_heat_to_ocean_j)
         surface = out["ocean_heat_sources_j"] - out["ocean_frazil_j"] - out["ocean_restoring_heat_j"] \
-            - out["ocean_sponge_heat_j"]
+            - out["ocean_sponge_heat_j"] - out["ocean_ice_heat_j"]
         out["ocean_surface_heat_j"] = surface
         out["ocean_surface_vs_atm_rel"] = abs(surface - h_atm) / max(abs(surface), abs(h_atm), 1.0e-300)
+        out["ocean_surface_vs_atm_gross_rel"] = abs(surface - h_atm) / max(h_gross, abs(surface), abs(h_atm), 1.0e-300)
     return out
 
 
 __all__ = ["ATMOSPHERES", "BOOKS_REL_TOL", "DEFAULT_SUBCELLS", "Exchange", "ExchangeWeights", "OceanStepper",
-           "build_weights", "coupled_params", "coupling_books", "ocean_cell_corners", "subcells", "unit_xyz"]
+           "build_weights", "coupled_params", "coupling_books", "geo_tangent_basis", "ocean_cell_corners", "subcells", "unit_xyz"]
