@@ -36,7 +36,7 @@ name = "gpuwm-global"
 # f6f1adaa3bda7a347c142544d4007cf14847db47, dated 2026-09-12, for 0.1.1;
 # every change since was made in this repository.  SOURCE.md says what that
 # means and how a re-cut is done.
-version = "0.5.2"
+version = "0.5.3"
 description = "ArWen Global: a GPU-native hydrostatic global spectral weather model with ensemble data assimilation"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -182,6 +182,14 @@ license-files = ["LICENSE", "NOTICE", "licenses/*"]
 # T255 GDAS day's checkpoints are identical on 3.0.9 and 3.0.12, fast and
 # strict.  tools/pin_engine_seam.py re-pinned all 49 at 3.0.12.
 #
+# PINNED AT EVERY ENGINE IT WAS PROVEN ON (2026-12-15), as 0.5.3; the range is
+# unchanged.  10 of the 49 files moved between 3.0.12 and 3.0.15 (config,
+# core/state, core/preflight, core/health_ledger, core/microphysics, core/refl,
+# core/dudhia, core/rrtmg_legacy, core/mpas_column_batch, core/diagnostics: the
+# engine's own schemes and pricing, which this package does not run), so 0.5.2's
+# doctor exited 1 on the engine pip installs.  The manifest now holds the pins of
+# each engine the same day gives the same checkpoints on.
+#
 # THE FLOOR IS 2.8.0, AND IT NAMES A BREAKAGE.  The carried radiation reads
 # its trace-gas and ozone table through `gpuwm.core.rrtmgp
 # .load_trace_climatology` and the RFMIP oracle fetches through
@@ -306,6 +314,8 @@ arwen_global = [
     "*.cuh",
     "*.json",
     "configs/**/*",
+    # The benchmark recipe's configs (arwen_global/bench, `gpuwm-global bench`).
+    "bench/*.toml",
     # The carried engine kernels.  They are the physics, not an optional
     # extra: the carried loader binds its own directory with no fallback to
     # the engine's, so a wheel that ships core/*.py and not core/kernels/*.cu

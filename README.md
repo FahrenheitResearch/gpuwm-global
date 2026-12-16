@@ -19,7 +19,7 @@ Every number on this page was measured; each one carries the card and the date.
 
 **This is an experimental research model.** Its configuration surface can move
 between releases and its output is not a supported product. The claims it does
-not make are listed in [docs/ARWEN_GLOBAL_FULL.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/ARWEN_GLOBAL_FULL.md).
+not make are listed in [docs/ARWEN_GLOBAL_FULL.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/ARWEN_GLOBAL_FULL.md).
 
 ---
 
@@ -37,10 +37,10 @@ card figures on this page came off. Either line also resolves the engine
 `gpuwm>=3.0.8,<3.1`, its data companion `gpuwm-data` beside it, numpy
 and netCDF4, which this package declares, and scipy, which it imports
 and which arrives with the engine (gpuwm declares it; this package does
-not). Against `gpuwm 3.0.12`, `tools/measure_boundary.py` (in the source
+not). Against `gpuwm 3.0.15` and `gpuwm 3.0.16`, `tools/measure_boundary.py` (in the source
 tree: the repository and the sdist carry `tools/` and `tests/`, the wheel
 does not) reads 274 symbols across 85 modules with no gap (Linux,
-2026-12-07). One of them, `gpuwm.ad.torch.registry`, only the optional
+2026-12-15 and 2026-12-16). One of them, `gpuwm.ad.torch.registry`, only the optional
 PyTorch front reaches, and gpuwm 3.0.9 is the first release to carry it; a
 host without PyTorch reports it unchecked rather than clean, and checks the
 other 273. Without either extra the package installs and
@@ -53,7 +53,7 @@ were taken on 2026-09-06 and 2026-09-07 in the engine checkout this model was
 developed and graded in, whose own version string reads 2.6.4. That physics is what `arwen_global.core` carries, which is why
 an install on the 2.8 engine integrates the same bytes those runs did, apart
 from the engine fixes this package has taken since (listed under PULL in
-[docs/CARRIED-PHYSICS-DIVERGENCE.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/CARRIED-PHYSICS-DIVERGENCE.md)).
+[docs/CARRIED-PHYSICS-DIVERGENCE.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/CARRIED-PHYSICS-DIVERGENCE.md)).
 
 The Rust binaries the model calls at run time arrive as release assets,
 verified against the size and SHA-256 pins inside the wheel before they are
@@ -76,7 +76,7 @@ install whose bundle predates them builds them from the source
 variable, as `doctor` says.
 
 `doctor` exits 1 when a command this page or
-[docs/CLI-REFERENCE.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/CLI-REFERENCE.md) documents cannot run, and every
+[docs/CLI-REFERENCE.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/CLI-REFERENCE.md) documents cannot run, and every
 line that says no names the command it stops and the remedy. Two engine
 symbols are absent from every engine through 3.0.8:
 `preflight.measured_free_vram_bytes` and `surface_bias.interpolate_to_tape`.
@@ -130,7 +130,7 @@ version ceiling is the refusal. Where the carried physics differs from the
 engine's own copy of the same file, and whether a future engine change to
 that code should be taken, refused or offered back, is one row per
 difference in
-[docs/CARRIED-PHYSICS-DIVERGENCE.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/CARRIED-PHYSICS-DIVERGENCE.md), held
+[docs/CARRIED-PHYSICS-DIVERGENCE.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/CARRIED-PHYSICS-DIVERGENCE.md), held
 to the installed engine by `tests/test_engine_divergence.py`, which is
 baselined on 2.8.5 and skips its two comparisons, naming both versions, on
 any other.
@@ -142,7 +142,7 @@ any other.
 One route, from an empty machine to drawn maps of a 24 hour T255 forecast
 from the public GDAS 2026-09-01 00Z analysis. The same route, with the
 reason for each step, is
-[docs/ARWEN_GLOBAL_QUICKSTART.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/ARWEN_GLOBAL_QUICKSTART.md).
+[docs/ARWEN_GLOBAL_QUICKSTART.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/ARWEN_GLOBAL_QUICKSTART.md).
 
 ```bash
 gpuwm-global fetch-analysis --cycle 2026-09-01T00 --out cases/baseline-2026090100
@@ -205,7 +205,7 @@ each account builds its own, and it needs about 18 GB of host memory at
 T255. The T255 and T383 forecast days also run the kim-gwdo
 orographic drag (from 0.2.3), whose smaller cache, built from the archive's
 `orogwd_10m`, this command builds too
-([docs/ARWEN_GLOBAL.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/ARWEN_GLOBAL.md),
+([docs/ARWEN_GLOBAL.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/ARWEN_GLOBAL.md),
 "Orographic gravity-wave drag").
 
 **3. Run the day.** Nothing about memory is set: the door prices the card,
@@ -383,7 +383,7 @@ to 158 Pa while o-minus-a held at 76 to 82 Pa (measured 2026-09-06).
 Its 24 h forecast improves 2 m temperature and dewpoint relative to the GDAS
 cold start of the same time but loses on sea-level pressure, 10 m wind,
 500 hPa height at 12 h, and every sounding temperature and wind row. The
-[DA evidence](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/ARWEN_GLOBAL_DA.md#the-first-real-arm-and-what-ships)
+[DA evidence](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/ARWEN_GLOBAL_DA.md#the-first-real-arm-and-what-ships)
 separates the two analysis times and the forecast scores. The system remains
 **selectable, not default**; these case results do not establish general skill.
 
@@ -430,11 +430,12 @@ drag, the dated surface series).
 
 | Truncation | Gaussian grid | Equator spacing | Card | A forecast day | Device peak | Measured |
 |---|---|---|---|---|---|---|
-| T63 | 96 x 192 | 208.5 km | 32 GB sm_120 card, alone | **1.8 min** (108.0 s; 0.363 s a step), `arwen_global_gdas_t63_native_sl_si_24h` (experimental, [not a forecast](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/arwen-global-coarse-grids.md)) with no flag | 2.50 GiB live, 3,508 MiB on the card | 2026-11-12 |
+| T63 | 96 x 192 | 208.5 km | 32 GB sm_120 card, alone | **1.8 min** (108.0 s; 0.363 s a step), `arwen_global_gdas_t63_native_sl_si_24h` (experimental, [not a forecast](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/arwen-global-coarse-grids.md)) with no flag | 2.50 GiB live, 3,508 MiB on the card | 2026-11-12 |
 | T127 | 192 x 384 | 104.2 km | RTX 5090, 32 GB, alone | **2.9 min** (171.8 s; 0.514 s a step), `arwen_global_gdas_t127_native_sl_si_24h` (experimental, not a forecast) with no flag | 3.32 GiB live, 5,180 MiB on the card | 2026-11-12 |
 | T255 | 384 x 768 | 52.1 km | RTX 5070 Ti, bare from the door | 245.8 and 246.0 s | 8.70 GiB | 2026-09-07 |
 | T255 | 384 x 768 | 52.1 km | RTX 5070 Ti, 16 GB, alone | **4.04 min** (242.4 s; 0.747 s a step), the shipped day with no flag, from the GDAS 2026-09-01 00Z analysis; 0.1.6 on the same card the same day 4.83 min (0.914 s a step), byte-identical | 6.70 GiB live, 9,028 MiB on the card (0.1.6: 8.63 GiB, 11,582 MiB) | 2026-11-12 |
 | T255 | 384 x 768 | 52.1 km | RTX 5070 Ti, 16 GB, the card alone, the host running other work | 0.4.0, the shipped day through `run`: 0.824 and 0.595 s a step in two runs; public 0.3.0 alternating with them on the same card, 0.901 and 0.721 s; the same numbers | 5.63 GiB live | 2026-11-23 |
+| T255 | 384 x 768 | 52.1 km | 16 GB sm_120 card, the card alone, the host running other work | 0.5.3, with its four default fast parts, the T255 L40 day from the GFS analysis of 2024-05-21 00Z through `run` on gpuwm 3.0.15: a median step of 440.6 to 446.5 ms over the first six hours, three runs interleaved with published 0.5.2 at 476.6 to 482.6 ms | 5.63 GiB live, as 0.5.2 | 2026-12-15 |
 | T255 L80 | 384 x 768 | 52.1 km | 16 GB sm_120 card, alone | **6.50 min** (390.2 s; 1.313 s a step), `arwen_global_gdas_t255_l80_satmedmf_scinocca_24h` (opt-in) through `go` with no flag, from the GDAS 2026-09-01 00Z analysis: one band, nothing parked, the pool held from 12.49 GiB and raised to 13.96 | 12.49 GiB live; a second day from an installed wheel 15,466 MiB on the card | 2026-11-23 |
 | T255 L80 | 384 x 768 | 52.1 km | 16 GB sm_120 card, alone | **5.94 min** (356.5 s; 1.193 s a step), `arwen_global_gdas_t255_l80_ysu_scinocca_24h` (opt-in, the YSU twin) through `go` with no flag, the same analysis and plan | 9.54 GiB live | 2026-11-23 |
 | T383 | 576 x 1152 | 34.7 km | RTX 5070 Ti, 16 GB, alone | **11.8 min** (2.46 s a step; 12.4 min with the cold start), one band, nothing parked on the host | 12.10 GiB live, 15,624 MiB on the card | 2026-11-07 |
@@ -561,8 +562,8 @@ take 22 to 23 GB of disk, against 12.3 GB for the default day.
 
 ## The doors
 
-One console script, 66 commands. `gpuwm-global <command> --help` prints every
-option; [docs/CLI-REFERENCE.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/CLI-REFERENCE.md) is the same surface on
+One console script, 70 commands. `gpuwm-global <command> --help` prints every
+option; [docs/CLI-REFERENCE.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/CLI-REFERENCE.md) is the same surface on
 one page, generated from the parser.
 
 | Command | What it does |
@@ -572,14 +573,15 @@ one page, generated from the parser.
 | `statics` | build and cache the surface static fields for a truncation |
 | `surface-series` | build a dated SST, sea-ice and greenness series on a config's grid, from GDAS analyses or one GFS cycle's own forecast, for `run --surface-series` |
 | `climatology fetch`, `climatology build` | stage the public monthly SST and sea-ice climatology (NOAA OISST v2.1, 1991-2020; optionally the WOA18 mixed-layer depth), each file verified by size and SHA-256, and build it onto a config's grid as one byte-reproducible file |
-| `ocean build-grid`, `ocean build-init`, `ocean init-from-state`, `ocean run` | the experimental dynamic ocean (`[ocean] mode = "dynamic"`, off by default): build its grid from ETOPO 2022 and its start from NOAA GODAS and WOA23, and spin it up ocean-only under the GODAS fluxes ([docs/ARWEN_GLOBAL_DYNAMIC_OCEAN.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/ARWEN_GLOBAL_DYNAMIC_OCEAN.md)) |
-| `run --coupled-ocean CASE_DIR` | experimental, off by default: the run's atmosphere coupled to the gpuwm-ocean ocean and sea ice (`pip install "gpuwm-global[ocean]"`; the case from `gpuwm-ocean init`; `[ocean] mode = "coupled_ocean"` in the TOML) ([docs/ARWEN_GLOBAL_COUPLED_OCEAN.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/ARWEN_GLOBAL_COUPLED_OCEAN.md)) |
+| `ocean build-grid`, `ocean build-init`, `ocean init-from-state`, `ocean run` | the experimental dynamic ocean (`[ocean] mode = "dynamic"`, off by default): build its grid from ETOPO 2022 and its start from NOAA GODAS and WOA23, and spin it up ocean-only under the GODAS fluxes ([docs/ARWEN_GLOBAL_DYNAMIC_OCEAN.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/ARWEN_GLOBAL_DYNAMIC_OCEAN.md)) |
+| `run --coupled-ocean CASE_DIR` | experimental, off by default: the run's atmosphere coupled to the gpuwm-ocean ocean and sea ice (`pip install "gpuwm-global[ocean]"`; the case from `gpuwm-ocean init`; `[ocean] mode = "coupled_ocean"` in the TOML) ([docs/ARWEN_GLOBAL_COUPLED_OCEAN.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/ARWEN_GLOBAL_COUPLED_OCEAN.md)) |
+| `bench list`, `bench show`, `bench config`, `bench report` | the benchmark recipe: the cases (T127, T255 and T511 L40; the 1 and 0.25 degree tripolar ocean; T255 coupled to the 1 degree ocean), their fetch, prepare and run lines plain and under `ARWEN_GLOBAL_TURBO=1`, and a run's figures printed from its own receipt ([docs/ARWEN_GLOBAL_BENCHMARKS.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/ARWEN_GLOBAL_BENCHMARKS.md)) |
 | `export` | render-ready global lat-lon `wrfout` tapes from checkpoints (`export-wrfout` is an accepted alias of the same door) |
 | `render` | draw the products from a finished run through the Rust renderer |
 | `configs` | list the experiments that ship inside the package |
 | `world list`, `world new`, `world describe`, `world twin`, `world perturb`, `world diff` | other worlds: the shipped presets, a world config written from an Earth one, what a world changes before any card time, and a twin with its own noise floor (the control, a control perturbed at rounding level, and world-minus-Earth tapes that show a difference only where it beats the two controls' and print the uniform pressure offset they remove) |
 | `doctor`, `fetch-doors` | what is installed, staged and missing; and stage what is missing |
-| `fetch-analysis` | fetch the one whole-globe GDAS object a cold start needs, or with `--source era5` one ERA5 hour from 1940 on ([ERA5 start](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/ARWEN_GLOBAL_ERA5.md)), and print the run it feeds |
+| `fetch-analysis` | fetch the one whole-globe GDAS object a cold start needs, or with `--source era5` one ERA5 hour from 1940 on ([ERA5 start](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/ARWEN_GLOBAL_ERA5.md)), and print the run it feeds |
 | `score` | score a finished run against ASOS stations and radiosondes through `rw_asos` and `rw_igra2`, with the GFS and IFS analyses as secondary references, one row per lead, at any truncation |
 | `assimilate` | assimilate point observations into one checkpoint |
 | `cycle` | forecast and assimilate in one process, an analysis every interval |
@@ -587,7 +589,7 @@ one page, generated from the parser.
 | `obs fetch`, `obs subscribe`, `obs hours`, `obs summary`, `obs streams`, `obs anchors` | the observation tables: fetch them, subscribe to the live feed, see which hours are covered, what each stream carries and where it is anchored |
 | `microwave` | the ATMS leg: fetch, decode, thin and score microwave radiances |
 | `abi-score`, `abi-reference`, `abi-fast-model` | the GOES ABI infrared operator, its CRTM reference leg and its trained fast model |
-| `adjoint-test`, `sensitivity` | experimental: the adjoint of the full-physics step on one physics suite: its four checks on a config; `sensitivity` (the gradient of one surface response with respect to the start state) runs one-step windows, longer windows refused by name in 0.5.0 ([docs/adjoint.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/adjoint.md)) |
+| `adjoint-test`, `sensitivity` | experimental: the adjoint of the full-physics step on one physics suite: its four checks on a config; `sensitivity` (the gradient of one surface response with respect to the start state) runs one-step windows, longer windows refused by name in 0.5.0 ([docs/adjoint.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/adjoint.md)) |
 | `export-mapped-parent` | regional parent frames from checkpoints: model-level NetCDF on a regular lat-lon grid with the mapping and composition documents `gpuwm prep --source mapped` reads, so the forecast is the initial and lateral boundary data of a regional run |
 | `export-parent`, `make-regional-target`, `translate-regional-frame`, `make-parent-series` (and their `inspect-` twins) | the one-way bridge that hands a limited-area model its lateral boundaries |
 | `pins`, `physics-manifest`, `transform-check` | the arithmetic identity, the admitted physics adapters, the transform controls |
@@ -645,7 +647,7 @@ reattaches to a run of this model with the reader it already has.
 `python -P -m arwen_global.tui_worker --job-dir DIR -- <args>` is the same
 durable handshake as `gpuwm.tui_worker` for a detached job.
 
-[docs/ARWEN_GLOBAL_CLIENT.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/ARWEN_GLOBAL_CLIENT.md) is the whole
+[docs/ARWEN_GLOBAL_CLIENT.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/ARWEN_GLOBAL_CLIENT.md) is the whole
 contract, including what the engine offers that this package does not and why.
 
 ---
@@ -656,13 +658,13 @@ These came out of the installed package on an RTX 5070 Ti: a 24 hour forecast
 from the public GDAS 2026-09-01 00Z analysis at T255, valid 2026-09-02 00Z,
 exported to `wrfout` tapes and drawn by the Rust renderer. Eight products at
 nine forecast hours, 72 pictures; four of them here, the rest with their
-captions in [docs/demo/CAPTIONS.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/demo/CAPTIONS.md).
+captions in [docs/demo/CAPTIONS.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/demo/CAPTIONS.md).
 
 | | |
 |---|---|
-| ![Precipitable water at 24 hours](https://raw.githubusercontent.com/FahrenheitResearch/gpuwm-global/v0.5.2/docs/demo/pwat-f024.png) | ![500 hPa height and wind at 24 hours](https://raw.githubusercontent.com/FahrenheitResearch/gpuwm-global/v0.5.2/docs/demo/z500-f024.png) |
+| ![Precipitable water at 24 hours](https://raw.githubusercontent.com/FahrenheitResearch/gpuwm-global/v0.5.3/docs/demo/pwat-f024.png) | ![500 hPa height and wind at 24 hours](https://raw.githubusercontent.com/FahrenheitResearch/gpuwm-global/v0.5.3/docs/demo/z500-f024.png) |
 | **Precipitable water.** The intertropical convergence zone, the monsoon over the Bay of Bengal and the South China Sea, mid-latitude moisture plumes, and the dry subtropical highs and Antarctic. | **500 hPa height and wind.** The austral winter jet runs unbroken around the Southern Ocean at over 70 m/s; the northern jet is weaker and split, with closed lows over Siberia and the North Pacific and 594 dam ridges over both ocean basins. |
-| ![Mean sea level pressure and 10 m wind at 24 hours](https://raw.githubusercontent.com/FahrenheitResearch/gpuwm-global/v0.5.2/docs/demo/mslp-f024.png) | ![2 m temperature at 24 hours](https://raw.githubusercontent.com/FahrenheitResearch/gpuwm-global/v0.5.2/docs/demo/t2m-f024.png) |
+| ![Mean sea level pressure and 10 m wind at 24 hours](https://raw.githubusercontent.com/FahrenheitResearch/gpuwm-global/v0.5.3/docs/demo/mslp-f024.png) | ![2 m temperature at 24 hours](https://raw.githubusercontent.com/FahrenheitResearch/gpuwm-global/v0.5.3/docs/demo/t2m-f024.png) |
 | **Mean sea level pressure and 10 m wind.** The Southern Ocean storm belt carries lows at 949.9 and 961.5 hPa; tropical cyclones sit in the west Pacific and the Indian Ocean. | **2 m temperature.** Late northern summer over the continents, the Sahara and Arabia at their hottest, the Antarctic plateau at its coldest, and the Andes and Himalaya drawn by their own orography. |
 
 These four pictures were drawn by package 0.1.0 (measured 2026-09-07, its
@@ -674,7 +676,7 @@ And the analysis cycle draws the same way. This is the state the three-cycle
 quickstart above handed back, 2 m temperature valid 2026-09-01 03Z, exported
 and drawn by `gpuwm-global` in one command:
 
-![2 m temperature at the third analysis](https://raw.githubusercontent.com/FahrenheitResearch/gpuwm-global/v0.5.2/docs/demo/analysis-t2m-f003.png)
+![2 m temperature at the third analysis](https://raw.githubusercontent.com/FahrenheitResearch/gpuwm-global/v0.5.3/docs/demo/analysis-t2m-f003.png)
 
 The mean sea level pressure picture that same run rendered at its own step 0 is
 byte-identical to the forecast demo's, `md5 b772960e…`, from a different run
@@ -702,7 +704,7 @@ illustration or not supported yet, and named on its receipt, checkpoints and
 tapes. The sea is held for the whole run, so every result says: *This is the
 weather of the first N days after Earth was changed, over a sea surface that
 does not respond. It is not this world's climate.*
-[docs/ARWEN_GLOBAL_WORLDS.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/ARWEN_GLOBAL_WORLDS.md) is the whole
+[docs/ARWEN_GLOBAL_WORLDS.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/ARWEN_GLOBAL_WORLDS.md) is the whole
 surface, its limits, what was measured, and the credits for the published
 maps and profiles it uses.
 
@@ -752,36 +754,37 @@ maps and profiles it uses.
 
 | Page | What it is |
 |---|---|
-| [ARWEN_GLOBAL_QUICKSTART.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/ARWEN_GLOBAL_QUICKSTART.md) | the route above, with the reasoning behind each flag |
-| [ARWEN_GLOBAL.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/ARWEN_GLOBAL.md) | what ships, the resolution rungs, and where the envelope ends |
-| [ARWEN_GLOBAL_FULL.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/ARWEN_GLOBAL_FULL.md) | the model: dynamics, hybrid coordinate, physics, receipts, and the non-claims |
-| [ARWEN_GLOBAL_DA.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/ARWEN_GLOBAL_DA.md) | the assimilation door, its gates and its grade |
-| [ARWEN_GLOBAL_LEVEL5.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/ARWEN_GLOBAL_LEVEL5.md) | the native CUDA physics suite and its device-admission battery |
-| [ARWEN_GLOBAL_REGIONAL_PARENT.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/ARWEN_GLOBAL_REGIONAL_PARENT.md) | the global forecast as initial and lateral boundary data of a regional run: the command, the file contract, what is and is not carried |
-| [ARWEN_GLOBAL_FORCING.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/ARWEN_GLOBAL_FORCING.md) | experimental: the forcing operator, a run pulled toward a stored record of large scales, and the pull read as model error |
-| [LEVEL3_GLOBAL_SPECTRAL_DYCORE.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/LEVEL3_GLOBAL_SPECTRAL_DYCORE.md) | the spectral dynamical core |
-| [arwen-global-effective-resolution.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/arwen-global-effective-resolution.md) | what the model resolves, as against what its grid spacing says |
-| [arwen-global-coarse-grids.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/arwen-global-coarse-grids.md) | the T63 and T127 days (experimental): what they cost on a card and what they are for |
-| [arwen-global-tempo-edmf.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/arwen-global-tempo-edmf.md) | experimental: the `tempo_edmf` physics suite, off by default: what it contains, the switch, what it needs from the engine, and its known limits |
-| [arwen-global-l127.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/arwen-global-l127.md) | experimental: NOAA's GFS 127-level grid, off by default: the three days, what they measured at the lid, what they cost on a card, and what refuses at 127 levels |
-| [arwen-global-scm-cases.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/arwen-global-scm-cases.md) | the physics suite on seven published single-column cases, scored against their LES ranges (experimental) |
-| [arwen-global-twin-scan.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/arwen-global-twin-scan.md) | exact-twin starts and the energy-norm reading of their differences (experimental) |
-| [arwen-global-ensemble-da.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/arwen-global-ensemble-da.md) | the ensemble filter, its localisation and its inflation |
-| [arwen-global-members.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/arwen-global-members.md) | experimental: forecast members from one analysis, their replay recipes and exact twins |
-| [arwen-global-transplant.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/arwen-global-transplant.md) | experimental: one physics scheme's output carried between twins, and how much of their difference it carried |
-| [arwen-global-composition-replay.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/arwen-global-composition-replay.md) | experimental: extra transported fields (tags, plumes, ozone) carried over a finished run's checkpoints |
-| [arwen-global-radiation-between.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/arwen-global-radiation-between.md) | experimental: the shortwave between two radiation calls following the sun |
-| [arwen-global-observations.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/arwen-global-observations.md) | the observation streams, their decoders and their error models |
-| [arwen-global-abi-operator.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/arwen-global-abi-operator.md) | the GOES ABI clear-sky infrared operator |
-| [adjoint.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/adjoint.md) | experimental: the adjoint of the full-physics step, its doors, what is differentiated, held and refused, what it costs, and the scope of each check |
-| [arwen-global-microwave-operator.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/arwen-global-microwave-operator.md) | the ATMS clear-sky over-ocean operator |
-| [arwen-global-airliner-heights.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/arwen-global-airliner-heights.md) | experimental: the ADS-B altitude pair as an upper-air height observation, and one day measured |
-| [ARWEN_GLOBAL_WORLDS.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/ARWEN_GLOBAL_WORLDS.md) | other worlds: the `[world]` table, the presets, the checks before any card time, the twins and their noise floor, what is refused, and the credits |
-| [ARWEN_GLOBAL_CLIENT.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/ARWEN_GLOBAL_CLIENT.md) | driving this model from a program: the versioned documents, the plan envelope, the durable run files, and what is not offered |
-| [CLI-REFERENCE.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/docs/CLI-REFERENCE.md) | every command and every option, generated from the parser |
+| [ARWEN_GLOBAL_QUICKSTART.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/ARWEN_GLOBAL_QUICKSTART.md) | the route above, with the reasoning behind each flag |
+| [ARWEN_GLOBAL.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/ARWEN_GLOBAL.md) | what ships, the resolution rungs, and where the envelope ends |
+| [ARWEN_GLOBAL_FULL.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/ARWEN_GLOBAL_FULL.md) | the model: dynamics, hybrid coordinate, physics, receipts, and the non-claims |
+| [ARWEN_GLOBAL_DA.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/ARWEN_GLOBAL_DA.md) | the assimilation door, its gates and its grade |
+| [ARWEN_GLOBAL_LEVEL5.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/ARWEN_GLOBAL_LEVEL5.md) | the native CUDA physics suite and its device-admission battery |
+| [ARWEN_GLOBAL_REGIONAL_PARENT.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/ARWEN_GLOBAL_REGIONAL_PARENT.md) | the global forecast as initial and lateral boundary data of a regional run: the command, the file contract, what is and is not carried |
+| [ARWEN_GLOBAL_FORCING.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/ARWEN_GLOBAL_FORCING.md) | experimental: the forcing operator, a run pulled toward a stored record of large scales, and the pull read as model error |
+| [LEVEL3_GLOBAL_SPECTRAL_DYCORE.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/LEVEL3_GLOBAL_SPECTRAL_DYCORE.md) | the spectral dynamical core |
+| [arwen-global-effective-resolution.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/arwen-global-effective-resolution.md) | what the model resolves, as against what its grid spacing says |
+| [arwen-global-coarse-grids.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/arwen-global-coarse-grids.md) | the T63 and T127 days (experimental): what they cost on a card and what they are for |
+| [arwen-global-tempo-edmf.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/arwen-global-tempo-edmf.md) | experimental: the `tempo_edmf` physics suite, off by default: what it contains, the switch, what it needs from the engine, and its known limits |
+| [arwen-global-l127.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/arwen-global-l127.md) | experimental: NOAA's GFS 127-level grid, off by default: the three days, what they measured at the lid, what they cost on a card, and what refuses at 127 levels |
+| [arwen-global-scm-cases.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/arwen-global-scm-cases.md) | the physics suite on seven published single-column cases, scored against their LES ranges (experimental) |
+| [arwen-global-twin-scan.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/arwen-global-twin-scan.md) | exact-twin starts and the energy-norm reading of their differences (experimental) |
+| [arwen-global-ensemble-da.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/arwen-global-ensemble-da.md) | the ensemble filter, its localisation and its inflation |
+| [arwen-global-members.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/arwen-global-members.md) | experimental: forecast members from one analysis, their replay recipes and exact twins |
+| [arwen-global-transplant.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/arwen-global-transplant.md) | experimental: one physics scheme's output carried between twins, and how much of their difference it carried |
+| [arwen-global-composition-replay.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/arwen-global-composition-replay.md) | experimental: extra transported fields (tags, plumes, ozone) carried over a finished run's checkpoints |
+| [arwen-global-radiation-between.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/arwen-global-radiation-between.md) | experimental: the shortwave between two radiation calls following the sun |
+| [arwen-global-observations.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/arwen-global-observations.md) | the observation streams, their decoders and their error models |
+| [arwen-global-abi-operator.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/arwen-global-abi-operator.md) | the GOES ABI clear-sky infrared operator |
+| [adjoint.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/adjoint.md) | experimental: the adjoint of the full-physics step, its doors, what is differentiated, held and refused, what it costs, and the scope of each check |
+| [arwen-global-microwave-operator.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/arwen-global-microwave-operator.md) | the ATMS clear-sky over-ocean operator |
+| [arwen-global-airliner-heights.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/arwen-global-airliner-heights.md) | experimental: the ADS-B altitude pair as an upper-air height observation, and one day measured |
+| [ARWEN_GLOBAL_WORLDS.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/ARWEN_GLOBAL_WORLDS.md) | other worlds: the `[world]` table, the presets, the checks before any card time, the twins and their noise floor, what is refused, and the credits |
+| [ARWEN_GLOBAL_CLIENT.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/ARWEN_GLOBAL_CLIENT.md) | driving this model from a program: the versioned documents, the plan envelope, the durable run files, and what is not offered |
+| [ARWEN_GLOBAL_BENCHMARKS.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/ARWEN_GLOBAL_BENCHMARKS.md) | the benchmark recipe: each case's fetch, prepare, run and report, plain and under the fast profile |
+| [CLI-REFERENCE.md](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/docs/CLI-REFERENCE.md) | every command and every option, generated from the parser |
 
 ---
 
 ## Licence
 
-Apache-2.0. See [LICENSE](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/LICENSE) and [NOTICE](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.2/NOTICE).
+Apache-2.0. See [LICENSE](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/LICENSE) and [NOTICE](https://github.com/FahrenheitResearch/gpuwm-global/blob/v0.5.3/NOTICE).

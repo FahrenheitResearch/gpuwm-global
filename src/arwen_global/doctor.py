@@ -316,7 +316,7 @@ def _engine_seam_section(report: Report) -> None:
     engine the pins were taken at.
     """
 
-    from .engine_seam import check_seam, load_manifest
+    from .engine_seam import check_seam, load_manifest, proven_engines
 
     rows = report.section("engine seam")
     try:
@@ -328,8 +328,9 @@ def _engine_seam_section(report: Report) -> None:
                                 "engine underneath the carried physics is "
                                 "the one this package was measured against",)))
         return
-    pinned_against = manifest.get("engine", {}).get("version", "an "
-                                                    "unrecorded version")
+    # The proven engine the installed one was compared with, and all of them.
+    pinned_against = seam[0].pinned_engine if seam else manifest["engine"]["version"]
+    proven_on = ", ".join(proven_engines(manifest))
     unproven = [row for row in seam if row.verdict != "proven"]
     for row in unproven:
         rows.append(Row(
@@ -359,7 +360,8 @@ def _engine_seam_section(report: Report) -> None:
     rows.append(Row(
         "seam", f"{proven}/{len(seam)} files proven",
         verdict="note" if unproven else "ok",
-        detail=(f"pinned against gpuwm {pinned_against}",
+        detail=(f"pinned against gpuwm {pinned_against}; proven on "
+                f"{proven_on}",
                 "the scope is the DIRECT engine imports of the carried "
                 "physics, plus the assimilation's filter, the local-GPU "
                 "switch and two files those reach; it is not the import "

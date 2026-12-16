@@ -6,7 +6,7 @@ the tool after changing an option and commit what it writes.
 
 `gpuwm-global <command> --help` prints the same text at the terminal.
 
-**66 commands.**
+**70 commands.**
 
 - `gpuwm-global pins`
 - `gpuwm-global physics-manifest`
@@ -33,6 +33,10 @@ the tool after changing an option and commit what it writes.
 - `gpuwm-global ocean build-init`
 - `gpuwm-global ocean init-from-state`
 - `gpuwm-global ocean run`
+- `gpuwm-global bench list`
+- `gpuwm-global bench show`
+- `gpuwm-global bench config`
+- `gpuwm-global bench report`
 - `gpuwm-global assimilate`
 - `gpuwm-global cycle`
 - `gpuwm-global da init`
@@ -340,6 +344,32 @@ The ocean-only run forced by GODAS pentad fluxes. RESUMES BY DEFAULT: a run into
 | `--sea-ice` `{none,mevp_5cat}` | mevp_5cat: the opt-in 5-category mEVP sea ice of the GFSv17-class configuration (experimental; ocean-only, refused in a coupled run) | `none` |
 | `--ice-start` `ICE_START` | OISST v2.1 daily file |  |
 | `--maps` | draw maps with gpuwm's renderer |  |
+
+## `gpuwm-global bench`
+
+### `gpuwm-global bench list`
+
+### `gpuwm-global bench show`
+
+| option | what it does | default |
+|---|---|---|
+| `case` (positional) | _(the parser declares no help text for this option)_ |  |
+| `--mode` `{plain,profile}` | plain, or profile (ARWEN_GLOBAL_TURBO=1, the package's one fast switch) | `plain` |
+| `--out` `OUT` | the run's folder (default out/CASE-MODE) |  |
+
+### `gpuwm-global bench config`
+
+| option | what it does | default |
+|---|---|---|
+| `name` (positional) | the config's name (bench list shows them) |  |
+| `--out` `OUT` | _(the parser declares no help text for this option)_ | `.` |
+
+### `gpuwm-global bench report`
+
+| option | what it does | default |
+|---|---|---|
+| `run_dir` (positional) | _(the parser declares no help text for this option)_ |  |
+| `--json` | the figures as JSON |  |
 
 ## `gpuwm-global assimilate`
 

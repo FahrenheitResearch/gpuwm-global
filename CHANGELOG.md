@@ -1,5 +1,99 @@
 # Changelog
 
+## 0.5.3
+
+Needs `gpuwm>=3.0.8,<3.1` and `gpuwm-data>=3.0.8,<3.1` (the PyTorch front
+needs gpuwm 3.0.9); the engine seam is pinned at gpuwm 3.0.12, 3.0.14, 3.0.15
+and 3.0.16 (Fixed). The companion bundle carries ten Rust doors (v0.1.3),
+unchanged.
+
+### Changed
+
+- Four fast parts of the atmosphere step are the default in fast numerics:
+  `PHYSICS` (the carried physics kernels in native binary32, not compiled
+  with `--use_fast_math`), `POSITIVITY`, `SPONGE` and `LIPSCHITZ`
+  (`docs/ARWEN_GLOBAL.md`, "Fast parts").  `ARWEN_GLOBAL_TURBO=0` is the one
+  switch back: with it a run is 0.5.2's default run, byte for byte (every
+  array of every checkpoint of the T255 L40 day below to 12 h, against
+  published 0.5.2, a 16 GB sm_120 card).  `ARWEN_GLOBAL_TURBO_<PART>=0`
+  takes one part's earlier path.  Strict numerics and the adjoint doors take
+  the earlier path without being asked.  The T255 L40 day from the GFS
+  analysis of 2024-05-21 00Z, 48 h, against published 0.5.2 on the same
+  16 GB sm_120 card and gpuwm 3.0.15, mean over the eight leads 6-48 h:
+  against ASOS stations (996 to 2,664 a lead), 2 m temperature RMSE
+  2.4168 K against 2.4152 K, 2 m dewpoint 3.3147 against 3.3141 K, 10 m
+  wind 2.1647 against 2.1727 m/s, sea-level pressure 2.1638 against
+  2.1753 hPa; against the GFS analyses every 6 h, 500 hPa height 8.181
+  against 8.180 m, 250 hPa wind 5.166 against 5.171 m/s (global), tropical
+  850 hPa temperature 1.106 against 1.106 K and tropical 700 hPa humidity
+  12.04 against 12.01 %.  Each difference is of the size that rounding
+  changes of the same precision make on that day, in either direction (the
+  measurements in `docs/ARWEN_GLOBAL.md`, "Fast parts"); the maps of 2 m
+  temperature, sea-level pressure, precipitation and 500 hPa height at 24
+  and 48 h, the Maritime Continent's included, are the same pictures.
+  The step over the first six hours, three pairs interleaved with 0.5.2 on
+  the same card: a median of 440.6 to 446.5 ms against 476.6 to 482.6 ms
+  (7.5 % less), 37.1 to 40.8 s against 41.1 to 43.0 s over steps 3 to 72
+  (the host ran other work at the time).  Live card memory is unchanged at
+  5.63 GiB.  A first run on a machine compiles the binary32 physics once:
+  that run's first step took 146 s against 80 s for 0.5.2's first run; the
+  runs after it took 5 s.
+- A run's receipt records under `step_wall` the median step, the warm steps
+  (every step after the first three) with their mean and median, and the
+  longest step; its software stack records `source_commit` (None for an
+  installed wheel).  A timed ocean run (`ocean run --preset gfsv17`) writes
+  `ocean-receipt.json` at its end.  No forecast value changes.
+
+### New (experimental, opt-in)
+
+- `gpuwm-global bench`: the benchmark recipe
+  (`docs/ARWEN_GLOBAL_BENCHMARKS.md`).  `bench list` names the cases (T127,
+  T255 and T511 L40 from the GDAS 2024-05-21 00Z analysis; the 1 and 0.25
+  degree tripolar ocean with its sea ice for 30 days; T255 coupled to the 1
+  degree ocean), `bench show CASE [--mode profile]` prints a case's fetch,
+  prepare, run and report lines, `bench config NAME --out DIR` writes an
+  atmosphere case's config, and `bench report RUN_DIR [--json]` prints a
+  run's figures from its own receipt.
+- `ARWEN_GLOBAL_TURBO=1` at T511: the run door prices the shortfall a
+  completed T511 day with every fast part measured above the card model
+  (1.24 GiB at that day's 5,000-column radiation chunk) on top of its
+  figure, so the profile is admitted on a card that holds the measured
+  29.02 GiB and refused, by its plan, on one that does not.  It was refused
+  on every card.
+
+### Fixed
+
+- `gpuwm-global doctor` on gpuwm 3.0.15, the engine `pip` installs today,
+  exited 1 naming 10 of the 49 engine-seam files as moved (`gpuwm/config.py`,
+  `core/state.py`, `core/preflight.py`, `core/health_ledger.py`,
+  `core/microphysics.py`, `core/refl.py`, `core/dudhia.py`,
+  `core/rrtmg_legacy.py`, `core/mpas_column_batch.py`,
+  `core/diagnostics.py`); on 3.0.16 it would have named 14.  The seam now
+  holds the pins of every engine release this one is proven on, 3.0.12,
+  3.0.14, 3.0.15 and 3.0.16, and compares the installed engine with the one
+  it matches, whole: on 3.0.12 and 3.0.14 the T255 L40 day below gives the
+  checkpoints of 3.0.15, every array at 0 and 6 h (a 16 GB sm_120 card), on
+  3.0.16 too (a 32 GB card of compute capability 12.0), and `doctor`
+  reports 49 of 49 files proven on each.
+- The benchmark recipe's downloads retry a busy server (`curl --retry 4`;
+  ETOPO's answered 503 to a first fetch), and the two ETOPO files resume
+  until their SHA-256 is the pinned one: the server sends them without a
+  length and stopped part way twice on 2026-12-15 (203 and 457 of 478 MB),
+  with curl ending as if the file were whole.
+
+### Known issues
+
+- On gpuwm 3.0.8 to 3.0.11, which the package still admits,
+  `gpuwm-global doctor` exits 1 naming the engine-seam files that moved
+  before 3.0.12; the run is not refused (as in 0.5.2).
+- As in 0.5.2: `ARWEN_OCEAN_MIXED_PREC=1` at the quarter degree has been run
+  for 30 days only on a 96 GB sm_120 card; sea ice of near-zero
+  concentration carries an unphysical mean thickness in a coupled run; the
+  1 degree tripolar ocean-only run with the 5-category sea ice draws thin
+  streaks of lower concentration across the Pacific side of the Arctic pack
+  from day 15; the adjoint's G3 check fails for some directions of the
+  shipped T42 case (CHANGELOG 0.5.2 gives the figures).
+
 ## 0.5.2
 
 Needs `gpuwm>=3.0.8,<3.1` and `gpuwm-data>=3.0.8,<3.1` (the PyTorch front

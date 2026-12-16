@@ -7,8 +7,10 @@ from arwen_global import turbo
 
 
 def _clean(monkeypatch):
-    for variable in (turbo.UMBRELLA, *(v for v, _ in turbo.PARTS.values())):
-        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.delenv(turbo.UMBRELLA, raising=False)
+    for variable, _what in turbo.PARTS.values():
+        monkeypatch.setenv(variable, "0")
+    monkeypatch.setattr(turbo, "_EARLIER_PATH", False)
 
 
 def test_the_turbo_physics_build_has_its_own_options_and_cache(monkeypatch):
@@ -33,3 +35,14 @@ def test_the_turbo_physics_build_has_its_own_options_and_cache(monkeypatch):
     monkeypatch.setenv("ARWEN_GLOBAL_TURBO_PHYSICS", "1")
     kernels.load_module("sfclay")
     assert calls == [("default", "sfclay"), ("turbo", "sfclay")]
+    # Since 0.5.3 the binary32 build is the default: with nothing set the
+    # run takes it, strict numerics and the adjoint doors take the earlier one.
+    monkeypatch.delenv("ARWEN_GLOBAL_TURBO_PHYSICS")
+    calls.clear()
+    kernels.load_module("sfclay")
+    monkeypatch.setattr(numerics, "mode", lambda: "strict")
+    kernels.load_module("sfclay")
+    monkeypatch.setattr(numerics, "mode", lambda: "fast")
+    turbo.select_earlier_path()
+    kernels.load_module("sfclay")
+    assert calls == [("turbo", "sfclay"), ("default", "sfclay"), ("default", "sfclay")]

@@ -3,7 +3,8 @@
 """The clean forward process of the adjoint checks.
 
 Run as ``python -I -m arwen_global.ad._fd_worker SPEC.json``.  It builds the engine from the same
-config, advances the same spin-up, and evaluates the engine's own ``model.step`` for:
+config, advances the same spin-up, and evaluates the engine's own ``model.step`` (the earlier path of the
+default fast parts, as the adjoint door that started it) for:
 
 - the forecast hashes after the window, as a window (history cleared) and as the forecast continued
   from the spin-up with its history (the G1 references),
@@ -53,6 +54,11 @@ def _refused(exc: BaseException) -> bool:
 
 def main(spec_path: str) -> int:
     spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
+    # The adjoint door that started this process took the earlier path of the default fast parts
+    # (turbo.select_earlier_path, in its own process; a part asked for by name was refused there), so
+    # the reference forward and the finite differences here are of that same earlier step.
+    from ..turbo import select_earlier_path
+    select_earlier_path()
     from . import _state as S
 
     cfg, model, st0 = S.build(spec["config"], int(spec["spinup"]), keep_history=True)

@@ -29,7 +29,7 @@ import pytest
 pytest.importorskip("gpuwm", reason="the engine the seam is measured against")
 
 from arwen_global.engine_seam import (  # noqa: E402
-    SEAM_SCHEMA, check_seam, engine_root, load_manifest, manifest_path,
+    SEAM_SCHEMA, check_seam, engine_root, load_manifest, manifest_path, pins_at, proven_engines,
 )
 
 REPO = Path(__file__).resolve().parent.parent
@@ -85,7 +85,7 @@ def _installed_engine_version() -> str | None:
 
 
 _INSTALLED = _installed_engine_version()
-_PINNED = load_manifest()["engine"]["version"]
+_PINNED = proven_engines(load_manifest())
 
 #: THE VERSION THIS TABLE CAN SPEAK ABOUT, and the rule is the one
 #: `tests/test_engine_divergence.py` already follows.  Every row is a SHA-256
@@ -100,8 +100,8 @@ _PINNED = load_manifest()["engine"]["version"]
 #:
 #: The refusal is elsewhere, on purpose: the dependency ceiling.
 needs_pinned_engine = pytest.mark.skipif(
-    _INSTALLED != _PINNED,
-    reason=(f"the seam rows were read off gpuwm {_PINNED} and the installed "
+    _INSTALLED not in _PINNED,
+    reason=(f"the seam rows were read off gpuwm {', '.join(_PINNED)} and the installed "
             f"engine is {_INSTALLED or 'absent'}; re-pin with "
             "`python tools/pin_engine_seam.py` to hold the table to this "
             "one, and read `gpuwm-global doctor` for the per-file rows"))
@@ -250,6 +250,48 @@ def test_a_moved_seam_file_is_a_gap_never_no_gaps_beside_it(monkeypatch):
     assert [row.label for row in gaps] == [real[0].path.rsplit("/", 1)[-1]]
     assert any(f'gpuwm=={pinned}' in line for line in gaps[0].detail), gaps[0]
     assert "No gaps." not in report.render()
+
+
+def _engine_tree(root, payload, version):
+    """A folder whose seam files have the digests of one proven engine: the files themselves are stand-ins, so the
+    digests are served through the module's reader."""
+    for path in pins_at(payload, version):
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text(f"{version} {path}", encoding="utf-8")
+    return root
+
+
+@pytest.mark.parametrize("which", [0, -1])
+def test_every_proven_engine_is_proven_whole(monkeypatch, tmp_path, which):
+    """THE BREAKAGE: 0.5.2 pinned gpuwm 3.0.12, `pip` installed 3.0.15, and the doctor of a fresh install exited 1
+    naming ten moved files, on an engine that gives the same checkpoints."""
+    import arwen_global.engine_seam as engine_seam
+
+    payload = load_manifest()
+    version = proven_engines(payload)[which]
+    root = _engine_tree(tmp_path, payload, version)
+    pins = pins_at(payload, version)
+    monkeypatch.setattr(engine_seam, "_sha256",
+                        lambda path: pins[path.relative_to(root).as_posix()]["sha256"])
+    rows = check_seam(root)
+    assert {row.verdict for row in rows} == {"proven"}
+    assert {row.pinned_engine for row in rows} == {version}
+
+
+def test_a_file_of_another_proven_engine_is_moved(monkeypatch, tmp_path):
+    """The comparison is with one engine, whole: one proven engine's file in another's tree is not proven."""
+    import arwen_global.engine_seam as engine_seam
+
+    payload = load_manifest()
+    newest, *others = proven_engines(payload)
+    other, path = next((v, p) for v in others for p in payload["proven_engines"][v])
+    root = _engine_tree(tmp_path, payload, newest)
+    pins = {**pins_at(payload, newest), path: pins_at(payload, other)[path]}
+    monkeypatch.setattr(engine_seam, "_sha256",
+                        lambda p: pins[p.relative_to(root).as_posix()]["sha256"])
+    moved = [row.path for row in check_seam(root) if row.verdict != "proven"]
+    same_elsewhere = any(all(pins[p]["sha256"] == pins_at(payload, v)[p]["sha256"] for p in pins) for v in others)
+    assert moved == ([] if same_elsewhere else [path])
 
 
 @needs_pinned_engine

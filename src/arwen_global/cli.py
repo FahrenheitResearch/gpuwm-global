@@ -1745,6 +1745,9 @@ def build_parser() -> argparse.ArgumentParser:
     from .ocean_dyn import cli as _ocean_cli
 
     _ocean_cli.add_arguments(sub.add_parser("ocean", help=_ocean_cli.HELP))
+    from . import bench as _bench
+
+    _bench.add_arguments(sub.add_parser("bench", help=_bench.HELP))
     _add_assimilate_arguments(
         sub.add_parser("assimilate", help=_ASSIMILATE_HELP))
     _add_cycle_arguments(sub.add_parser("cycle", help=_CYCLE_HELP))
@@ -3483,6 +3486,10 @@ def main(argv: list[str] | None = None) -> int:
             from .ocean_dyn import cli as ocean_cli
 
             return ocean_cli.main(args)
+        if args.command == "bench":
+            from . import bench
+
+            return bench.main(args)
         if args.command == "run-plan":
             from .runplan import run_plan_main
 

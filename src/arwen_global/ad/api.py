@@ -118,13 +118,15 @@ class TurboRefusedForDerivatives(S.Unsupported):
 
 
 def _refuse_turbo(door: str) -> None:
-    """Refuse ``door`` when an experimental fast part is asked for: the parts change the forward step and the
-    derivatives are of the default one, so the gradient (and a gradient check of it) would not be the run's."""
-    from ..turbo import derivative_refusal
+    """Refuse ``door`` when a fast part is asked for: the parts change the forward step and the derivatives are
+    of the earlier one, so the gradient (and a gradient check of it) would not be the run's.  With none asked
+    for, the default parts take their earlier path in this process from here on (turbo.select_earlier_path)."""
+    from ..turbo import derivative_refusal, select_earlier_path
 
     reason = derivative_refusal(door)
     if reason is not None:
         raise TurboRefusedForDerivatives(reason)
+    select_earlier_path()
 
 
 def _needs_core():

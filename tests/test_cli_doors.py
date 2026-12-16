@@ -33,6 +33,8 @@ EXPECTED = {
     "translate-regional-frame", "world",
     # 0.5.0: the adjoint (docs/adjoint.md)
     "adjoint-test", "sensitivity",
+    # The benchmark recipe (arwen_global/bench, docs/ARWEN_GLOBAL_BENCHMARKS.md).
+    "bench",
 }
 
 

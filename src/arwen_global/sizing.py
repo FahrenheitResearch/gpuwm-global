@@ -1103,8 +1103,10 @@ def extrapolation_notes(cfg, nlev: int) -> tuple[str, ...]:
             "error over the measured shapes is "
             + ("not a number" if held_out is None
                else f"up to {100 * held_out:.0f}%"))
-        completed = measured_runs_at(cfg.truncation, nlev, cfg.precision,
-                                     grid_shape_of(cfg))
+        # The runs of this run's own kind: a default run is not bounded by
+        # a run that held the SPECTRAL part's dense tables, nor the reverse.
+        completed = measured_runs_for_step(cfg.truncation, nlev, cfg.precision,
+                                           grid_shape_of(cfg))
         if completed:
             worst = max(completed, key=lambda row: int(row["peak_used_bytes"]))
             notes.append(
@@ -3186,6 +3188,17 @@ def plan_run_memory(cfg, free_bytes: int | None, estimate=None,
             card += turbo_dense
         if pool:
             pool += turbo_dense
+        # Above the fitted domain, a completed run of this shape and kind
+        # that read above the model is priced at what it read
+        # (measured_shortfall_bytes), on top of every figure.
+        shortfall, _short_row = measured_shortfall_bytes(
+            int(estimate.truncation), int(estimate.nlev), str(estimate.precision),
+            grid_shape_of(estimate))
+        live += shortfall
+        if card:
+            card += shortfall
+        if pool:
+            pool += shortfall
         return live, card, spilled, (
                 str(ceiling["label"]) if capped else None), pool
 
@@ -3640,7 +3653,98 @@ MEASURED_RUNS = (
                "eight-band leg): 25.44 GiB live, 27.90 "
                "held, ten steps, passed",
     },
+    # THE T511 DAY, TWICE, measured on a 96 GB card of compute capability
+    # 12.0 outside this project's machines (2026-12-05, the 0.5.2 fold's
+    # tip 26e9c32): the 24 h T511 L40 semi-Lagrangian day from the GFS
+    # 2024-05-21 00Z analysis (dt 300, the radiation every 1,500 s at a
+    # 5,000-column chunk, orography filtered at 350, one band, nothing
+    # parked, the pool unheld).  The run door refused the shape before
+    # these rows (T511 is above the T383 the fit was measured at), so both
+    # runs were started through runner.run with no door.  The model reads
+    # 25.09 GiB for the default day, ABOVE its 20.04 GiB live peak, so the
+    # first row lifts the refusal for the default step.  The second row is
+    # the same day with every experimental fast part on: the SPECTRAL
+    # part's dense tables took the live peak to 29.02 GiB where the model
+    # with the part's priced tables reads 28.84 (``turbo_spectral`` marks
+    # it); the run door prices the shortfall of the model under this row on
+    # top of its figure for a T511 run asking for the part
+    # (measured_shortfall_bytes), so the card that holds the measured day
+    # decides.
+    {
+        "label": "T511, 40 levels, one band, 5,000-column chunk",
+        "truncation": 511, "nlat": 768, "nlon": 1536, "nlev": 40,
+        "precision": "float32", "radiation_column_chunk": 5_000,
+        "peak_used_bytes": 21_520_670_720,
+        "held_bytes": 26_074_475_008,
+        "turbo_spectral": False,
+        "measured_on": "2026-12-05",
+        "device": "a 96 GB card of compute capability 12.0",
+        "run": "the 24 h T511 L40 GFS 2024-05-21 00Z semi-Lagrangian day, "
+               "default step, one band, nothing parked, the pool unheld: "
+               "288 steps, status pass, 20.04 GiB live, 24.28 GiB held "
+               "(x1.2116); the run door had priced it at 25.09 GiB live",
+    },
+    {
+        "label": "T511, 40 levels, one band, 5,000-column chunk, every experimental fast part",
+        "truncation": 511, "nlat": 768, "nlon": 1536, "nlev": 40,
+        "precision": "float32", "radiation_column_chunk": 5_000,
+        "peak_used_bytes": 31_161_213_952,
+        "held_bytes": 32_418_875_904,
+        "turbo_spectral": True,
+        "measured_on": "2026-12-05",
+        "device": "a 96 GB card of compute capability 12.0",
+        "run": "the same day with ARWEN_GLOBAL_TURBO=1 (the SPECTRAL part's "
+               "dense tables among them): 288 steps, status pass, 29.02 GiB "
+               "live, 30.19 GiB held (x1.0404), where the model with the "
+               "part's priced tables reads 28.84 GiB",
+    },
+    {
+        # The same day started through this run door on a 32 GB card, the
+        # first T511 run the door admitted: it chose one band with the host
+        # tier (4.06 GiB parked) at 30.43 GiB of card against 30.90 free,
+        # and the run took 24,120 MiB.
+        "label": "T511, 40 levels, one band, host tier, 5,000-column chunk",
+        "truncation": 511, "nlat": 768, "nlon": 1536, "nlev": 40,
+        "precision": "float32", "radiation_column_chunk": 5_000,
+        "peak_used_bytes": 21_311_889_408,
+        "held_bytes": 24_459_788_800,
+        "turbo_spectral": False,
+        "measured_on": "2026-12-06",
+        "device": "a 32 GB card of compute capability 12.0",
+        "run": "the 24 h T511 L40 GFS 2024-05-21 00Z semi-Lagrangian day "
+               "through `gpuwm-global run`, the card otherwise empty: one "
+               "band, the physics, surface and tracer slices parked in "
+               "pinned host memory (4.06 GiB), the pool held to the door's "
+               "29.69 GiB and never lifted; 288 steps, status pass, 19.85 GiB "
+               "live, 24.46 GiB held (x1.1477), 24,120 MiB on the card "
+               "(nvidia-smi every 250 ms), a median step of 2.09 s with "
+               "0.61 s a step of exposed host-tier transfer",
+    },
 )
+
+
+def _row_turbo_spectral(row: dict) -> bool:
+    """Whether a measured run held the SPECTRAL part's dense tables; a row
+    that does not say was measured before the part existed."""
+
+    return bool(row.get("turbo_spectral", False))
+
+
+def _turbo_spectral_asked() -> bool:
+    from .turbo import requested
+
+    return requested("spectral")
+
+
+def _row_dense_bytes(row: dict, itemsize: int) -> int:
+    """The dense tables the SPECTRAL part prices for a row's shape (the run
+    door's figure, :func:`turbo_spectral_dense_bytes`), zero for a row
+    measured without the part."""
+
+    if not _row_turbo_spectral(row):
+        return 0
+    t1 = int(row["truncation"]) + 1
+    return TURBO_SPECTRAL_DENSE_LAYOUTS * t1 * t1 * int(row["nlat"]) * int(itemsize)
 
 
 def measured_runs_at(truncation: int, nlev: int, precision: str,
@@ -3653,6 +3757,62 @@ def measured_runs_at(truncation: int, nlev: int, precision: str,
         if same_grid(row, truncation, shape)
         and int(row["nlev"]) == int(nlev)
         and row["precision"] == precision)
+
+
+def measured_runs_for_step(truncation: int, nlev: int, precision: str,
+                           shape=None, *, turbo_spectral: bool | None = None
+                           ) -> tuple:
+    """The completed runs that weigh a run of this shape with or without
+    the SPECTRAL part (``turbo_spectral`` None: as this process asks).
+
+    The part holds dense tables no default row held, and a default run
+    holds none of a part row's, so each weighs only its own kind.  A
+    shape with no row of the part's kind is weighed by its default rows
+    (the part's tables then priced on top by the plan), as before the
+    part had rows of its own."""
+
+    rows = measured_runs_at(truncation, nlev, precision, shape)
+    if turbo_spectral is None:
+        turbo_spectral = _turbo_spectral_asked()
+    kind = tuple(row for row in rows if _row_turbo_spectral(row) == bool(turbo_spectral))
+    if kind or not turbo_spectral:
+        return kind
+    return tuple(row for row in rows if not _row_turbo_spectral(row))
+
+
+def measured_shortfall_bytes(truncation: int, nlev: int, precision: str,
+                             shape=None) -> tuple[int, dict | None]:
+    """How far the card model reads UNDER a completed run of this shape
+    and kind, above the fitted domain: ``(bytes, row)``, ``(0, None)``
+    where no such run reads above it or the shape is inside the fit.
+
+    THE BREAKAGE THIS PREVENTS: a model that reads under a run that
+    happened admits a run the card cannot hold.  The run door used to
+    refuse such a shape on every card (:func:`above_fitted_domain`); it
+    now prices the measured shortfall on top of its figure, so the plan
+    is at or above what the run held and the card decides.  MEASURED
+    2026-12-05: the T511 L40 day with every experimental fast part held
+    29.02 GiB live where the model with the SPECTRAL part's priced tables
+    read 28.84.  Each row is compared at its own radiation chunk, as the
+    refusal compared it.  For that row the model at the row's 5,000-column
+    chunk with the part's tables reads 1.24 GiB under the run."""
+
+    if int(truncation) <= fitted_truncation_ceiling():
+        return 0, None
+    itemsize = 4 if precision == "float32" else 8
+    worst: tuple[int, dict | None] = (0, None)
+    for row in measured_runs_for_step(truncation, nlev, precision, shape):
+        try:
+            figure = predict_device_peak_bytes(
+                int(row["truncation"]), int(row["nlat"]), int(row["nlon"]),
+                int(row["nlev"]), itemsize,
+                int(row["radiation_column_chunk"])) + _row_dense_bytes(row, itemsize)
+        except Exception:  # noqa: BLE001 - no figure is not a licence
+            figure = 0
+        short = int(row["peak_used_bytes"]) - int(figure)
+        if short > worst[0]:
+            worst = (short, row)
+    return worst
 
 
 #: Completed runs with their PLAN: the band count, the parked slices, the
@@ -4356,46 +4516,16 @@ def above_fitted_domain(cfg, nlev: int | None = None) -> str | None:
     if nlev is None:
         nlev = len(getattr(cfg, "b_half", ()) or ()) - 1
     # A shape a run has actually COMPLETED on a card is not a shape
-    # nothing has weighed.  The refusal lifts, but only while the model
-    # sits at or above what that run measured: a model reading under a
-    # run that happened is exactly the failure this refusal exists for,
-    # and then the sentence names the run instead of the extrapolation.
-    completed = measured_runs_at(truncation, nlev, cfg.precision, grid_shape_of(cfg))
+    # nothing has weighed: the refusal lifts.
+    # A run with the SPECTRAL part is weighed by the rows that held its
+    # dense tables, when its shape has one (measured_runs_for_step).
+    completed = measured_runs_for_step(truncation, nlev, cfg.precision, grid_shape_of(cfg))
     if completed:
-        # The comparison is made at the ROW's own radiation chunk, not at
-        # this config's: a smaller chunk is a smaller run, and asking
-        # whether the model reads under a completed run has to price the
-        # run that happened rather than the one being started.
-        itemsize = 4 if cfg.precision == "float32" else 8
-        under = []
-        for row in completed:
-            try:
-                figure = predict_device_peak_bytes(
-                    int(row["truncation"]), int(row["nlat"]), int(row["nlon"]),
-                    int(row["nlev"]), itemsize,
-                    int(row["radiation_column_chunk"]))
-            except Exception:  # noqa: BLE001 - no figure is not a licence
-                figure = 0
-            if figure < int(row["peak_used_bytes"]):
-                under.append((row, figure))
-        if not under:
-            return None
-        worst_row, predicted = max(
-            under, key=lambda pair: int(pair[0]["peak_used_bytes"]) - pair[1])
-        return (
-            f"T{truncation} is above the largest truncation this card "
-            f"model has been fitted at (T{ceiling}), and the one run that "
-            f"reached this shape reads ABOVE the model: "
-            f"{int(worst_row['peak_used_bytes']) / GIB:.2f} GiB measured "
-            f"({worst_row['label']}, {worst_row['device']}, "
-            f"{worst_row['measured_on']}) against "
-            f"{predicted / GIB:.2f} GiB predicted.  A model that reads "
-            f"under a run that happened is exactly what admits a run the "
-            f"card cannot hold.  Measure the shape at the probe of record "
-            f"({PROBE_RECIPE}) and add its receipt's "
-            f"device_memory.peak_used_bytes to "
-            f"sizing.DEVICE_PEAK_CALIBRATION."
-        )
+        # A shape a run has COMPLETED on a card is weighed: where the model
+        # reads under that run, the run door prices the measured shortfall
+        # on top of its figure (measured_shortfall_bytes), so the plan is at
+        # or above what the run held and the card decides, not the shape.
+        return None
     worst = worst_held_out_residual_fraction()
     return (
         f"T{truncation} is above the largest truncation this card model "
@@ -5292,7 +5422,8 @@ __all__ = [
     "POOL_FRAGMENTATION_MEASURES", "RunMemoryPlan",
     "above_fitted_domain", "pool_fragmentation_for", "worst_model_under_read",
     "SPILL_RELIEF", "SPILL_RELIEF_MEASURES", "spill_relief_factor",
-    "MEASURED_RUNS", "measured_runs_at", "COMPLETED_PLAN_PEAKS",
+    "MEASURED_RUNS", "measured_runs_at", "measured_runs_for_step", "measured_shortfall_bytes",
+    "COMPLETED_PLAN_PEAKS",
     "completed_plan_ceiling", "completed_plan_is_exact", "SPILL_CENSUS_FACTOR",
     "SPILL_CENSUS_MEASURES",
     "card_required_bytes", "fitted_truncation_ceiling",

@@ -1,12 +1,15 @@
-"""The experimental fast parts' switches: off unless asked, refused by name
-under strict numerics, recorded in the receipt only when on.
+"""The fast parts' switches: the four default parts on unless set to 0, the
+others off unless asked, a part asked for refused by name under strict
+numerics, the default parts on their earlier path under strict numerics and
+behind an adjoint door, and the receipt saying which ran.
 
-THE BREAKAGE THESE PREVENT.  A part that moves the forecast's words must
-never run in a default run (the default is word for word what it was) and
-must never run in the strict proof mode (whose whole claim is words), and a
-run that used one must say so where its numbers are read.  The parts' own
-effects are measured on the card (test_arwen_global_turbo_cuda.py) and on a
-T255 run (CHANGELOG 0.5.2).
+THE BREAKAGE THESE PREVENT.  An opt-in part must never run in a default run;
+a default part must never run in the strict proof mode (whose whole claim is
+the earlier words) or under an adjoint door (whose derivatives are of the
+earlier step); a part set to 0 must take the earlier path; and a run must say
+which parts it used where its numbers are read.  The parts' own effects are
+measured on the card (test_arwen_global_turbo_cuda.py) and on a T255 run
+(CHANGELOG 0.5.3).
 """
 from __future__ import annotations
 
@@ -19,6 +22,7 @@ from arwen_global import turbo
 def _clean_environment(monkeypatch):
     for variable in (turbo.UMBRELLA, *(v for v, _ in turbo.PARTS.values())):
         monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setattr(turbo, "_EARLIER_PATH", False)
 
 
 def _strict(monkeypatch, strict: bool):
@@ -27,11 +31,51 @@ def _strict(monkeypatch, strict: bool):
     monkeypatch.setattr(numerics, "mode", lambda: "strict" if strict else "fast")
 
 
-def test_nothing_is_on_by_default(monkeypatch):
+def test_the_four_default_parts_run_by_default_and_nothing_else(monkeypatch):
     _strict(monkeypatch, False)
+    assert turbo.DEFAULT_PARTS == ("physics", "positivity", "sponge", "lipschitz")
     assert turbo.requested_parts() == ()
-    assert not any(turbo.enabled(part) for part in turbo.PARTS)
+    assert tuple(p for p in turbo.PARTS if turbo.enabled(p)) == turbo.DEFAULT_PARTS
+    assert turbo.default_parts_in_effect() == turbo.DEFAULT_PARTS
+    assert turbo.earlier_path_parts() == ()
     turbo.refuse_under_strict()
+
+
+@pytest.mark.parametrize("part", ["physics", "positivity", "sponge", "lipschitz"])
+def test_a_default_part_set_to_0_takes_its_earlier_path(monkeypatch, part):
+    _strict(monkeypatch, False)
+    monkeypatch.setenv(turbo.PARTS[part][0], "0")
+    assert not turbo.enabled(part)
+    assert turbo.earlier_path_parts() == (part,)
+    others = tuple(p for p in turbo.DEFAULT_PARTS if p != part)
+    assert turbo.default_parts_in_effect() == others
+
+
+def test_the_umbrella_at_0_takes_every_earlier_path(monkeypatch):
+    _strict(monkeypatch, False)
+    monkeypatch.setenv("ARWEN_GLOBAL_TURBO", "0")
+    assert not any(turbo.enabled(part) for part in turbo.PARTS)
+    assert turbo.earlier_path_parts() == turbo.DEFAULT_PARTS
+    # A part asked for by its own variable still runs.
+    monkeypatch.setenv("ARWEN_GLOBAL_TURBO_PHYSICS", "1")
+    assert turbo.enabled("physics") and not turbo.enabled("positivity")
+
+
+def test_strict_numerics_takes_every_earlier_path_unasked(monkeypatch):
+    _strict(monkeypatch, True)
+    turbo.refuse_under_strict()
+    assert not any(turbo.enabled(part) for part in turbo.PARTS)
+    assert turbo.earlier_path_parts() == turbo.DEFAULT_PARTS
+
+
+def test_an_adjoint_door_takes_every_earlier_path_for_its_process(monkeypatch):
+    from arwen_global.ad import api
+
+    _strict(monkeypatch, False)
+    assert turbo.enabled("physics")
+    api._refuse_turbo("the adjoint")
+    assert not any(turbo.enabled(part) for part in turbo.PARTS)
+    assert turbo.earlier_path_parts() == turbo.DEFAULT_PARTS
 
 
 def test_the_umbrella_turns_on_every_part_and_a_part_turns_on_itself(monkeypatch):
@@ -41,10 +85,12 @@ def test_the_umbrella_turns_on_every_part_and_a_part_turns_on_itself(monkeypatch
     monkeypatch.delenv("ARWEN_GLOBAL_TURBO")
     monkeypatch.setenv("ARWEN_GLOBAL_TURBO_SPECTRAL", "1")
     assert turbo.requested_parts() == ("spectral",)
-    assert turbo.enabled("spectral") and not turbo.enabled("physics")
+    assert turbo.enabled("spectral") and not turbo.enabled("tracer_fixer")
     record = turbo.receipt()
     assert record["parts"] == ["spectral"] and not record["umbrella"]
     assert record["variables"] == {"ARWEN_GLOBAL_TURBO_SPECTRAL": True}
+    assert record["default_parts"] == list(turbo.DEFAULT_PARTS)
+    assert record["earlier_path"] == []
 
 
 @pytest.mark.parametrize("value", ["yes", "true", "on", "0", "2", ""])
@@ -54,6 +100,9 @@ def test_a_switch_is_on_only_when_set_to_1(monkeypatch, value):
     monkeypatch.setenv("ARWEN_GLOBAL_TURBO_PHYSICS", value)
     assert turbo.requested_parts() == ()
     assert turbo.receipt()["parts"] == [] and not turbo.receipt()["umbrella"]
+    # Set to anything else it is off, so the default parts take their earlier
+    # path; empty is not set, so they run.
+    assert turbo.default_parts_in_effect() == (() if value else turbo.DEFAULT_PARTS)
 
 
 def test_every_part_has_its_own_documented_variable(repo_root):
@@ -121,24 +170,29 @@ def _smoke_run(tmp_path, name):
     return cfg, result, receipt, checkpoints, metadata
 
 
-def test_a_default_run_carries_no_turbo_row_or_mark_and_a_turbo_run_carries_both(
+def test_a_default_run_carries_no_turbo_mark_and_a_turbo_run_carries_one(
         monkeypatch, tmp_path):
-    """The receipt's ``turbo`` row and the checkpoints' ``turbo`` mark are
-    written by a run that asked for a part and by no other: a default run's
-    receipt and checkpoints are the ones 0.5.1 wrote.  A checkpoint a turbo
-    run wrote reads back (a restart from it is allowed) and says so."""
+    """Every receipt's ``turbo`` row says which parts ran: those asked for,
+    the default parts in effect and those on their earlier path.  The
+    checkpoints' ``turbo`` mark is written by a run that asked for a part
+    and by no other, so a default run's checkpoint metadata is the one
+    0.5.1 wrote.  A checkpoint a turbo run wrote reads back (a restart from
+    it is allowed) and says so."""
     from arwen_global.checkpoint import read_checkpoint
 
     _strict(monkeypatch, False)
     cfg, result, receipt, plain, metadata = _smoke_run(tmp_path, "default")
     assert result["status"] == "pass"
-    assert "turbo" not in result and "turbo" not in receipt
+    assert result["turbo"] == receipt["turbo"] == {
+        "parts": [], "umbrella": False, "variables": {},
+        "default_parts": list(turbo.DEFAULT_PARTS), "earlier_path": []}
     assert "turbo" not in metadata
     monkeypatch.setenv("ARWEN_GLOBAL_TURBO_LIPSCHITZ", "1")
     _cfg, result, receipt, marked, metadata = _smoke_run(tmp_path, "turbo")
     assert result["turbo"] == receipt["turbo"] == {
         "parts": ["lipschitz"], "umbrella": False,
-        "variables": {"ARWEN_GLOBAL_TURBO_LIPSCHITZ": True}}
+        "variables": {"ARWEN_GLOBAL_TURBO_LIPSCHITZ": True},
+        "default_parts": ["physics", "positivity", "sponge"], "earlier_path": []}
     assert metadata["turbo"] == {"parts": ["lipschitz"],
                                  "variables": ["ARWEN_GLOBAL_TURBO_LIPSCHITZ"]}
     # The host backend reaches no part, so the arrays are the default run's;

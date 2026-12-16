@@ -51,6 +51,14 @@ rows and then "No gaps" (2026-11-22).  The run itself is not stopped: the
 version ceiling in the dependency pin is the refusal, and `doctor` names the
 one-line remedy, installing the pinned engine.
 
+SEVERAL PROVEN ENGINES (from 0.5.3).  `files` holds the pins of the newest
+engine this release was proven on, and `proven_engines` the files whose bytes
+differ on each other engine it was proven on: the same run gives the same
+checkpoints on each.  The installed engine is compared, whole, with the one it
+matches best, so a file of one proven engine never stands in for another's.
+THE BREAKAGE: 0.5.2 pinned one engine, `pip` installed the next one, and
+`gpuwm-global doctor` exited 1 on a fresh install that ran the same forecast.
+
 The manifest is written by `tools/pin_engine_seam.py`, which reads the hashes
 off the installed engine.  Nothing here is typed by hand.
 """
@@ -62,7 +70,7 @@ import json
 from pathlib import Path
 
 __all__ = ["SeamFile", "manifest_path", "load_manifest", "engine_root",
-           "check_seam", "SEAM_SCHEMA"]
+           "check_seam", "proven_engines", "pins_at", "SEAM_SCHEMA"]
 
 SEAM_SCHEMA = "gpuwm.arwen-global-engine-seam/v1"
 
@@ -79,6 +87,8 @@ class SeamFile:
     #: None when the installed engine does not have the file at all.
     found_sha256: str | None
     found_size: int | None
+    #: The proven engine these pins were read off.
+    pinned_engine: str = ""
 
     @property
     def verdict(self) -> str:
@@ -99,6 +109,21 @@ def load_manifest() -> dict:
             f"{manifest_path()} is schema {payload.get('schema')!r}, not "
             f"{SEAM_SCHEMA}")
     return payload
+
+
+def proven_engines(payload: dict) -> tuple[str, ...]:
+    """Every engine version this release was proven on, the newest first."""
+
+    return (str(payload["engine"]["version"]), *payload.get("proven_engines", {}))
+
+
+def pins_at(payload: dict, version: str) -> dict[str, dict]:
+    """{path: {"sha256", "size"}} of every seam file at one proven engine."""
+
+    pins = {entry["path"]: entry for entry in payload["files"]}
+    if version != payload["engine"]["version"]:
+        pins.update(payload["proven_engines"][version])
+    return pins
 
 
 def engine_root() -> Path | None:
@@ -123,7 +148,8 @@ def _sha256(path: Path) -> str:
 
 
 def check_seam(root: Path | None = None) -> tuple[SeamFile, ...]:
-    """Every pinned file, hashed on the installed engine.
+    """Every pinned file, hashed on the installed engine, against the proven
+    engine it matches best (the newest one on a tie).
 
     Raises nothing on a missing file: that is a row, not an error.
     """
@@ -131,20 +157,29 @@ def check_seam(root: Path | None = None) -> tuple[SeamFile, ...]:
     if root is None:
         root = engine_root()
     payload = load_manifest()
+    found: dict[str, tuple[str, int]] = {}
+    for entry in payload["files"]:
+        path = None if root is None else root / entry["path"]
+        if path is not None and path.is_file():
+            found[entry["path"]] = (_sha256(path), path.stat().st_size)
+
+    def matching(version: str) -> int:
+        pins = pins_at(payload, version)
+        return sum(sha == pins[path]["sha256"] for path, (sha, _size) in found.items())
+
+    engine = max(proven_engines(payload), key=matching)      # the first of equals: the newest
+    pins = pins_at(payload, engine)
     rows: list[SeamFile] = []
     for entry in payload["files"]:
-        found_sha = found_size = None
-        if root is not None:
-            path = root / entry["path"]
-            if path.is_file():
-                found_sha = _sha256(path)
-                found_size = path.stat().st_size
+        found_sha, found_size = found.get(entry["path"], (None, None))
+        pin = pins[entry["path"]]
         rows.append(SeamFile(
             path=entry["path"],
             reached=entry.get("reached", ""),
-            pinned_sha256=entry["sha256"],
-            pinned_size=int(entry["size"]),
+            pinned_sha256=pin["sha256"],
+            pinned_size=int(pin["size"]),
             found_sha256=found_sha,
             found_size=found_size,
+            pinned_engine=engine,
         ))
     return tuple(rows)

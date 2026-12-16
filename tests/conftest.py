@@ -243,6 +243,17 @@ if NO_LOCAL_GPU:
 # this.  An operator who sets the variable keeps it.
 os.environ.setdefault("ARWEN_GLOBAL_LEGENDRE_CACHE", "off")
 
+# The suite runs the earlier path of the four default fast parts
+# (arwen_global.turbo.DEFAULT_PARTS) unless a test asks otherwise.  THE
+# BREAKAGE THIS PREVENTS: the pinned digests, the WRF-oracle and the
+# reference-route tests hold the 0.5.1 arithmetic word for word, and the
+# default parts change it at rounding level (the binary32 physics, the
+# fused positivity), so with them on those tests would read a part's
+# rounding as a regression.  The parts' own tests set their variables per
+# test (test_arwen_global_turbo_*.py), and the switch tests clear this to
+# read the true default.  An operator who sets the variable keeps it.
+os.environ.setdefault("ARWEN_GLOBAL_TURBO", "0")
+
 
 @pytest.fixture(autouse=True)
 def _cpu_only_marked_tests(request, monkeypatch):

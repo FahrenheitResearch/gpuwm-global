@@ -1137,11 +1137,20 @@ def _host_spill_receipt(cfg, model, *, wall_steps=0, wall_seconds=0.0,
     return receipt
 
 
-def _step_wall_receipt(steps: int, seconds: float) -> dict:
-    """The steps' own wall: the count timed, their seconds, one step's."""
+#: Steps left out of the warm figures of the step-wall receipt: the first
+#: steps compile and cache kernels (NVRTC, cuBLAS and cuFFT plans), which a
+#: warm step does not pay.
+WARM_SKIP_STEPS = 3
+
+
+def _step_wall_receipt(steps: int, seconds: float, times=None) -> dict:
+    """The steps' own wall: the count timed, their seconds, one step's; with
+    the per-step times, the median step and the warm figures (every step
+    after the first :data:`WARM_SKIP_STEPS`, radiation steps included), so a
+    benchmark reads its step from the run's own receipt."""
     steps = int(steps or 0)
     seconds = float(seconds or 0.0)
-    return {
+    out = {
         "steps_timed": steps,
         "step_wall_seconds": round(seconds, 6),
         "step_s": round(seconds / steps, 6) if steps > 0 else None,
@@ -1149,6 +1158,18 @@ def _step_wall_receipt(steps: int, seconds: float) -> dict:
                      "cold start, the diagnostics and the checkpoint "
                      "writes are outside it"),
     }
+    if times:
+        import statistics
+
+        times = [float(t) for t in times]
+        warm = times[WARM_SKIP_STEPS:] if len(times) > WARM_SKIP_STEPS else []
+        out["median_step_s"] = round(statistics.median(times), 6)
+        out["warm_skip_steps"] = WARM_SKIP_STEPS
+        out["warm_steps"] = len(warm)
+        out["warm_mean_step_s"] = round(sum(warm) / len(warm), 6) if warm else None
+        out["warm_median_step_s"] = round(statistics.median(warm), 6) if warm else None
+        out["max_step_s"] = round(max(times), 6)
+    return out
 
 
 def _free_device_bytes_for_spill(cfg) -> int | None:
@@ -3368,6 +3389,7 @@ def _run_tracked(
     # cold start and a first diagnostics call are not steps.
     step_wall_seconds = 0.0
     step_count = 0
+    step_times: list[float] = []
     # The loop below never reads a state after stepping it, so the model
     # may drop its input namespace mid-step (memory only, same bits).
     model.release_input_namespace = True
@@ -3402,6 +3424,7 @@ def _run_tracked(
             step_took = time.perf_counter() - step_started
             step_wall_seconds += step_took
             step_count += 1
+            step_times.append(step_took)
             if _STEP_WALL_LOG:
                 # Measuring instrument: one line per step, host
                 # wall of model.step only; no arithmetic is touched.
@@ -3531,7 +3554,7 @@ def _run_tracked(
                     "absent_carried_physics_arrays", []),
             },
             "wall_seconds": float(time.perf_counter() - start_wall),
-            "step_wall": _step_wall_receipt(step_count, step_wall_seconds),
+            "step_wall": _step_wall_receipt(step_count, step_wall_seconds, step_times),
             # The lighter plans this run moved to after the card ran out
             # of memory (run), when it moved at all.
             **({"recovery": list(recovery)} if recovery else {}),
@@ -3659,7 +3682,7 @@ def _run_tracked(
         # checkpoint writes inside it.  The capacity rows and the two-card
         # ratio are defined on a step, so every receipt carries one
         # (2026-09-07, the cards lane's T383 pair measurement).
-        "step_wall": _step_wall_receipt(step_count, step_wall_seconds),
+        "step_wall": _step_wall_receipt(step_count, step_wall_seconds, step_times),
         # WHAT THE SIZER CHOSE, AND AGAINST WHAT.  The band count and the
         # host tier are one decision (sizing.plan_run_memory), and this is
         # the door's own record of it: the free bytes it read before a
@@ -3727,10 +3750,9 @@ def _run_tracked(
         },
         "software_stack": stack,
         "segment_until_s": until_s,
-        # The experimental fast parts in effect (arwen_global.turbo); the
-        # key exists only when one is asked for, so a default receipt is
-        # the one it was.
-        **({"turbo": _turbo.receipt()} if _turbo.requested_parts() else {}),
+        # The fast parts (arwen_global.turbo): those asked for, the default
+        # parts in effect and the default parts on their earlier path.
+        "turbo": _turbo.receipt(),
         **({"branch": {
             "opt_in": "branch_config (--branch-from-other-config)",
             "parent_config_hash": restart_metadata["config_hash"],

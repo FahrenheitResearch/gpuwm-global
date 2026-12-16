@@ -32,8 +32,12 @@ def cupy():
 
 @pytest.fixture(autouse=True)
 def _clean_environment(monkeypatch):
-    for variable in (turbo.UMBRELLA, *(v for v, _ in turbo.PARTS.values())):
-        monkeypatch.delenv(variable, raising=False)
+    # The reference is every part's earlier path (the four default parts at
+    # 0); a test turns its part on with 1.
+    monkeypatch.delenv(turbo.UMBRELLA, raising=False)
+    for variable, _what in turbo.PARTS.values():
+        monkeypatch.setenv(variable, "0")
+    monkeypatch.setattr(turbo, "_EARLIER_PATH", False)
 
 
 def _relative(a, b):
@@ -205,7 +209,7 @@ def test_the_turbo_fold_gate_reads_the_default_readings(cupy, monkeypatch):
         want = lipschitz(wind, tables, 300.0, extrapolated=extrapolated)
         monkeypatch.setenv("ARWEN_GLOBAL_TURBO_LIPSCHITZ", "1")
         got = lipschitz(wind, tables, 300.0, extrapolated=extrapolated)
-        monkeypatch.delenv("ARWEN_GLOBAL_TURBO_LIPSCHITZ")
+        monkeypatch.setenv("ARWEN_GLOBAL_TURBO_LIPSCHITZ", "0")
         for field in ("jacobian_spectral_s", "jacobian_frobenius_s",
                       "jacobian_horizontal_s", "jacobian_vertical_s",
                       "jacobian_balanced_s", "fold_determinant_arrival",

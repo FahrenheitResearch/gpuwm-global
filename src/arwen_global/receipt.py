@@ -59,6 +59,37 @@ def library_versions() -> dict[str, str]:
 CUDA_WHEEL_PREFIXES = ("nvidia-", "cuda-", "gpuwm-kernels")
 
 
+def source_commit(package_dir: Path | None = None) -> str | None:
+    """The commit of the source tree the package was imported from, when it
+    is a git checkout (an editable install or a tree on PYTHONPATH); None
+    for an installed wheel, whose version names it.  Read from the files,
+    no subprocess; never raises."""
+    try:
+        root = Path(package_dir or Path(__file__).resolve().parent).parents[1]
+        git = root / ".git"
+        if git.is_file():  # a worktree: "gitdir: PATH"
+            git = Path(git.read_text(encoding="utf-8").split(":", 1)[1].strip())
+        head = (git / "HEAD").read_text(encoding="utf-8").strip()
+        if not head.startswith("ref:"):
+            return head or None
+        ref = head.split(":", 1)[1].strip()
+        loose = git / ref
+        if loose.is_file():
+            return loose.read_text(encoding="utf-8").strip() or None
+        common = git / "commondir"
+        base = (git / common.read_text(encoding="utf-8").strip()) if common.is_file() else git
+        for candidate in (base / ref, base / "packed-refs", git / "packed-refs"):
+            if candidate.name == "packed-refs" and candidate.is_file():
+                for line in candidate.read_text(encoding="utf-8").splitlines():
+                    if line.endswith(" " + ref):
+                        return line.split(" ", 1)[0]
+            elif candidate.is_file():
+                return candidate.read_text(encoding="utf-8").strip() or None
+    except Exception:  # noqa: BLE001 - descriptive only
+        return None
+    return None
+
+
 def software_stack(backend: str) -> dict[str, object]:
     """Everything a later replay of a run's window has to reproduce, read
     once at the start of a run: the interpreter and platform, every
@@ -81,6 +112,7 @@ def software_stack(backend: str) -> dict[str, object]:
     # tree on PYTHONPATH imports that tree instead, and says where it is
     # (the receipt's physics_modules hash the files that integrated).
     stack["arwen_global_imported_from"] = str(Path(__file__).resolve().parent)
+    stack["source_commit"] = source_commit()
     stack["python"] = sys.version.split()[0]
     stack["platform"] = {"system": platform.system(), "release": platform.release(),
                          "machine": platform.machine(),
@@ -213,12 +245,13 @@ def engine_seam_verdict() -> dict[str, object]:
         except PackageNotFoundError:
             verdict["engine_resolved"] = "not installed"
 
-        from .engine_seam import check_seam, load_manifest
+        from .engine_seam import check_seam, load_manifest, proven_engines
 
         manifest = load_manifest()
-        verdict["pinned_against"] = str(
-            manifest.get("engine", {}).get("version", "unrecorded"))
         rows = check_seam()
+        # The proven engine the installed one was compared with, and the rest.
+        verdict["pinned_against"] = rows[0].pinned_engine
+        verdict["proven_engines"] = list(proven_engines(manifest))
         unproven = [row for row in rows if row.verdict != "proven"]
         verdict["files"] = len(rows)
         verdict["proven"] = len(rows) - len(unproven)

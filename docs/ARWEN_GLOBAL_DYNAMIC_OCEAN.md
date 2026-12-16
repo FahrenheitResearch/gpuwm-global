@@ -575,10 +575,11 @@ fronts. Each binary32 kernel is held to its binary64 counterpart on the same fie
 route the mixed step does not record `OceanModel.last_vertical_courant_max` (it is `None`; nothing in the
 package reads it).
 
-**One switch for all of it: `ARWEN_GLOBAL_TURBO=1`** is the package's one switch for its experimental fast
-parts; in the dynamic ocean it turns on both switches above, and in the atmosphere its seven parts
-(`docs/ARWEN_GLOBAL.md`, "Experimental fast parts"). Every switch is on when set to `1` and off for any other
-value.
+**One switch for all of it: `ARWEN_GLOBAL_TURBO=1`** is the package's one switch for its fast parts
+(`docs/ARWEN_GLOBAL.md`, "The fast profile", lists every member); in the dynamic ocean it turns on both
+switches above. Every switch is on when set to `1` and off for any other value. `ARWEN_GLOBAL_TURBO=0` takes
+the atmosphere back to its 0.5.2 default step and leaves the ocean on its own default;
+`GPUWM_OCEAN_FAST_CUDA=0` takes the ocean's earlier kernels.
 
 **Strict numerics take the earlier kernels and refuse a switch set to 1.** Under the engine's strict
 numerics (`GPUWM_NUMERICS=strict` or `GPUWM_WRF_EXACT=1`) the unset fast switch means the earlier array

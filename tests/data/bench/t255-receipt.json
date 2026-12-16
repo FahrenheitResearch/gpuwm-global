@@ -1,0 +1,138 @@
+{
+ "cards": {
+  "card_exchange": "gather",
+  "cards": 1,
+  "transport": "single"
+ },
+ "checkpoints": [
+  "arwen_global_step00000000.npz",
+  "arwen_global_step00000072.npz",
+  "arwen_global_step00000144.npz",
+  "arwen_global_step00000216.npz",
+  "arwen_global_step00000288.npz",
+  "arwen_global_step00000360.npz",
+  "arwen_global_step00000432.npz",
+  "arwen_global_step00000504.npz",
+  "arwen_global_step00000576.npz"
+ ],
+ "config": {
+  "b_half": [
+   0.0,
+   0.0,
+   0.0,
+   0.0,
+   0.0,
+   0.0,
+   0.0,
+   0.0,
+   0.0,
+   0.0,
+   0.0,
+   0.0,
+   0.0,
+   0.009424158687747708,
+   0.040090969684183186,
+   0.08125815311976085,
+   0.13093637168826405,
+   0.18723977694774147,
+   0.24816379774412076,
+   0.31170519966928956,
+   0.37600498286718204,
+   0.4394544154690124,
+   0.5007526968289822,
+   0.5589215928800617,
+   0.6132883820988637,
+   0.6634491635402929,
+   0.7092227632269837,
+   0.7506027740027906,
+   0.7877126010003463,
+   0.820766191201462,
+   0.8500355244268722,
+   0.8758248927433394,
+   0.8984513851747092,
+   0.9182307014836717,
+   0.9354673340816743,
+   0.9504481966148611,
+   0.9634388817917102,
+   0.9746818604678044,
+   0.9843960652979874,
+   0.9927774226291557,
+   1.0
+  ],
+  "dt_s": 300.0,
+  "duration_s": 172800.0,
+  "name": "arwen-global-gfs-t255-native-sl-si-48h-20240521",
+  "precision": "float32",
+  "truncation": 255
+ },
+ "device_memory": {
+  "measures": "maximum of the live bytes (used_bytes) of the CuPy pool this run's allocator spends (MemoryPool) after each allocation, over the whole run: tables, initial state and every step",
+  "peak_total_bytes": 7286232064,
+  "peak_used_bytes": 6049774080
+ },
+ "host_spill": {
+  "mode": "off",
+  "parked_gib": 0.0
+ },
+ "latitude_bands": {
+  "cards": 1,
+  "chosen_by": "sizer",
+  "latitude_bands": 1,
+  "latitude_rows": 384,
+  "local_bands": 1,
+  "local_rows": [
+   0,
+   384
+  ],
+  "narrowest_band_rows": 384,
+  "resident": true,
+  "widest_band_rows": 384
+ },
+ "name": "arwen-global-gfs-t255-native-sl-si-48h-20240521",
+ "schema": "gpuwm.arwen-global-receipt/v2",
+ "software_stack": {
+  "arwen_global": "0.5.3",
+  "backend": "cupy",
+  "device": {
+   "card": {
+    "compute_capability": "12.0",
+    "multiprocessors": 70,
+    "total_memory_bytes": 16611278848
+   },
+   "cuda_runtime": "13.2",
+   "cupy": "14.2.0",
+   "nvrtc": "13.4"
+  },
+  "libraries": {
+   "gpuwm": "3.0.15",
+   "numpy": "2.5.5"
+  },
+  "source_commit": null
+ },
+ "status": "pass",
+ "step_wall": {
+  "max_step_s": 146.242495,
+  "measures": "perf_counter around model.step only: the build, the cold start, the diagnostics and the checkpoint writes are outside it",
+  "median_step_s": 0.452849,
+  "step_s": 1.042503,
+  "step_wall_seconds": 600.481957,
+  "steps_timed": 576,
+  "warm_mean_step_s": 0.791207,
+  "warm_median_step_s": 0.452877,
+  "warm_skip_steps": 3,
+  "warm_steps": 573
+ },
+ "turbo": {
+  "default_parts": [
+   "physics",
+   "positivity",
+   "sponge",
+   "lipschitz"
+  ],
+  "earlier_path": [],
+  "parts": [],
+  "umbrella": false,
+  "variables": {}
+ },
+ "wall_seconds": 661.064188090153
+}

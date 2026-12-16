@@ -43,18 +43,22 @@ def cupy():
 
 @pytest.fixture(autouse=True)
 def _clean_environment(monkeypatch):
-    for variable in (turbo.UMBRELLA, *(v for v, _ in turbo.PARTS.values())):
-        monkeypatch.delenv(variable, raising=False)
+    # The reference is every part's earlier path (the four default parts at
+    # 0); a test turns its part on with 1.
+    monkeypatch.delenv(turbo.UMBRELLA, raising=False)
+    for variable, _what in turbo.PARTS.values():
+        monkeypatch.setenv(variable, "0")
+    monkeypatch.setattr(turbo, "_EARLIER_PATH", False)
 
 
 def _both(monkeypatch, run):
-    """``(default, turbo)``: ``run()`` with the physics part unset, then set."""
+    """``(earlier, turbo)``: ``run()`` with the physics part at 0, then at 1."""
     default = run()
     monkeypatch.setenv("ARWEN_GLOBAL_TURBO_PHYSICS", "1")
     try:
         fast = run()
     finally:
-        monkeypatch.delenv("ARWEN_GLOBAL_TURBO_PHYSICS")
+        monkeypatch.setenv("ARWEN_GLOBAL_TURBO_PHYSICS", "0")
     return default, fast
 
 

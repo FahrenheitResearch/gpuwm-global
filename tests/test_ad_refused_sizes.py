@@ -95,3 +95,33 @@ def test_the_clean_process_records_the_engines_refusal(monkeypatch, tmp_path):
     rows = json.loads((tmp_path / "out.json").read_text())["groups"]["full"]
     assert rows[0]["size"] == 1.0 and rows[0]["refused"].startswith("WaterBalanceError: land column 49640")
     assert rows[1]["size"] == 0.1 and "J_plus" in rows[1]
+
+
+def test_the_clean_process_takes_the_earlier_path_of_the_default_parts(monkeypatch, tmp_path):
+    # The tape is recorded in the adjoint door's process on the earlier path of the default fast parts; the
+    # clean process (the G1 reference forward, the G3 finite differences) is a fresh interpreter and must take
+    # the same path, or G1 compares the earlier step with the fast one (0.5.3 before this: G1 failed, 2e5 bytes).
+    from arwen_global import turbo
+    from arwen_global.ad import _fd_worker as W
+    from arwen_global.ad import _state as S
+
+    monkeypatch.setattr(turbo, "_EARLIER_PATH", False)
+    for name in [turbo.UMBRELLA] + [v[0] for v in turbo.PARTS.values()]:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("GPUWM_NUMERICS", raising=False)
+    assert turbo.default_parts_in_effect() == turbo.DEFAULT_PARTS
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def build(c, s, keep_history):
+        seen["parts"] = turbo.default_parts_in_effect()
+        raise Stop
+
+    monkeypatch.setattr(S, "build", build)
+    spec = tmp_path / "fd_spec.json"
+    spec.write_text('{"config": "c", "spinup": 0, "steps": 1}', encoding="utf-8")
+    with pytest.raises(Stop):
+        W.main(str(spec))
+    assert seen["parts"] == ()

@@ -31,7 +31,13 @@ once, here: it says what this package reaches in that file, so a reader of a
 USAGE
 
     python tools/pin_engine_seam.py                 # write the manifest
+    python tools/pin_engine_seam.py --also DIR ...  # pin further proven engines, each
+                                                    # installed in DIR (pip --target)
     python tools/pin_engine_seam.py --check         # compare, write nothing
+
+The installed engine's pins are `files`.  `--also` adds, for each other engine
+this release gives the same checkpoints on, the files whose bytes differ there
+(`proven_engines`); without it the ones already in the manifest are kept.
 """
 from __future__ import annotations
 
@@ -298,10 +304,22 @@ def engine_root() -> Path:
     return Path(gpuwm.__file__).resolve().parent.parent
 
 
-def engine_version() -> str:
-    from importlib.metadata import version
+def engine_version(root: Path | None = None) -> str:
+    """The installed engine's version, or the one installed in `root`."""
+    from importlib.metadata import distributions, version
 
-    return version("gpuwm")
+    if root is None:
+        return version("gpuwm")
+    for found in distributions(name="gpuwm", path=[str(root)]):
+        return found.version
+    raise SystemExit(f"no gpuwm is installed in {root}")
+
+
+def differing(rows: list[dict], base: list[dict]) -> dict[str, dict[str, object]]:
+    """The seam files whose bytes in `rows` are not the ones in `base`."""
+    pinned = {row["path"]: row["sha256"] for row in base}
+    return {row["path"]: {"size": row["size"], "sha256": row["sha256"]}
+            for row in rows if row["sha256"] != pinned[row["path"]]}
 
 
 def sha256_file(path: Path) -> str:
@@ -345,6 +363,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check", action="store_true",
                         help="compare the manifest with the installed engine "
                              "and write nothing")
+    parser.add_argument("--also", nargs="+", type=Path, default=None, metavar="DIR",
+                        help="further proven engines, each a folder gpuwm is installed in")
     args = parser.parse_args(argv)
 
     root = engine_root()
@@ -355,13 +375,19 @@ def main(argv: list[str] | None = None) -> int:
         "engine": {"distribution": "gpuwm", "version": version},
         "files": rows,
     }
+    stored = (json.loads(MANIFEST.read_text(encoding="utf-8"))
+              if MANIFEST.is_file() else {})
 
     if args.check:
-        if not MANIFEST.is_file():
+        if not stored:
             print(f"{MANIFEST} does not exist")
             return 1
-        stored = json.loads(MANIFEST.read_text(encoding="utf-8"))
-        by_path = {row["path"]: row for row in stored.get("files", ())}
+        sys.path.insert(0, str(REPO / "src"))
+        from arwen_global.engine_seam import pins_at, proven_engines
+
+        # The installed engine's own pins when it is one of the proven ones.
+        by_path = pins_at(stored, version if version in proven_engines(stored)
+                          else stored["engine"]["version"])
         moved = []
         for row in rows:
             was = by_path.get(row["path"])
@@ -376,11 +402,27 @@ def main(argv: list[str] | None = None) -> int:
               f"gpuwm {version}")
         return 1 if moved else 0
 
+    if args.also is not None:
+        others = {engine_version(where): measure(where) for where in args.also}
+    else:
+        # Kept, each file re-read against the pins being written.
+        others = {}
+        if stored:
+            olds = {stored["engine"]["version"]: {}, **stored.get("proven_engines", {})}
+            base = {row["path"]: row for row in stored["files"]}
+            for other, moved in olds.items():
+                others[other] = [{**base[row["path"]], **moved.get(row["path"], {})}
+                                 for row in rows if row["path"] in base]
+    others.pop(version, None)
+    newest_first = sorted(others, key=lambda v: [int(n) for n in v.split(".")], reverse=True)
+    payload["proven_engines"] = {other: differing(others[other], rows) for other in newest_first}
+
     MANIFEST.parent.mkdir(parents=True, exist_ok=True)
     MANIFEST.write_text(
         json.dumps(payload, indent=2, sort_keys=False) + "\n",
         encoding="utf-8", newline="")
-    print(f"{len(rows)} seam files pinned against gpuwm {version} -> "
+    print(f"{len(rows)} seam files pinned against gpuwm "
+          f"{', '.join([version, *payload['proven_engines']])} -> "
           f"{MANIFEST.relative_to(REPO).as_posix()}")
     return 0
 

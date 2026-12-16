@@ -13,9 +13,11 @@
   diffusion fluxes, the tracers' vertical solve and the sea ice's mEVP subcycles in binary32.  The prognostic state, the barotropic subcycles
   and every flux divergence that changes heat, salt or volume stay binary64, so the books close as before; the
   values move further than rounding (docs/ARWEN_GLOBAL_DYNAMIC_OCEAN.md has the measured difference).
-* ``ARWEN_GLOBAL_TURBO=1``: the package's one switch for its experimental fast parts (defined, and read, in
-  arwen_global/turbo.py); in the dynamic ocean it turns on both switches above.  A switch that is set is on at
-  ``1`` and off at any other value.
+* ``ARWEN_GLOBAL_TURBO=1``: the package's one switch for its fast parts (read in arwen_global/turbo.py, its
+  members listed in arwen_global/fast_profile.py); in the dynamic ocean it turns on both switches above.  A
+  switch that is set is on at ``1`` and off at any other value.  ``ARWEN_GLOBAL_TURBO=0`` gives the
+  atmosphere its 0.5.2 default step and leaves this ocean on its own default, which was 0.5.2's too;
+  ``GPUWM_OCEAN_FAST_CUDA=0`` takes the ocean's earlier kernels.
 
 With ``GPUWM_OCEAN_FAST_CUDA=0`` (or strict numerics) and neither of the other two set, nothing of it is
 imported or built and the step is the earlier kernels', byte for byte.  Under the engine's strict numerics

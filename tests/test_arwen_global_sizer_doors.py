@@ -161,8 +161,11 @@ def test_a_shape_above_the_fitted_domain_is_refused_by_name():
     inside = _native_cfg(truncation=ceiling, nlat=None, nlon=None)
     assert sizing.above_fitted_domain(inside, 40) is None
 
-    above = _native_cfg(truncation=ceiling + 128, nlat=None, nlon=None,
+    # T639: no run of it has been weighed (T511, ceiling + 128, has: see
+    # the next test).
+    above = _native_cfg(truncation=ceiling + 256, nlat=None, nlon=None,
                         zonal_wavenumber=5, diffusion_preserve_degree=1)
+    assert not sizing.measured_runs_at(ceiling + 256, 40, "float32")
     sentence = sizing.above_fitted_domain(above, 40)
     assert sentence is not None
     assert f"T{ceiling}" in sentence
@@ -175,6 +178,79 @@ def test_a_shape_above_the_fitted_domain_is_refused_by_name():
     gate = sizing.run_memory_gate(above, probe={"free_bytes": 400 * GIB})
     assert gate["refuse"] is True
     assert gate["unfitted"] == sentence
+
+
+def test_t511_is_admitted_on_a_card_that_holds_it_and_refused_on_one_that_does_not(monkeypatch):
+    """THE LIMIT THIS LIFTS: the run door refused T511 on every card,
+    because the fit stops at T383, although a 24 h T511 L40 day had
+    completed at 20.04 GiB live on a 96 GB card (MEASURED_RUNS, 2026-12-05)
+    with the model reading 25.09 above it.  With that row the default T511
+    day is weighed: a card with room is admitted, a card the plan cannot
+    fit is still refused, for the plan and not for the shape.
+
+    And the same day with the SPECTRAL part held 29.02 GiB live, above the
+    model with the part's priced tables (28.84 GiB): the door prices that
+    shortfall on top of its figure, so a T511 run asking for the part is
+    priced at or above the day that happened, admitted on a card that holds
+    it and refused, by its plan, on one that does not.  (It was refused on
+    every card, which left ARWEN_GLOBAL_TURBO=1 at T511 unreachable from
+    the run door.)"""
+
+    for part in ("ARWEN_GLOBAL_TURBO", "ARWEN_GLOBAL_TURBO_SPECTRAL"):
+        monkeypatch.delenv(part, raising=False)
+    t511 = _native_cfg(truncation=511, nlat=None, nlon=None,
+                       zonal_wavenumber=5, diffusion_preserve_degree=1)
+    assert sizing.quadratic_grid_shape(511) == (768, 1536)
+    assert sizing.fitted_truncation_ceiling() < 511
+    assert sizing.above_fitted_domain(t511, 40) is None
+
+    roomy = sizing.run_memory_gate(t511, probe={"free_bytes": 95 * GIB}, neighbours=[])
+    assert roomy["refuse"] is False and roomy["unfitted"] is None
+    assert roomy["plan"].fits
+    # The note beside the figure cites the default day, not the day that
+    # held the SPECTRAL part's tables.
+    notes = " ".join(sizing.extrapolation_notes(t511, 40))
+    assert "20.04 GiB" in notes and "29.02" not in notes
+
+    for free in (23 * GIB, 15 * GIB):
+        small = sizing.run_memory_gate(t511, probe={"free_bytes": free}, neighbours=[])
+        assert small["refuse"] is True
+        assert small["unfitted"] is None          # refused by the plan, not the shape
+        assert not small["plan"].fits
+
+    default_live = roomy["plan"].live_peak_bytes
+    monkeypatch.setenv("ARWEN_GLOBAL_TURBO_SPECTRAL", "1")
+    assert sizing.above_fitted_domain(t511, 40) is None
+    assert "29.02 GiB" in " ".join(sizing.extrapolation_notes(t511, 40))
+    shortfall, row = sizing.measured_shortfall_bytes(511, 40, "float32", (768, 1536))
+    assert row is not None and row["turbo_spectral"]
+    # The shortfall is the row's measured live peak less the model at the
+    # row's own chunk with the part's priced tables.
+    model_at_row = sizing.predict_device_peak_bytes(
+        511, 768, 1536, 40, 4, int(row["radiation_column_chunk"])) + sizing.turbo_spectral_dense_bytes(
+        511, 768, 4)
+    assert shortfall == int(row["peak_used_bytes"]) - model_at_row > 0
+    gate = sizing.run_memory_gate(t511, probe={"free_bytes": 95 * GIB}, neighbours=[])
+    assert gate["refuse"] is False and gate["unfitted"] is None and gate["plan"].fits
+    # Priced at or above the day that happened, and above the default day by
+    # the part's tables and the shortfall.
+    assert gate["plan"].live_peak_bytes >= int(row["peak_used_bytes"])
+    assert gate["plan"].live_peak_bytes >= default_live + shortfall
+    for free in (31 * GIB, 23 * GIB):
+        small = sizing.run_memory_gate(t511, probe={"free_bytes": free}, neighbours=[])
+        assert small["refuse"] is True and small["unfitted"] is None
+    # Inside the fitted domain nothing is added: the fit stands there.
+    assert sizing.measured_shortfall_bytes(255, 40, "float32") == (0, None)
+
+    # Every row says which step it weighs; a shape with no row of the
+    # part's kind is weighed by its default rows, as before.
+    assert sizing.measured_runs_for_step(511, 40, "float32", turbo_spectral=True)
+    assert all(row["turbo_spectral"] for row in
+               sizing.measured_runs_for_step(511, 40, "float32", turbo_spectral=True))
+    assert not any(row.get("turbo_spectral") for row in
+                   sizing.measured_runs_for_step(511, 40, "float32", turbo_spectral=False))
+    assert (sizing.measured_runs_for_step(533, 40, "float32", turbo_spectral=True)
+            == sizing.measured_runs_at(533, 40, "float32"))
 
 
 # --- the plan --------------------------------------------------------------

@@ -1430,26 +1430,41 @@ another folder, or `off` turns the cache off. Truncations below 127,
 tables over 1 GiB, a transform split over several cards and a streaming
 transform are never cached. The folder can be deleted at any time.
 
-## Experimental fast parts (off by default)
+## Fast parts (four on by default)
 
-Seven parts of the step have a faster form that does not give the default's
-words. Each is off unless its variable is set to `1` (any other value is off);
+Seven parts of the step have a faster form that does not give the earlier
+words. Four of them, `PHYSICS`, `POSITIVITY`, `SPONGE` and `LIPSCHITZ`, are the
+default since 0.5.3 (`arwen_global.turbo.DEFAULT_PARTS`): a fast-numerics run
+takes them with nothing set. `ARWEN_GLOBAL_TURBO=0` is the one switch back:
+with it the run is 0.5.2's default run, byte for byte.
+`ARWEN_GLOBAL_TURBO_<PART>=0` takes the earlier path of one part. A switch is
+on when set to `1`, off when set to anything else, and the default when it is
+not set. Strict numerics (`GPUWM_NUMERICS=strict` or
+`GPUWM_WRF_EXACT=1`) takes the earlier path of all four without being asked,
+and so does every adjoint door (the gradient, `adjoint-test` and
+`sensitivity`) for the rest of its process, because the derivatives are of
+the earlier step. The other three, `SPECTRAL`, `TRACER_FIXER` and
+`SKIP_CHECKS`, are off unless their variable is set to `1`;
 `ARWEN_GLOBAL_TURBO=1` turns on all seven, and the dynamic ocean's two fast
-switches with them (`docs/ARWEN_GLOBAL_DYNAMIC_OCEAN.md`). With none set the run is the default run, byte for byte.
-They change no config hash. A run that used one says so in its receipt and in
-each checkpoint's metadata (`turbo`: the parts and the variables; a default
-run's receipt and checkpoints have no such entry). Strict numerics
-(`GPUWM_NUMERICS=strict` or `GPUWM_WRF_EXACT=1`) refuses each of them by name
-before the run allocates anything, and so do the adjoint doors (the gradient,
-`adjoint-test` and `sensitivity`): every part changes the forward step, and
-the derivatives are of the default step, so a gradient or a gradient check
-under one would not be the run's.
+switches with them (`docs/ARWEN_GLOBAL_DYNAMIC_OCEAN.md`).
+
+They change no config hash. Every receipt carries a `turbo` row: the parts
+asked for with `1` (and their variables), the default parts in effect, and
+the default parts on their earlier path. A checkpoint written by a run that
+asked for a part with `1` carries a `turbo` entry in its metadata (the parts
+and the variables); a default run's checkpoints have no such entry. A part
+asked for with `1` is refused by name under strict numerics before the run
+allocates anything, and so are the adjoint doors under one: every part
+changes the forward step, so a gradient or a gradient check under one would
+not be the run's. The test suite runs the earlier path unless a test asks for
+a part (`tests/conftest.py`), because its pinned digests and oracle tests hold
+the earlier arithmetic.
 
 | variable | what it does |
 |---|---|
 | `ARWEN_GLOBAL_TURBO_PHYSICS` | the carried physics kernels in native binary32: hardware `expf`/`logf`/`powf` in place of the glibc-exact float32 routines (Grell-Freitas, new Tiedtke), the surface layer's log ratio, Noah's energy residuals and the McICA cloud generator in binary32 where they were binary64, the RTE g-point fold by warp shuffle (reached on every solver call, including the shipped 12,500- and 5,000-column radiation chunks, because the solvers cut each chunk into spans of at most 32 columns per SM so the g-point tile lands on 32 or more) |
-| `ARWEN_GLOBAL_TURBO_SPECTRAL` | the Legendre contraction as one GEMM per order over the real and imaginary parts together, against whole dense tables held on the card: `(T+1)^2 x nlat` elements per layout read (0.1 GB at T255 float32, 6.4 GB at T1023), up to five layouts, which the run door adds to its price; refused on a transform split over cards by order |
-| `ARWEN_GLOBAL_TURBO_TRACER_FIXER` | the semi-Lagrangian tracer mass fixer (`bermejo_conde`, `mass_proportional`, `none`) with every species in one launch per stage and the masses summed in binary64 |
+| `ARWEN_GLOBAL_TURBO_SPECTRAL` | the Legendre contraction as one GEMM per order over the real and imaginary parts together, against whole dense tables held on the card: `(T+1)^2 x nlat` elements per layout read (0.1 GB at T255 float32, 6.4 GB at T1023), up to five layouts, which the run door adds to its price; refused on a transform split over cards by order. At T255 L40 it added 0.47 GiB of live peak, the priced tables; a T511 L40 day with every part on held 29.02 GiB live, 1.24 GiB above the model with the tables at that run's radiation chunk, so above the fitted domain the run door adds that shortfall to its price and the card decides |
+| `ARWEN_GLOBAL_TURBO_TRACER_FIXER` | the semi-Lagrangian tracer mass fixer (`bermejo_conde`, `mass_proportional`, `none`) with every species in one launch per stage and the masses summed in binary64. It holds every species' room and weight at once: +0.56 GiB of live peak on the T255 L40 day (5.63 to 6.19 GiB), which the run door does not price |
 | `ARWEN_GLOBAL_TURBO_POSITIVITY` | the vapour hole filler and the level water readings in one kernel each; on one band, no re-analysis of the vapour when the step left none negative; the model-top pressure averaged on the card |
 | `ARWEN_GLOBAL_TURBO_SPONGE` | with no physics suite, the lid absorber synthesizes and analyzes its own top levels only; the levels below keep their spectral words instead of their round trip |
 | `ARWEN_GLOBAL_TURBO_LIPSCHITZ` | the trajectory fold gate's derivatives, norms and determinants in one kernel (its readings, not the forecast, move) |
@@ -1480,9 +1495,34 @@ convection make of that. None moves the land or the ocean as a whole: with
 all seven on, the hour-6 land means of skin temperature, 2 m temperature,
 2 m humidity and convective rain differ from the default's by
 +0.0006 K, +0.0002 K, +0.0002 g/kg and +0.3 %. `LIPSCHITZ` and `SKIP_CHECKS` leave the forecast's values as
-they were; they stay opt-in because the first changes the fold gate's
-readings (and so, at its threshold, what the gate refuses) and the second
-removes refusals.
+they were: `LIPSCHITZ` changes the fold gate's readings at rounding level,
+and `SKIP_CHECKS`, which stays opt-in, removes refusals. `SPONGE` acts only
+without a physics suite; with one, a run is the same with it on or off.
+
+Why the four are the default, measured over two days against observations:
+the T255 L40 day from the GFS analysis of 2024-05-21 00Z to 48 h, each part
+and sets of parts against the earlier default on the same card, a 16 GB
+sm_120 card and a 24 GB sm_89 card, scored with `gpuwm-global score` against
+2,588 to 2,664 ASOS stations and the GFS analyses every 6 h. Every run that
+changes the arithmetic, the same-precision parts included, moves the scores by
+the same small amounts in either direction, and the four-part default sits
+inside that spread: mean over the eight leads, ASOS 2 m temperature RMSE
+2.4168 K against 2.4152 K for the earlier default (the same-precision parts
+read 2.4172 and 2.4198), 10 m wind 2.1647 against 2.1727 m/s, sea-level
+pressure 2.1638 against 2.1753 hPa; 500 hPa height against the analysis
+8.181 against 8.180 m. Its land means over the two days stay within 0.014 K
+(skin), 0.012 K (2 m) and 0.3 % (total precipitation) of the earlier
+default's, where the earlier default on the two card types differs from
+itself by 0.0075 K, 0.0065 K and 0.32 %; over Borneo and Indochina, where
+`--use_fast_math` warmed the land, the means move by amounts of the same size
+as the other parts' and the second card's (within 0.13 K in skin temperature). With
+all four at `0` the 48 h day is byte-identical to the earlier default, every
+checkpoint, and strict numerics gives the same bytes on both trees. On an
+idle 16 GB sm_120 card, the first six hours three times interleaved with
+`ARWEN_GLOBAL_TURBO=0`, the four took the median step from 474.7 to 484.6 ms
+down to 438.3 to 443.8 ms (36.95 s against 39.93 s over steps 3 to 72, 7.5 %
+less): `PHYSICS` alone takes 2.5 % off the step, `POSITIVITY` and `LIPSCHITZ`
+the rest (`SPONGE` does nothing with physics on).
 
 All seven on, on a 16 GB sm_120 card, three repetitions interleaved with the
 default: the day's median step 347.6 ms against 474.9 ms with none set (30.6
@@ -1500,6 +1540,34 @@ ms, same card and repetitions).
 
 None of them turns on TF32 tensor-core contractions; that remains the
 transform's own `tensor_core_contractions` setting, as before.
+
+## The fast profile: `ARWEN_GLOBAL_TURBO=1`
+
+`ARWEN_GLOBAL_TURBO=1` turns on every member below, in the atmosphere and the
+dynamic ocean. What a plain run already takes is on without it; the switch adds
+the rest. Set to `0`, it takes the atmosphere back to the 0.5.2 default step
+(every atmosphere part on its earlier path) and leaves the ocean on its own
+default, so the whole run is 0.5.2's default run. A member's own variable set to
+`0` does the same for that member. Strict numerics (`GPUWM_NUMERICS=strict` or
+`GPUWM_WRF_EXACT=1`) refuses the switch at `1` by name, and so do the adjoint
+doors. The members are listed in one place in the code,
+`arwen_global/fast_profile.py` (`MEMBERS`), and a test holds that list and this
+table to each other both ways.
+
+| member | part of the model | what it turns on |
+|---|---|---|
+| `ARWEN_GLOBAL_TURBO_PHYSICS` | atmosphere | the carried physics kernels in native binary32 (above); a plain run's default since 0.5.3 |
+| `ARWEN_GLOBAL_TURBO_SPECTRAL` | atmosphere | the Legendre contraction against whole dense tables (above; the run door prices the tables) |
+| `ARWEN_GLOBAL_TURBO_TRACER_FIXER` | atmosphere | the batched semi-Lagrangian tracer mass fixer |
+| `ARWEN_GLOBAL_TURBO_POSITIVITY` | atmosphere | the vapour hole filler and water readings in one kernel each; a plain run's default since 0.5.3 |
+| `ARWEN_GLOBAL_TURBO_SPONGE` | atmosphere | the dry lid absorber on its own top levels only; a plain run's default since 0.5.3 |
+| `ARWEN_GLOBAL_TURBO_LIPSCHITZ` | atmosphere | the trajectory fold gate in one kernel; a plain run's default since 0.5.3 |
+| `ARWEN_GLOBAL_TURBO_SKIP_CHECKS` | atmosphere | the native physics bridge without its per-call self-checks |
+| `GPUWM_OCEAN_FAST_CUDA` | dynamic ocean | the fused binary64 tripolar ocean and sea-ice step (a plain run's default on a tripolar grid on a card since 0.5.2) |
+| `ARWEN_OCEAN_MIXED_PREC` | dynamic ocean | the fused step in mixed precision (`docs/ARWEN_GLOBAL_DYNAMIC_OCEAN.md`) |
+
+The benchmark recipe that runs each shape plain and under the profile, and
+prints a run's figures from its own receipt, is `docs/ARWEN_GLOBAL_BENCHMARKS.md`.
 
 ## Sizing
 

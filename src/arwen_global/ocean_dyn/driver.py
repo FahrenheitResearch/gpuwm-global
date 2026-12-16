@@ -353,6 +353,7 @@ def run(*, grid_path, init_path, godas_dir, start: datetime, days: float, out_di
     per_day = int(round(86400.0 / dt))
     every = int(round(checkpoint_days * per_day))
     t_wall = time.time()
+    run_started = time.perf_counter()
     timed = config != "stage1"
     step_ms, ice_ms, pool_peak = [], [], 0
     restore_sum, restore_n, restore_day = None, 0, None
@@ -445,7 +446,62 @@ def run(*, grid_path, init_path, godas_dir, start: datetime, days: float, out_di
                     extra = {"RESTOREFLUX": restore_day} if restore_day is not None else None
                     state_maps(grid, state, ice_st, out / f"maps-day{round((n + 1) / per_day):03d}",
                                start + timedelta(seconds=(n + 1) * dt), sst_note=note, extra=extra)
+    if timed:
+        write_ocean_receipt(out, grid=grid, params=params, model=model, start=start, days=days, step0=step0,
+                            nsteps=nsteps, step_ms=step_ms, ice_ms=ice_ms, pool_peak=pool_peak,
+                            wall_s=time.perf_counter() - run_started, per_day=per_day, xp=xp)
     return {"steps": nsteps, "out": str(out)}
+
+
+#: The ocean run's receipt, beside run.json and rows.jsonl: what a benchmark reads
+#: (`gpuwm-global bench report`).
+OCEAN_RECEIPT_NAME = "ocean-receipt.json"
+
+
+def write_ocean_receipt(out, *, grid, params, model, start, days, step0, nsteps, step_ms, ice_ms, pool_peak,
+                        wall_s, per_day, xp) -> Path:
+    """The timed (GFSv17-class) run's own figures, written once at its end: the steps this segment
+    ran, the median step and sea-ice step over all of them and after the first model day, the card
+    memory pool's peak, the wall of the step loop (the forcing reads, rows, checkpoints and maps
+    included), the switches read and the kernels taken, the software stack and the files written."""
+    import os
+
+    from ..receipt import software_stack
+    from .fast_switches import FAST_CUDA, MIXED_PREC, UMBRELLA
+
+    def med(values):
+        return float(np.median(values)) if len(values) else None
+
+    after_day1 = step_ms[per_day:] if len(step_ms) > per_day else []
+    files = sorted(p for p in Path(out).iterdir() if p.is_file() and p.name != OCEAN_RECEIPT_NAME)
+    receipt = {
+        "schema": "gpuwm.arwen-global-ocean-receipt/v1",
+        "grid": {"nx": int(grid.nx), "ny": int(grid.ny), "nz": int(grid.nz),
+                 "cells": int(grid.nx) * int(grid.ny) * int(grid.nz),
+                 "tripolar": bool(getattr(grid, "tripolar", False)), "sha256": grid.sha256},
+        "start": start.isoformat(), "days": float(days), "dt_s": float(params.dt),
+        "sea_ice": str(params.sea_ice),
+        "steps": {"first": int(step0), "last": int(nsteps), "run": int(nsteps - step0), "per_day": int(per_day)},
+        "timing": {
+            "step_ms_median": med(step_ms),
+            "step_ms_median_after_day1": med(after_day1),
+            "ice_ms_median": med(ice_ms),
+            "ice_ms_median_after_day1": med(ice_ms[per_day:] if len(ice_ms) > per_day else []),
+            "steps_timed": len(step_ms),
+            "loop_wall_s": float(wall_s),
+            "measures": "perf_counter around the sea-ice and ocean step, the card synchronized before and after",
+        },
+        "memory": {"pool_peak_bytes": int(pool_peak),
+                   "measures": "the CuPy default pool's total bytes, the largest after any step"},
+        "switches": {"variables": {name: os.environ.get(name) for name in (FAST_CUDA, MIXED_PREC, UMBRELLA)},
+                     "fused_step": bool(getattr(model, "_bt_runner", None) is not None),
+                     "mixed_precision": bool(getattr(model, "mixed_prec", False))},
+        "software_stack": software_stack("cupy" if xp is not np else "numpy"),
+        "outputs": {"files": len(files), "bytes": int(sum(p.stat().st_size for p in files))},
+    }
+    path = Path(out) / OCEAN_RECEIPT_NAME
+    path.write_text(json.dumps(receipt, indent=1, default=str))
+    return path
 
 
 def main(argv=None):

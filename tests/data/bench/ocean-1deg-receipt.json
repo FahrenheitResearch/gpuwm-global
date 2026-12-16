@@ -1,0 +1,66 @@
+{
+ "days": 2.0,
+ "dt_s": 900.0,
+ "grid": {
+  "cells": 7290000,
+  "nx": 360,
+  "ny": 270,
+  "nz": 75,
+  "sha256": "b22aa5046d82edfa0996c619a8a96e83f05562afe4dea8e39be89846aafc162d",
+  "tripolar": true
+ },
+ "memory": {
+  "measures": "the CuPy default pool's total bytes, the largest after any step",
+  "pool_peak_bytes": 2971469824
+ },
+ "outputs": {
+  "bytes": 370929451,
+  "files": 4
+ },
+ "schema": "gpuwm.arwen-global-ocean-receipt/v1",
+ "sea_ice": "mevp_5cat",
+ "software_stack": {
+  "arwen_global": "0.5.3",
+  "backend": "cupy",
+  "device": {
+   "card": {
+    "compute_capability": "8.9",
+    "multiprocessors": 128,
+    "total_memory_bytes": 25271402496
+   },
+   "cuda_runtime": "13.2",
+   "cupy": "14.2.0",
+   "nvrtc": "13.4"
+  },
+  "libraries": {
+   "gpuwm": "3.0.15",
+   "numpy": "2.5.5"
+  },
+  "source_commit": null
+ },
+ "start": "2025-11-08T00:00:00",
+ "steps": {
+  "first": 0,
+  "last": 192,
+  "per_day": 96,
+  "run": 192
+ },
+ "switches": {
+  "fused_step": true,
+  "mixed_precision": false,
+  "variables": {
+   "ARWEN_GLOBAL_TURBO": null,
+   "ARWEN_OCEAN_MIXED_PREC": null,
+   "GPUWM_OCEAN_FAST_CUDA": null
+  }
+ },
+ "timing": {
+  "ice_ms_median": 8.26350785791874,
+  "ice_ms_median_after_day1": 8.29546432942152,
+  "loop_wall_s": 16.322204692289233,
+  "measures": "perf_counter around the sea-ice and ocean step, the card synchronized before and after",
+  "step_ms_median": 23.793003521859646,
+  "step_ms_median_after_day1": 23.850906640291214,
+  "steps_timed": 192
+ }
+}
