@@ -14,6 +14,7 @@ from arwen_global.analysis_initial import (
     _global_regridder,
     analysis_initial_state,
     resolve_analysis_mapping,
+    move_surface_pressure,
     surface_virtual_temperature,
 )
 from arwen_global.config import load_config
@@ -28,6 +29,14 @@ CONFIG = str(_shipped_configs() / "arwen_global_moist_smoke.toml")
 #: these gates were written there.  Every shipped config carries the bare id.
 MAPPING = "gdas-global"
 MAPPING_NAME = "rw-wps-gdas-global-analysis-grib2.mapping.json"
+
+
+@pytest.fixture(autouse=True)
+def _a_forecast_process(monkeypatch):
+    """An adjoint test earlier in the session leaves the earlier path selected for its process."""
+    from arwen_global import turbo
+
+    monkeypatch.setattr(turbo, "_EARLIER_PATH", False)
 
 
 @dataclass
@@ -337,10 +346,32 @@ def test_surface_pressure_reduction_uses_the_air_at_the_source_surface():
     assert low[0, 0] == pytest.approx(t_low * (1.0 + 0.608 * humidity[-1, 0, 0]), abs=1.0e-9)
 
 
+@pytest.mark.parametrize("lower_by_m", [-2000.0, -1000.0, -500.0, 500.0, 1000.0, 2000.0])
+def test_surface_pressure_moves_through_the_column_it_belongs_to(lower_by_m, monkeypatch):
+    """An atmosphere of constant lapse rate has its pressure in closed form, p0 (1 - G z / T0)**(g / (R G)): the move
+    between two grounds must land on it, and with the surface air alone it lands too high whichever is higher."""
+    lapse, t0, p0, z_src = 0.0065, 293.0, 101000.0, 2500.0
+    power = GRAVITY_M_S2 / (DRY_AIR_GAS_CONSTANT * lapse)
+    pressure = lambda z: p0 * (1.0 - lapse * z / t0) ** power
+    levels = np.array([100, 200, 300, 400, 500, 550, 600, 650, 700, 750, 800, 850, 900, 925, 950, 975, 1000]) * 100.0
+    temperature = (t0 * (levels / p0) ** (1.0 / power))[:, None, None]
+    ps_src = np.full((1, 1), pressure(z_src))
+    column = (np.full((1, 1), GRAVITY_M_S2 * lower_by_m), temperature, np.zeros_like(temperature), np.log(levels))
+    truth = pressure(z_src - lower_by_m)
+    monkeypatch.delenv("ARWEN_GLOBAL_FIX_START_PRESSURE", raising=False)
+    assert move_surface_pressure(ps_src, *column)[0, 0] == pytest.approx(truth, abs=2.0)
+    monkeypatch.setenv("ARWEN_GLOBAL_FIX_START_PRESSURE", "0")
+    too_high = move_surface_pressure(ps_src, *column)[0, 0] - truth
+    # g lapse dz**2 / (2 R T**2) of the pressure, to leading order in dz.
+    t_src = t0 - lapse * z_src
+    leading = truth * GRAVITY_M_S2 * lapse * lower_by_m**2 / (2.0 * DRY_AIR_GAS_CONSTANT * t_src**2)
+    assert too_high == pytest.approx(leading, rel=0.1)
+
+
 def test_analysis_state_reduces_surface_pressure_with_surface_air(tmp_path):
     # End to end through the pipeline: the receipted ps adjustment equals
-    # the hypsometric reduction computed with the surface-interpolated Tv
-    # on the regridded source fields, not with the bottom source level.
+    # the hydrostatic move through the profile of the regridded source
+    # fields, not one with the bottom source level.
     cfg = _analysis_cfg(tmp_path)
     transform = build_transform(cfg)
     frame = _synthetic_frame(terrain_zonal_wavenumber=4)
@@ -350,7 +381,7 @@ def test_analysis_state_reduces_surface_pressure_with_surface_air(tmp_path):
     temperature[-1] += 25.0
     frame.fields["air_temperature"] = _Field(temperature)
     _state, phi_model, provenance = analysis_initial_state(cfg, transform, frame=frame)
-    assert provenance["surface_pressure_reduction"].startswith("hypsometric-virtual-temperature-interpolated")
+    assert provenance["surface_pressure_reduction"] == "hydrostatic-through-the-source-virtual-temperature-profile"
     regrid = _global_regridder(frame.latitude, frame.longitude, transform.grid)
     ps_src = regrid(frame.fields["surface_pressure"].values)
     phi_src = GRAVITY_M_S2 * regrid(frame.fields["terrain_height"].values)
@@ -358,9 +389,7 @@ def test_analysis_state_reduces_surface_pressure_with_surface_air(tmp_path):
     t_src = regrid(temperature)
     q_src = np.clip(regrid(frame.fields["specific_humidity"].values), 0.0, None)
     dphi = phi_src - transform.backend.to_numpy(phi_model)
-    with_surface_air = ps_src * np.exp(
-        dphi / (DRY_AIR_GAS_CONSTANT * surface_virtual_temperature(t_src, q_src, ln_source, ps_src))
-    ) - ps_src
+    with_surface_air = move_surface_pressure(ps_src, dphi, t_src, q_src, ln_source) - ps_src
     with_bottom_level = ps_src * np.exp(
         dphi / (DRY_AIR_GAS_CONSTANT * t_src[-1] * (1.0 + 0.608 * q_src[-1]))
     ) - ps_src

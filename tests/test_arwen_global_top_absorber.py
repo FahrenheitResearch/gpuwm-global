@@ -20,6 +20,7 @@ import pytest
 
 from arwen_global.config import load_config
 from arwen_global.configs_dir import config_root
+from conftest import as_0_5_3_text
 
 DAY = "arwen_global_gdas_t255_native_sl_si_24h"
 PINNED = json.loads((Path(__file__).parent / "data" / "config_hashes_0_4_0.json").read_text(encoding="utf-8"))
@@ -31,7 +32,7 @@ COLUMN_PA = np.array([120.0, 170.0, 240.0, 330.0, 460.0, 640.0, 900.0, 1500.0, 3
 
 def _with_sponge(tmp_path, block):
     path = tmp_path / f"{DAY}.toml"
-    path.write_text((config_root() / f"{DAY}.toml").read_text(encoding="utf-8") + "\n[sponge]\n" + block,
+    path.write_text(as_0_5_3_text((config_root() / f"{DAY}.toml").read_text(encoding="utf-8")) + "\n[sponge]\n" + block,
                     encoding="utf-8")
     return path
 

@@ -204,6 +204,16 @@ class WorldSun:
 
     # -- the geometry ---------------------------------------------------------
 
+    def _clock(self, valid_time: datetime) -> tuple[float, float]:
+        """The hour and day the geometry is read at: the model's own sun's
+        (:func:`arwen_global.sun.sun_clock`) on Earth's orbit and tilt, WRF's
+        circular orbit's for a world with another tilt or orbit."""
+        if self.orbit is None and self.obliquity_deg == EARTH_OBLIQUITY_DEG:
+            from ..sun import sun_clock
+
+            return sun_clock(valid_time)
+        return wrf_clock(valid_time)
+
     def equation_of_time_min(self, julian: float):
         """The equation of time in minutes: WRF's series on WRF's orbit, or
         this world's orbit's closed form (a NumPy float64 either way)."""
@@ -235,7 +245,7 @@ class WorldSun:
         (the radiation's float32; float64 when None).  ``start_time`` is the
         forecast's start instant, read only when the day is not 24 hours."""
         dtype = np.float64 if dtype is None else dtype
-        hour, julian = wrf_clock(valid_time)
+        hour, julian = self._clock(valid_time)
         declination = self.declination_rad(julian)
         equation = self.equation_of_time_min(julian)
         solar_minutes = 60.0 * (hour + hour_offset_seconds / 3600.0)
@@ -256,7 +266,7 @@ class WorldSun:
         overhead at ``valid_time`` (longitude in [-180, 180)).  The point
         where this sun's hour angle is zero (``start_time`` as in
         :meth:`cosine_zenith`)."""
-        hour, julian = wrf_clock(valid_time)
+        hour, julian = self._clock(valid_time)
         latitude = math.degrees(float(self.declination_rad(julian)))
         equation = float(self.equation_of_time_min(julian))
         extra = self._extra_minutes(valid_time, start_time, 0.0)

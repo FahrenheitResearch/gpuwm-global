@@ -34,6 +34,11 @@ BEFORE = PINNED["hashes_0_2_5"]
 DO_NOT_LOAD = set(PINNED["do_not_load"])
 #: The shipped configs that state the filter, by name.  T1023 only for now.
 SETS_THE_FILTER = {
+    # 0.5.4: the T127, T255 and T383 days, with the drag variance beside it
+    "arwen_global_gdas_t127_native_sl_si_24h",
+    "arwen_global_gdas_t255_native_sl_si_24h",
+    "arwen_global_gdas_t255_native_sl_si_24h_dayone",
+    "arwen_global_gdas_t383_native_sl_si_24h",
     "arwen_global_gdas_t1023_native_sl_si_24h",
     "arwen_global_gdas_t799_native_sl_si_wall",
     "arwen_global_gdas_t533_native_sl_si_24h",
@@ -43,6 +48,7 @@ SETS_THE_FILTER = {
 #: 0.5.1's experimental T639 day (the T533 day at truncation 639).
 SETS_THE_FILTER_SINCE = {"arwen_global_gdas_t639_native_sl_si_24h"}
 _KEY_LINE = re.compile(rf"^\s*{KEY}\s*=")
+_DRAG_VARIANCE_LINE = re.compile(r"^\s*orography_filter_drag_variance\s*=")
 #: The days 0.2.5 also gives the orographic drag after these hashes
 #: (tests/test_arwen_global_drag_default.py): it is taken back out too.
 DRAG_AFTER_THE_FIXTURE = {
@@ -76,6 +82,8 @@ def _off(tmp_path, name, spelling=None):
         if _KEY_LINE.match(line):
             if spelling is not None:
                 lines.append(f"{KEY} = {spelling}\n")
+            continue
+        if _DRAG_VARIANCE_LINE.match(line):  # 0.5.4's companion key goes with the filter
             continue
         if name in DRAG_AFTER_THE_FIXTURE and line.startswith("native_adapter_options = {"):
             assert line.count(_DRAG[0]) == 1, name

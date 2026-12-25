@@ -1,5 +1,225 @@
 # Changelog
 
+## 0.5.4
+
+Needs `gpuwm>=3.0.8,<3.2` and `gpuwm-data>=3.0.8,<3.2` (the PyTorch front
+needs gpuwm 3.0.9); the engine seam is pinned at gpuwm 3.1.0 and 3.0.19, and still at 3.0.16, 3.0.15, 3.0.14 and 3.0.12 (Fixed). The
+companion bundle carries ten Rust doors (v0.1.3), unchanged.
+
+### Changed
+
+- Every fast part of the atmosphere step is the default in fast numerics:
+  `SPECTRAL`, `TRACER_FIXER` and `SKIP_CHECKS` join the four 0.5.3 turned on
+  (`docs/ARWEN_GLOBAL.md`, "Fast parts"). The two that hold card memory,
+  `SPECTRAL` (its dense Legendre tables) and `TRACER_FIXER` (every species'
+  room and weight at once), run where the card holds them with the plan the
+  run has without them, at the same band count and with nothing more parked in
+  host memory. Elsewhere the part takes its earlier path and one console line
+  says why; no run is refused, banded or parked for a part nobody asked for.
+  Under `PHYSICS`, the carried physics that still computed in binary64 on a
+  default run now computes in binary32: Noah's energy residual, two
+  Grell-Freitas forcing lines, the ozone interpolation, and the orographic
+  drag's `powf` and height sum. Binary64 stays where it keeps the globe's mass
+  and water: the mass fixer's surface pressure, the water ledger and the
+  per-step diagnostic ledger; YSU and Morrison redo a value in binary64 only
+  where the binary32 one overflows. `ARWEN_GLOBAL_TURBO=0` is still the one
+  switch back; `ARWEN_GLOBAL_TURBO_<PART>=0` takes one part's earlier
+  path. Strict numerics and the adjoint doors take the earlier path without
+  being asked.
+  The engine's own `GPUWM_FAST_DEFAULTS=1`, the mark gpuwm's regional doors
+  set in their own processes, also turns on the engine's fast arithmetic in
+  the carried physics: with it in the environment the T255 day's 6 h
+  checkpoint differs from the default run's in 120 of 183 arrays. gpuwm-global
+  never sets it; a run without it is the default run.
+  The T255 L40 bench day from the GFS analysis of 2024-05-21 00Z
+  (`bench_t255_gdas_2024052100_48h`) through `run` to 18 h, against 0.5.3 on the same 96 GB card of compute capability 12.0,
+  the card held for each run, on a gpuwm 3.1 test build of 21 December 2026: a warm
+  median step of 242.2, 248.3 and 247.5 ms against 387.3 and 363.4 ms (32 to
+  37 % less); the last six forecast hours took 22.4 to 23.0 s against 26.3 to
+  31.7 s, or 90 to 92 s a forecast day at that rate against 105 to 127 s.
+  Live card memory 7.03 GiB against 6.56 GiB (the tables and the fixer's
+  rooms); held 7.94 GiB against 8.67 GiB.
+  The same day to 48 h, both runs scored against the same 2,588 to 2,664
+  ASOS stations a lead, the GFS analyses every 6 h and the IFS analyses every
+  12 h: no station RMSE differs from 0.5.3's by more than 0.02 at any lead
+  from 6 to 48 h. No distance from either analysis differs by more than 0.06:
+  that is 700 hPa relative humidity, in %; 500 hPa height differs by up to
+  0.03 m, and the rest by 0.01 or less. At 48 h, 0.5.4 against 0.5.3:
+  2 m temperature 2.56 / 2.56 K, 2 m dewpoint 3.69 / 3.69 K, 10 m wind
+  2.16 / 2.14 m/s, sea-level pressure 2.86 / 2.85 hPa. 500 hPa height from the
+  GFS analysis is 13.10 / 13.11 m and from the IFS analysis 14.90 / 14.87 m
+  (anomaly correlation 0.9848 and 0.9837, the same for both runs). The maps of 500 hPa height and
+  wind, sea-level pressure with 10 m wind, 2 m temperature, 10 m wind and
+  total precipitation at 24 and 48 h show the same systems in the same
+  places.
+- `go` and `run` start from any analysis and run any length. `go` on a
+  shipped day named by its name starts from the newest published GDAS cycle
+  and fetches it itself; `--cycle YYYY-MM-DDTHH` takes a cycle, `--cycle
+  config` the config's own day of record, `--hours` the length and `--source
+  era5` an ERA5 hour. `run`, and `go` on a TOML of one's own, keep the
+  config's analysis unless `--cycle` is given. The analysis lands in
+  `data/<source>-analysis/<YYYYMMDDHH>` (reused there; `--analysis-dir` moves
+  it) and the config the run took is written into `<outdir>/dated-config/`.
+  The README's route to the day of record reads `go ... --cycle config`.
+- The shipped semi-Lagrangian native days filter the analysis terrain and
+  set two cloud options. The T127, T255 (and its day-one day) and T383 days
+  state `orography_filter_half_degree` (93.94, 188.75 and 283.57, the half
+  degree that leaves a tenth of the terrain's amplitude at the truncation),
+  with `orography_filter_drag_variance = true` on T255 and T383; the T127 to
+  T1023 days set `morrison_droplet_number = "land_ocean"` and
+  `radiation_liquid_radius = "wrf_relcalc"` (`docs/albedo-fixes.md`). The
+  released T127 and T255 days drew the terrain's ripple as rows of rain cells
+  off Ecuador and closed 500 hPa contours over the northern Andes, and every
+  native day reflected too much sunlight. On the T255 day over five days
+  against IGRA2 radiosondes, Z500 RMSE at 24 / 48 / 72 / 96 / 120 h: from
+  GDAS 2026-01-15 00Z 15.46 / 23.49 / 28.20 / 36.51 / 48.59 m released,
+  15.29 / 21.88 / 27.32 / 34.86 / 47.68 m with the settings; from 2026-11-20
+  00Z 16.12 / 20.47 / 31.90 / 34.98 / 47.96 m and 16.05 / 19.92 / 30.57 /
+  33.19 / 45.17 m; from 2026-04-20 00Z 15.73 / 19.89 / 30.02 / 42.61 / 52.33 m
+  and 15.59 / 19.18 / 28.76 / 43.12 / 52.98 m (better to 72 h, about 1 % worse
+  at 96 and 120 h). Planetary albedo at 120 h 0.377 to 0.334, 0.380 to 0.337
+  and 0.354 to 0.323 (CERES-EBAF about 0.30). `orography_filter_half_degree =
+  0.0` with the drag variance line out, and the two cloud options at
+  `"fixed"` and `"scheme"`, give the 0.5.3 arithmetic. The bench days are
+  unchanged.
+- Global maps are drawn at the model's own spacing, never coarser than half a
+  degree. Every door wrote its tapes on 360 x 720 whatever the truncation, so
+  a T1023 (13.0 km) forecast was drawn at 55.6 km. `render`, `go` and
+  `export` now take the model's own Gaussian spacing (T127 and T63 keep 360 x
+  720; T255 384 x 768, T383 576 x 1152, T1023 1536 x 3072); `--nlat` and
+  `--nlon` ask for another grid on `render`, `export` and, new, `go`.
+  `run --tapes` writes on the same grid as `export` from the same checkpoint;
+  `--tape-nlat` and `--tape-nlon` still set it, and the receipt names it.
+
+### Added
+
+- EXPERIMENTAL, off by default: `ARWEN_GLOBAL_OWN_BOX_TERRAIN=1` gives the
+  orographic drag the sub-grid terrain statistics of each column's own box,
+  computed from the 30-second terrain, in place of WPS's 18 km set.
+
+### Fixed
+
+- The experimental regional frame moves the parent's surface pressure onto the
+  target's ground through the parent's own temperature profile. With one
+  temperature for the layer it came out 1.4 hPa too high where the grounds
+  differ by 1000 m, and the heights above with it.
+- Grell-Freitas convection dries the column by the water its heating condensed.
+  The scheme balances heat and vapour over the weight of the air; its drying was
+  laid on the dry air alone, 1 to 2 percent less than the heat it gave
+  (`ARWEN_GLOBAL_FIX_GF_WATER`).
+- Rain, snow and graupel on the maps and into the land are the water the column
+  lost. The microphysics kernels weigh a layer as p / (R_d T) dz, 1 to 3 percent
+  more than the dry air the model's water is held in, and that total was booked
+  (`ARWEN_GLOBAL_FIX_RAIN_MASS`).
+- The SA-TKE-EDMF suites deliver all of the surface's heat and evaporation. The
+  model divided both by the density of dry air at the column's pressure and
+  spread them over the weight of moist air, 0.6 to 1.0 percent short over warm
+  sea (`ARWEN_GLOBAL_FIX_EDMF_AIR_DENSITY`).
+- Heights of pressure surfaces on the maps were 4 to 5 m low at 500 hPa and
+  11 m low at 250 hPa over the sea on the default forty layers. A render tape's
+  `P` is now the pressure at the middle height of its layer, the height the map
+  reader pairs with it; half of the error, the reader's straight line between
+  two layers, remains.
+- Ice sheets, sea ice and lakes give up the energy the air takes from them. Their
+  skins were charged the surface layer's flux of potential temperature as if it
+  were energy, 12 percent too much at 680 hPa and 6 at 820 hPa
+  (`ARWEN_GLOBAL_FIX_ICE_LAKE_HEAT`).
+- All of the evaporation reaches the column. The boundary-layer schemes conserve
+  mixing ratio times the moist layer's mass and the water is counted on the dry
+  one, so 0.5 to 1.3 percent of every evaporation was lost
+  (`ARWEN_GLOBAL_FIX_PBL_WATER`).
+- High ground warms the air by all the heat its surface gives. Noah returns an
+  energy flux and YSU diffuses potential temperature, so the lowest layers took
+  that flux times the exner function of the ground: of 206.6 W/m2 at 565 hPa the
+  column gained 172.3. This is WRF's own hand-over
+  (`ARWEN_GLOBAL_FIX_LAND_HEAT`).
+- A start from an analysis keeps the analysis's heights over mountains. The
+  surface pressure was moved from the analysis's ground to the model's with the
+  temperature at the analysis's ground for the whole layer, which puts it too
+  high whichever ground is higher: 35 Pa at 500 m between them, 1.4 hPa at
+  1000 m. On the GDAS start of 2026-09-01 00Z at T255 the 500 hPa height was 4.8 m too
+  high over the 487 columns whose ground is 500 to 1000 m below the analysis's
+  and 16 m, 27.8 at worst, over the 22 beyond; it is within 0.02 m on average and 0.7 m at
+  worst. `ARWEN_GLOBAL_FIX_START_PRESSURE=0` and strict numerics keep the old move.
+- The off-centred semi-Lagrangian step no longer drags balanced flow. The linear
+  terms were weighed 0.55 and 0.45 at the two ends of a path and the nonlinear
+  residual, which holds the Coriolis force, one half and one half, so a parcel
+  met a pressure gradient from further along its path than the Coriolis force
+  that balances it: a drag of 0.05 dt f u^2 tan(lat) / a against the wind. An
+  exact steady rotation at 40 m/s lost 2.7e-4 of its angular momentum a day at
+  300 s and 7.8e-4 at 900 s; it loses 9e-6 and 2.2e-5.
+  `ARWEN_GLOBAL_FIX_OFF_CENTRING=0` and strict numerics keep the old weights.
+- The sun is where it is and as strong as measured. The radiation ran on WRF's
+  `radconst`: a circle from a fixed 22 March, up to 1.0 degree off in
+  declination (1 October), and 1370 W/m2, up to 10.5 W/m2 too much at the top
+  of the air. A day's mean sunlight was up to 8.6 of 206 W/m2 too little at
+  60 N (25 September) and 13.3 of 316 too much at 60 S (16 October). It is the
+  Astronomical Almanac's now, with 1361 W/m2 at one astronomical unit, in the
+  radiation, the update between its calls, the reference suite and the tapes.
+  `ARWEN_GLOBAL_FIX_SUN=0` and strict numerics keep WRF's.
+- `score` reads the IFS analyses the ECMWF open-data feed published from
+  2024-03-18 12Z on. The IFS row declared only the 14 pressure levels the
+  feed carries from 2026-05-13, so every earlier analysis refused
+  ("air_temperature vertical coverage mismatch; missing=[1000.0]", in Pa) and
+  the scorecard of any earlier day had no IFS row. The 13-level publication is
+  now an era ladder of the row. The feed's object also carries no orography
+  before 2024-12-03 00Z, and before 2024-11-12 12Z it writes its four soil
+  layers as depth-layer records of WMO and ECMWF local parameters. `score` now
+  reads a new row, `rw-wps-ecmwf-open-data-global-analysis-grib2` in
+  `data/package-mappings`. It is the forecast row with the engine oper row's
+  rule for absent terrain (each column's height at its surface pressure) and
+  its record aliases for the older soil spelling, and it has a composition
+  document beside it. The decode door (`mapped_source_compat.decode_through_engine`)
+  decodes any row with a composition beside it through the engine's composed
+  decode, with an input manifest written by the engine's own author. Its
+  receipt says whether the terrain was read or derived, and how many records
+  were read through an older spelling.
+  - Checked on the real 0 h files of 2024-05-21 12Z, 2024-11-20 00Z,
+    2025-06-01 00Z and 2026-12-19 00Z, on gpuwm 3.0.19 and a 3.1 test build.
+  - On the 2024-05-21 file the decoded soil temperature and moisture of all
+    four layers equal the file's records at 47.5N 8.5E, 40N 179.75E and
+    25S 135E.
+  - Its derived terrain differs from the published orography of 2026-12-19
+    by 2.08 m RMS over the globe, 3.28 m over land, and 43 m at most.
+  - On the 2026-12-19 file the new row and the forecast row decode the same
+    17 fields to identical arrays.
+  - Before 2024-03-18 12Z the soil is incomplete: three of the eight records
+    from 2024-03-06, and one (with 9 pressure levels) before. `score` names
+    those instants as missing IFS rows with that reason, instead of fetching
+    files it cannot read.
+  - The level lists, read from the feed's own index files, are in
+    `tests/test_arwen_global_ifs_open_data_ladders.py`.
+- `da fresh` reads the card before it fetches anything. The plain command runs
+  the ensemble filter, 32 T127 members under the T255 control; on a 16 GB card
+  it downloaded the analysis and the observations and then ran out of card in
+  the control's first hour. It now weighs the card's free memory against what
+  the command holds at its peak on that shape, measured on one 96 GB card from
+  GDAS 2026-11-20 00Z with one hourly cycle of iem-asos: the light method
+  (successive correction) 12.6 GiB, the 16-member filter 17.8 GiB. When the
+  filter does not fit and the command named neither `--filter` nor
+  `--members`, the analysis runs the light method, one line says why, and the
+  receipt's `defaults.card` keeps that line. A named filter or member count
+  that does not fit is refused before the download (exit 4), with what fits.
+- `score` on a day before last year no longer spends about 18 minutes
+  fetching radiosondes it cannot have. `rw_igra2` reads the IGRA2
+  year-to-date collection, which holds none of them, so the 2024-05-21 day
+  fetched every station's file and printed an empty radiosonde table with
+  no reason. Such a day now fetches nothing, and the table says "No
+  radiosonde rows" and why. So does a table that files no sounding at any
+  scored lead.
+- `gpuwm-global doctor` on an engine newer than its pins no longer exits 1.
+  Every engine release moves some of the pinned seam files, and from 0.4.0
+  each moved file was a gap with the advice to install the older engine
+  (0.5.3 on gpuwm 3.0.19: seven gaps, exit 1), although nothing was missing
+  and the run worked. A moved file is now a note naming the file and the
+  engine its bytes were measured on, and the closing line counts the moved
+  files beside "No gaps". A file the engine no longer has is still a gap: the
+  carried physics imports it. The seam is pinned at gpuwm 3.0.19 and 3.1.0 too,
+  so on those two every file reads as proven. The gap's advice names the
+  engine alone (`pip install "gpuwm==3.1.0"`). It also named
+  `gpuwm-data==3.1.0`, a release that does not exist, because gpuwm 3.1.0
+  takes gpuwm-data 3.0.19, so pip refused the advice.
+
 ## 0.5.3
 
 Needs `gpuwm>=3.0.8,<3.1` and `gpuwm-data>=3.0.8,<3.1` (the PyTorch front

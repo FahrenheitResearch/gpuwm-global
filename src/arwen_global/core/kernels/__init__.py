@@ -1,4 +1,5 @@
 from __future__ import annotations
+import re
 from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
@@ -94,9 +95,10 @@ def module_source(name: str) -> str:
 #: The compile options of a physics module under the experimental
 #: ``ARWEN_GLOBAL_TURBO_PHYSICS`` part (arwen_global.turbo): the sources'
 #: ``#ifdef ARWEN_GLOBAL_TURBO_PHYSICS`` branches (native binary32 in place
-#: of the glibc-exact float32 routines and of four binary64 spots).  Off by
-#: default; the default modules are compiled with the options below,
-#: unchanged.
+#: of the glibc-exact float32 routines and of four binary64 spots), and
+#: :func:`_turbo_source` for the rest.  On by default since 0.5.4; with
+#: ``ARWEN_GLOBAL_TURBO_PHYSICS=0`` the modules are compiled with the options
+#: below, unchanged.
 #:
 #: NOT --use_fast_math.  Its intrinsic transcendentals (``__expf``,
 #: ``__powf`` and the rest standing in for the library calls) shut Noah's
@@ -106,6 +108,42 @@ def module_source(name: str) -> str:
 #: +0.14 K 2 m temperature, -10 % convective rain over land at hour 6).
 #: Its flush-to-zero, division and square-root options alone moved nothing.
 TURBO_PHYSICS_OPTIONS = ("-std=c++17", "-DARWEN_GLOBAL_TURBO_PHYSICS=1")
+
+
+#: Binary64 spots of three sources that have no ``#ifdef`` of their own, and their binary32 form in the part's build.
+#: The files stay as they are: the adjoint's derivatives were generated from them and are refused when one changes.
+_GF_WIDE = """        dhdt[k] = gfk_d2f_rn(
+            DADD(DMUL(DMUL(GFS_CP_D, (double)rthblten[k]),
+                      (double)pi_a[k]),
+                 DMUL(GFS_XLV_D, (double)rqvblten[k])));
+        omeg[k] = gfk_d2f_rn(
+            DMUL(DMUL(-GFS_G_D, (double)rho[k]), (double)w[k]));
+"""
+_GF_NARROW = """        dhdt[k] = FADD(FMUL(FMUL((float)GFS_CP_D, rthblten[k]), pi_a[k]),
+                       FMUL((float)GFS_XLV_D, rqvblten[k]));
+        omeg[k] = FMUL(FMUL((float)-GFS_G_D, rho[k]), w[k]);
+"""
+
+
+def _turbo_source(name: str, source: str) -> str:
+    """``source`` as the ``ARWEN_GLOBAL_TURBO_PHYSICS`` build compiles it."""
+    if name == "noah":
+        # the surface energy balance's residual, a diagnostic
+        source, found = re.subn(r"\breslin = \(\(double\)[^;]*;", lambda m: m.group(0).replace("(double)", "(float)"), source)
+        expected = 3
+    elif name == "gf":
+        found, expected = source.count(_GF_WIDE), 1
+        source = source.replace(_GF_WIDE, _GF_NARROW)
+    elif name == "rrtmgp_gas":
+        # the ozone column rrtmgp.py hands over in binary32 under the part
+        wide = "const double* __restrict__ o3,"
+        found, expected = source.count(wide), 1
+        source = source.replace(wide, "const float* __restrict__ o3,")
+    else:
+        return source
+    if found != expected:
+        raise RuntimeError(f"{name}.cu changed: {found} of its {expected} binary64 spots were found")
+    return source
 
 
 def _turbo_physics() -> bool:
@@ -137,7 +175,7 @@ def _load_module_default(name: str):
 @lru_cache(maxsize=None)
 def _load_module_turbo(name: str):
     import cupy as cp
-    src = module_source(name)
+    src = _turbo_source(name, module_source(name))
     mod = cp.RawModule(code=src, options=TURBO_PHYSICS_OPTIONS,
                        name_expressions=None)
     mod.compile()
@@ -158,8 +196,6 @@ load_module.cache_info = _load_module_default.cache_info
 
 def _int_defines_source(name: str, defines: tuple[tuple[str, int], ...]):
     """Validate an integer tier and assemble its source: ``(src, tier)``."""
-    import re
-
     normalized = tuple((str(key), int(value)) for key, value in defines)
     if normalized != defines:
         raise TypeError("kernel integer defines must be canonical (str, int) pairs")
@@ -210,6 +246,7 @@ def _load_module_int_defines_turbo(
     import cupy as cp
 
     src, tier = _int_defines_source(name, defines)
+    src = _turbo_source(name, src)
     mod = cp.RawModule(code=src, options=TURBO_PHYSICS_OPTIONS,
                        name_expressions=None)
     mod.compile()

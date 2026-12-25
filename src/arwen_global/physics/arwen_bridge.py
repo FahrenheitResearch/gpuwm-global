@@ -252,7 +252,7 @@ class NativeArwenPhysicsBridge:
     consume_input_namespace = False
 
     def step(self, exchange: PhysicsExchange) -> PhysicsResult:
-        # EXPERIMENTAL (ARWEN_GLOBAL_TURBO_SKIP_CHECKS, arwen_global.turbo):
+        # ARWEN_GLOBAL_TURBO_SKIP_CHECKS (arwen_global.turbo):
         # the call's self-checks are skipped -- the exchange's validation,
         # the caller-mutation fingerprints (two passes over every prognostic,
         # surface and namespace array) and the result's shape and value

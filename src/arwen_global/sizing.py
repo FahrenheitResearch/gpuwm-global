@@ -427,7 +427,7 @@ def legendre_runtime_bytes(truncation: int, nlat: int, itemsize: int,
     return DEVICE_LEGENDRE_TABLES * (packed + scratch) * itemsize
 
 
-#: Dense Legendre layouts the experimental ``ARWEN_GLOBAL_TURBO_SPECTRAL``
+#: Dense Legendre layouts the ``ARWEN_GLOBAL_TURBO_SPECTRAL``
 #: contraction can hold (spectral.transform.BandedLegendreTable.
 #: dense_resident): the analysis table as read, the basis as read and
 #: transposed (synthesis and the vector analysis), the meridional
@@ -439,16 +439,79 @@ def turbo_spectral_dense_bytes(truncation: int, nlat: int, itemsize: int,
                                *, streaming: bool = False) -> int:
     """What ``ARWEN_GLOBAL_TURBO_SPECTRAL`` holds beside the packed tables:
     every dense layout it can read, ``(T+1)**2 x nlat`` elements each
-    (0.1 GB at T255 float32, 6.4 GB at T1023).  Zero when the part is not
-    asked for or the transform streams its tables (the part reads resident
+    (0.1 GB at T255 float32, 6.4 GB at T1023).  Zero when the part does not
+    run or the transform streams its tables (the part reads resident
     tables only).  Priced in the run door's figure, not in the calibrated
     fit: the fit's rows were measured without it."""
-    from .turbo import requested
-
-    if streaming or not requested("spectral"):
+    if streaming or not _turbo_spectral_asked():
         return 0
     t1 = int(truncation) + 1
     return TURBO_SPECTRAL_DENSE_LAYOUTS * t1 * t1 * int(nlat) * int(itemsize)
+
+
+def tracer_fixer_batch_bytes(cfg, estimate) -> int:
+    """What the default ``TRACER_FIXER`` part holds beside the species-by-
+    species fixer: room and weight for every advected species at once, where
+    the earlier path holds one species' pair.  An upper bound (every species
+    corrected in one stage): 0.88 GiB at T255 L40, where the day measured
+    0.56.  Zero unless the part runs by default: a run that asked for it by
+    name is priced as it was."""
+    from .turbo import by_default, requested
+
+    if requested("tracer_fixer") or not by_default("tracer_fixer"):
+        return 0
+    semilag = getattr(cfg, "semilag", None)
+    if semilag is None or str(getattr(
+            semilag, "tracer_scheme", "semi_lagrangian")) != "semi_lagrangian":
+        return 0
+    cells = int(estimate.nlev) * int(estimate.nlat) * int(estimate.nlon)
+    return 2 * len(GRID_TRACERS) * cells * int(estimate.float_itemsize)
+
+
+def settle_card_memory_parts(cfg, free_bytes: int | None, estimate=None
+                             ) -> dict[str, str]:
+    """Give the default fast parts that hold card memory
+    (``turbo.CARD_MEMORY_PARTS``) to this run where the card holds them.
+
+    A part stays on when the plan with it is the plan without it: it fits,
+    at the same band count and with nothing more parked in host memory.
+    Anywhere else the part takes its earlier path (``turbo.step_back``) and
+    the plan is the one the run had before the part was a default.
+    THE BREAKAGE THIS PREVENTS: at T1023 the SPECTRAL tables are 32 GB, so a
+    run that fits its card today would be refused, or banded and slower, for
+    a part nobody asked for.  A part asked for by name is not weighed here.
+    Returns the parts that stepped back and why."""
+    from . import turbo
+
+    for part in turbo.CARD_MEMORY_PARTS:
+        turbo.step_back(part, None)
+    parts = [part for part in turbo.CARD_MEMORY_PARTS
+             if not turbo.requested(part) and turbo.by_default(part)]
+    if not parts:
+        return {}
+    if estimate is None:
+        estimate = estimate_global_memory(cfg)
+    if estimate.backend != "cupy":
+        return {}
+    for part in parts:
+        turbo.step_back(part, "the card's free memory was not read")
+    if not free_bytes:
+        return turbo.stepped_back()
+    bare = plan_run_memory(cfg, free_bytes, estimate)
+    kept = (bare.bands, tuple(bare.spill_slices))
+    for part in parts:
+        if part == "tracer_fixer" and ((bare.bands or 1) > 1 or bare.spill_slices):
+            turbo.step_back(part, "this run holds the grid in latitude bands "
+                            "or in host memory, one species at a time")
+            continue
+        turbo.step_back(part, None)
+        plan = plan_run_memory(cfg, free_bytes, estimate)
+        if plan.fits and (plan.bands, tuple(plan.spill_slices)) == kept:
+            continue
+        turbo.step_back(
+            part, f"the card has {_format_bytes(int(free_bytes)).strip()} for "
+            "the run and does not hold it beside the forecast")
+    return turbo.stepped_back()
 
 
 def legendre_build_bytes(truncation: int, nlat: int, itemsize: int,
@@ -3177,12 +3240,13 @@ def plan_run_memory(cfg, free_bytes: int | None, estimate=None,
             card += kept_plans
         if pool:
             pool += kept_plans
-        # The experimental ARWEN_GLOBAL_TURBO_SPECTRAL part's dense tables,
-        # likewise on top of every figure: no row fitted or measured above
-        # held them.  Zero unless the part is asked for.
+        # The ARWEN_GLOBAL_TURBO_SPECTRAL part's dense tables, likewise on
+        # top of every figure: no row fitted or measured above held them.
+        # The default TRACER_FIXER part's batch of species beside them.
         turbo_dense = turbo_spectral_dense_bytes(
             int(estimate.truncation), int(estimate.nlat),
             int(estimate.float_itemsize), streaming=bool(estimate.streaming))
+        turbo_dense += tracer_fixer_batch_bytes(cfg, estimate)
         live += turbo_dense
         if card:
             card += turbo_dense
@@ -3731,9 +3795,11 @@ def _row_turbo_spectral(row: dict) -> bool:
 
 
 def _turbo_spectral_asked() -> bool:
-    from .turbo import requested
+    """Whether this process's runs hold the SPECTRAL part's tables: asked for
+    by name, or on by default (:func:`settle_card_memory_parts`)."""
+    from .turbo import by_default, requested
 
-    return requested("spectral")
+    return requested("spectral") or by_default("spectral")
 
 
 def _row_dense_bytes(row: dict, itemsize: int) -> int:
@@ -4643,6 +4709,9 @@ def run_memory_gate(cfg, *, probe=None, neighbours=None) -> dict:
             f"peak, no device (backend='numpy')"),
             "refuse": False, "free_bytes": None, "estimate": estimate,
             "plan": plan_run_memory(cfg, None, estimate)}
+    # Until the card has been read, the parts that hold card memory are on
+    # their earlier path; the reading below decides them.
+    settle_card_memory_parts(cfg, None, estimate)
     unfitted = above_fitted_domain(cfg, estimate.nlev)
     predicted = prediction_sentence(estimate)
     if probe is None:
@@ -4682,6 +4751,7 @@ def run_memory_gate(cfg, *, probe=None, neighbours=None) -> dict:
     # the run the band count exists to admit -- and print a number the run
     # was never going to reach.
     margin = shared_card_margin(neighbours)
+    settle_card_memory_parts(cfg, max(1, free - margin), estimate)
     margin_text = ""
     if margin:
         from .device_memory import neighbours_phrase

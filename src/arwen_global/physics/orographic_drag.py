@@ -121,10 +121,15 @@ def column_atmosphere(batch, dz) -> dict[str, object]:
     """
     xp = batch.xp
     arrays = batch.arrays
-    depth = xp.asarray(dz, dtype=xp.float64)
+    # Interface heights are summed in the word the physics fast part runs in
+    # (binary32 over 40 to 137 levels is right to a few millimetres).
+    from ..turbo import enabled
+
+    word = xp.float32 if enabled("physics") else xp.float64
+    depth = xp.asarray(dz, dtype=word)
     z_interface = xp.concatenate(
-        [xp.zeros((1,) + tuple(depth.shape[1:]), dtype=xp.float64),
-         xp.cumsum(depth, axis=0)], axis=0).astype(xp.float32)
+        [xp.zeros((1,) + tuple(depth.shape[1:]), dtype=word),
+         xp.cumsum(depth, axis=0)], axis=0).astype(xp.float32, copy=False)
     return {
         "u": arrays["u"], "v": arrays["v"],
         "temperature": xp.ascontiguousarray(arrays["theta"] * arrays["exner"]),

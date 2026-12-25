@@ -59,6 +59,15 @@ mode = "analysis"
 analysis_grib = "cases/baseline-2026090100/gdas.t00z.pgrb2.0p25.f000"
 analysis_mapping = "gdas-global"
 surface_water_kg_m2 = 500.0
+# The terrain filter and the drag variance, on from 0.5.4: unfiltered, the cut analysis terrain rings at
+# this truncation and the day drew the ripple as rows of rain cells off Ecuador and closed 500 hPa
+# contours over the northern Andes (docs/ARWEN_GLOBAL.md, "The terrain filter").  The half degree
+# leaves a tenth of the terrain's amplitude at the truncation
+# (spectral.orography_filter.default_orography_half_degree); the drag variance hands the terrain the
+# model no longer resolves to the orographic drag.  orography_filter_half_degree = 0.0 is the
+# unfiltered path.
+orography_filter_half_degree = 188.75
+orography_filter_drag_variance = true
 
 # start_time_utc matches the ingested GDAS cycle (2026-09-01 00Z, the
 # baseline case the scorecard chain reads), so the RRTMGP solar geometry
@@ -75,10 +84,14 @@ surface_water_kg_m2 = 500.0
 # spacing, and the Grell-Freitas cumulus scheme its scale-aware closure:
 # cumulus = "gf" is the adapter default (between YSU and Morrison, shallow
 # arm on), so it is not repeated in the options mapping below.
+# morrison_droplet_number = "land_ocean" and radiation_liquid_radius = "wrf_relcalc", on from 0.5.4:
+# the cloud droplet count over land and over sea, and WRF's droplet size for radiation, take the
+# planetary albedo from about 0.38 to about 0.34 over five days (CERES-EBAF about 0.30)
+# (docs/albedo-fixes.md).  "fixed" and "scheme" are the arithmetic before.
 [physics]
 mode = "arwen-native"
 native_adapter_name = "arwen-cuda-column-suite-v1"
-native_adapter_options = { acknowledgement = "device-pending-arwen-native-physics-v1", start_time_utc = "2026-09-01T00:00:00Z", radiation = "rrtmgp", radiation_interval_s = 3000.0, radiation_column_chunk = 12500, radiation_validation_mode = "fused", surface_layer = "sfclay", sfclay_option = 1, land_surface = "noah", land_surface_interval_s = 300.0, pbl = "ysu", ysu_topdown_pblmix = 1, microphysics = "morrison", morr_rimed_ice = 1, dx_m = 52100.0, orographic_drag = "kim-gwdo", cumulus = "ntiedtke" }
+native_adapter_options = { acknowledgement = "device-pending-arwen-native-physics-v1", morrison_droplet_number = "land_ocean", radiation_liquid_radius = "wrf_relcalc", start_time_utc = "2026-09-01T00:00:00Z", radiation = "rrtmgp", radiation_interval_s = 3000.0, radiation_column_chunk = 12500, radiation_validation_mode = "fused", surface_layer = "sfclay", sfclay_option = 1, land_surface = "noah", land_surface_interval_s = 300.0, pbl = "ysu", ysu_topdown_pblmix = 1, microphysics = "morrison", morr_rimed_ice = 1, dx_m = 52100.0, orographic_drag = "kim-gwdo", cumulus = "ntiedtke" }
 
 # The semi-Lagrangian core's own drain (config.SEMILAG_DIFFUSION_ORDER,
 # MEASURED 2026-09-07 on the dry T255 ladder): order 16 at 12 min at the

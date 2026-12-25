@@ -361,7 +361,7 @@ def fix_mass(
             and transform.backend.name == "cupy"
             and np.dtype(transform.backend.float_dtype) == np.float32
             and _turbo_enabled("tracer_fixer")):
-        # EXPERIMENTAL (ARWEN_GLOBAL_TURBO_TRACER_FIXER, arwen_global.turbo):
+        # ARWEN_GLOBAL_TURBO_TRACER_FIXER (arwen_global.turbo):
         # every species in one launch per stage, masses in binary64.
         from .tracer_fixer_cuda import fix_mass_batched
 

@@ -338,7 +338,7 @@ def test_the_cold_state_surface_pressure_is_the_movers_output(tmp_path):
     hypsometric step onto the spectrally resolved terrain, and nothing
     else."""
     from arwen_global.analysis_initial import (
-        _global_regridder, analysis_initial_state, surface_virtual_temperature,
+        _global_regridder, analysis_initial_state, move_surface_pressure,
     )
     from arwen_global.lnps_reference import LNPS_REFERENCE
     from arwen_global.runner import build_transform
@@ -353,11 +353,11 @@ def test_the_cold_state_surface_pressure_is_the_movers_output(tmp_path):
     phi_src = GRAVITY_M_S2 * regrid(frame.fields["terrain_height"].values)
     host = transform.backend.to_numpy
     levels = np.asarray(frame.vertical_values, dtype=np.float64)
-    tv = surface_virtual_temperature(
+    expected = move_surface_pressure(
+        ps_src, phi_src - host(phi_model),
         regrid(frame.fields["air_temperature"].values),
         np.clip(regrid(frame.fields["specific_humidity"].values), 0.0, None),
-        np.log(levels), ps_src)
-    expected = ps_src * np.exp((phi_src - host(phi_model)) / (DRY_AIR_GAS_CONSTANT * tv))
+        np.log(levels))
     truncated = np.exp(host(transform.inverse(transform.forward(
         np.log(expected) - LNPS_REFERENCE))) + LNPS_REFERENCE)
     ps0 = np.exp(host(transform.inverse(state.atmosphere.log_surface_pressure)))

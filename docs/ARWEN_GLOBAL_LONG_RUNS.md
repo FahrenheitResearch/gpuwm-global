@@ -851,7 +851,7 @@ line before the options (136 of 136 arrays, same config hash).
   0 C all winter.
 - There is no ocean below the surface, no sea-ice growth or melt from the
   model's fluxes, and no aerosol.
-- The solar constant is WRF's 1370 W/m2 times the eccentricity factor.
+- The sun is the Astronomical Almanac's, 1361 W/m2 at one astronomical unit, without a solar cycle.
 - Orographic gravity-wave drag is a native option, `orographic_drag =
   "kim-gwdo"`, off by default and on in the shipped T255 and T383 forecast
   days since 0.2.3; non-orographic drag is absent.  The only

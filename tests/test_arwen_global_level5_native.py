@@ -36,6 +36,14 @@ FAKE_GSW = 132.0
 FAKE_GLW = 300.0
 
 
+@pytest.fixture(autouse=True)
+def _a_forecast_process(monkeypatch):
+    """An adjoint test earlier in the session leaves the earlier path selected for its process."""
+    from arwen_global import turbo
+
+    monkeypatch.setattr(turbo, "_EARLIER_PATH", False)
+
+
 def _options():
     return {
         "acknowledgement": NATIVE_PHYSICS_ACKNOWLEDGEMENT,
@@ -1164,11 +1172,12 @@ def test_precipitation_consumed_by_noah_is_debited_from_the_reservoir():
     # atmosphere on every call, and the second land call consumed the two
     # queued totals (2 x 0.4) into canwat (0.5, the cap) + snow (0.3).
     assert leftovers == pytest.approx([0.0, 0.0, 0.0], abs=1.0e-9)
-    assert booked == pytest.approx([0.0, 0.8], abs=1.0e-6)
+    # The rain booked is the water the column lost (rain_mass): 0.8 to float32's steps in its vapour.
+    assert booked == pytest.approx([0.0, 0.8], abs=1.0e-4)
     canwat = np.asarray(third.physics_state.arrays["noah_canwat"], np.float64)
     snow = np.asarray(third.physics_state.arrays["noah_snow"], np.float64)
     assert np.allclose(canwat[land], 0.5, atol=1.0e-6)
-    assert np.allclose(snow[land], 0.3, atol=1.0e-6)
+    assert np.allclose(snow[land], 0.3, atol=1.0e-4)
 
     # The repair the gate tracker reads stays at fp32 quantization scale
     # (the defect read the whole consumed interval, 0.8 here).
@@ -2123,7 +2132,9 @@ def test_land_columns_hand_ysu_the_land_surface_fluxes_on_every_call():
     # Every YSU call saw Noah's fluxes on land and sfclay's on water; the
     # defect showed sfclay's sentinel on land on the 3 repeated calls.
     for seen in ysu_seen:
-        assert seen["land_hfx"] == (NOAH_SENTINEL_HFX, NOAH_SENTINEL_HFX), seen
+        # Noah's own flux, as one of potential temperature (physics/pbl_budget.py): at the smoke state's 1000 hPa the
+        # two are one number to rounding.
+        assert seen["land_hfx"] == pytest.approx((NOAH_SENTINEL_HFX, NOAH_SENTINEL_HFX), rel=1e-5), seen
         assert seen["land_qfx"] == pytest.approx(
             (NOAH_SENTINEL_QFX, NOAH_SENTINEL_QFX), rel=1.0e-6
         )
@@ -2323,6 +2334,8 @@ def test_cumulus_tendencies_integrate_into_the_column_with_the_exner_invariant()
         _options(), array_module=np, modules=_fake_modules(cumulus=convection)
     )
     result = suite.step(exchange)
+    batch = NativeColumnBatch.from_exchange(exchange, np)
+    dry = np.asarray(batch.dry_fraction, np.float64)
     # theta: dt * rate, plus the fake Morrison's 0.125 K at column (0, 0).
     dtheta = np.asarray(result.theta[-1], np.float64) - np.asarray(exchange.theta[-1], np.float64)
     expected = np.full(dtheta.shape, dt * heating)
@@ -2330,16 +2343,16 @@ def test_cumulus_tendencies_integrate_into_the_column_with_the_exner_invariant()
     assert np.allclose(dtheta, expected, atol=2.0e-5)
     # water: the rates act on the kernel-side mixing ratios and come back
     # as the model's specific humidity through the bridge's own inverse.
-    batch = NativeColumnBatch.from_exchange(exchange, np)
+    # Grell-Freitas forms its heating and its water with one mass, dp / g, so
+    # its water comes back over the dry part of it.
     r_v = np.asarray(batch.arrays["qv"], np.float64)
     r_c = np.asarray(batch.arrays["qc"], np.float64)
     r_i = np.asarray(batch.arrays["qi"], np.float64)
-    r_v[0] += dt * drying
-    r_c[1] += dt * detrain_c
-    r_i[2] += dt * detrain_i
+    r_v[0] += dt * drying / dry[0]
+    r_c[1] += dt * detrain_c / dry[1]
+    r_i[2] += dt * detrain_i / dry[2]
     # Back at the INBOUND dry fraction (native_batch docstring;
     # fix/water-divisor): q_x = r_x d_in.
-    dry = np.asarray(batch.dry_fraction, np.float64)
     assert np.allclose(np.asarray(result.qv)[::-1], r_v * dry, rtol=1.0e-6, atol=1.0e-12)
     assert np.allclose(np.asarray(result.qc)[::-1], r_c * dry, rtol=1.0e-6, atol=1.0e-12)
     assert np.allclose(np.asarray(result.qi)[::-1], r_i * dry, rtol=1.0e-6, atol=1.0e-12)

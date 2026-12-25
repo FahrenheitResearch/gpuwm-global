@@ -1,22 +1,29 @@
-"""The atmosphere's fast parts: four on by default, three opt-in.
+"""The atmosphere's fast parts, all of them on by default.
 
 Each part below trades the earlier arithmetic for a faster form whose
 values differ from it at rounding level or a little beyond.
 
-THE DEFAULT PARTS (:data:`DEFAULT_PARTS`, since 0.5.3): ``PHYSICS``,
-``POSITIVITY``, ``SPONGE`` and ``LIPSCHITZ`` run in a default fast-numerics
-run.  The earlier arithmetic of each stays behind its switch:
-``ARWEN_GLOBAL_TURBO=0`` takes it for all four, and the part's own variable
-set to ``0`` (``ARWEN_GLOBAL_TURBO_PHYSICS=0``) for that part; strict
-numerics takes it for all four without being asked; and so does every
+THE DEFAULT (:data:`DEFAULT_PARTS`): every part runs in a fast-numerics run
+with nothing set (``PHYSICS``, ``POSITIVITY``, ``SPONGE`` and ``LIPSCHITZ``
+since 0.5.3, all seven since 0.5.4).  The earlier arithmetic of each stays
+behind its switch: ``ARWEN_GLOBAL_TURBO=0`` takes it for all, and the part's
+own variable set to ``0`` (``ARWEN_GLOBAL_TURBO_PHYSICS=0``) for that part;
+strict numerics takes it for all without being asked; and so does every
 adjoint door, for the rest of its process (:func:`select_earlier_path`),
-because the derivatives are of the earlier step.  With all four on the
-earlier path the run is 0.5.2's default run, word for word.
+because the derivatives are of the earlier step.  With all on the earlier
+path the run is 0.5.2's default run, word for word.
 
-THE OPT-IN PARTS: ``SPECTRAL``, ``TRACER_FIXER`` and ``SKIP_CHECKS`` run only
-when asked.  ``ARWEN_GLOBAL_TURBO=1`` turns every part on (and the dynamic
-ocean's fast switches, which read the umbrella from here);
-``ARWEN_GLOBAL_TURBO_<PART>=1`` turns on one.
+TWO PARTS HOLD CARD MEMORY (:data:`CARD_MEMORY_PARTS`): ``SPECTRAL`` its dense
+tables and ``TRACER_FIXER`` every species' room and weight at once.  The run
+door gives them to a run only where the card holds them with the plan it would
+take without them; elsewhere the part takes its earlier path
+(:func:`step_back`), one console line says why, and the run is never refused,
+banded or spilled for a part nobody asked for
+(``sizing.settle_card_memory_parts``).
+
+``ARWEN_GLOBAL_TURBO=1`` asks for every part by name (and for the dynamic
+ocean's fast switches, which read the umbrella from here), the two above
+whatever they hold; ``ARWEN_GLOBAL_TURBO_<PART>=1`` asks for one.
 
 THE ONE READING of a switch, here and in the dynamic ocean: on when set to
 ``1``, off when set to anything else, the default when unset or empty.  The
@@ -82,11 +89,18 @@ PARTS: dict[str, tuple[str, str]] = {
 }
 
 
-#: The parts a default fast-numerics run takes (see the module text): the
-#: four whose forecasts against observations measured no loss on the T255 L40
-#: GFS 2024-05-21 00Z 48 h case, on two card types, against the spread of
+#: The parts a default fast-numerics run takes (see the module text): all of
+#: them.  Against observations over the T255 L40 GFS 2024-05-21 00Z 48 h case,
+#: on two card types, none measured a loss outside the spread of
 #: same-precision rounding perturbations of the same case.
-DEFAULT_PARTS: tuple[str, ...] = ("physics", "positivity", "sponge", "lipschitz")
+DEFAULT_PARTS: tuple[str, ...] = tuple(PARTS)
+
+#: The default parts that hold card memory the earlier path does not.
+CARD_MEMORY_PARTS: tuple[str, ...] = ("spectral", "tracer_fixer")
+
+#: Default parts this run takes the earlier path for, and why
+#: (:func:`step_back`, set by the run door for :data:`CARD_MEMORY_PARTS`).
+_STEPPED_BACK: dict[str, str] = {}
 
 #: Set by :func:`select_earlier_path` (an adjoint door): the default parts
 #: take their earlier path for the rest of the process.
@@ -144,7 +158,7 @@ def by_default(part: str) -> bool:
     not in a process an adjoint door has opened."""
     if part not in PARTS:
         raise KeyError(f"no turbo part {part!r}; the parts are {', '.join(PARTS)}")
-    if part not in DEFAULT_PARTS or _EARLIER_PATH:
+    if part not in DEFAULT_PARTS or _EARLIER_PATH or part in _STEPPED_BACK:
         return False
     if _off(PARTS[part][0]) or _off(UMBRELLA):
         return False
@@ -160,6 +174,27 @@ def earlier_path_parts() -> tuple[str, ...]:
     """The default parts this run takes the earlier path for (set to ``0``,
     strict numerics, or an adjoint door)."""
     return tuple(part for part in DEFAULT_PARTS if not requested(part) and not by_default(part))
+
+
+def step_back(part: str, reason: str | None) -> None:
+    """The run door's decision for a default part that holds card memory:
+    with a ``reason`` the part takes its earlier path from here on, with
+    None it runs again.  A part asked for with ``1`` runs whatever is
+    recorded here."""
+    if part not in PARTS:
+        raise KeyError(f"no turbo part {part!r}; the parts are {', '.join(PARTS)}")
+    if reason is None:
+        _STEPPED_BACK.pop(part, None)
+    else:
+        _STEPPED_BACK[part] = str(reason)
+
+
+def stepped_back() -> dict[str, str]:
+    """The default parts the run door took back, and why, for a run that
+    would otherwise take them."""
+    return {} if _EARLIER_PATH or _strict() else {
+        part: why for part, why in _STEPPED_BACK.items()
+        if not requested(part) and not _off(PARTS[part][0]) and not _off(UMBRELLA)}
 
 
 def select_earlier_path() -> None:
@@ -200,7 +235,7 @@ def refuse_under_strict() -> None:
         names = ", ".join(asked_variables())
         raise TurboRefused(
             f"{names} asked for under strict numerics (GPUWM_NUMERICS=strict "
-            "or GPUWM_WRF_EXACT=1): the experimental fast parts change the "
+            "or GPUWM_WRF_EXACT=1): the fast parts change the "
             "forecast's words and strict numerics is the word-for-word proof "
             "mode; unset them or run fast numerics"
         )
@@ -225,20 +260,25 @@ def receipt() -> dict[str, object]:
         "variables": {PARTS[part][0]: _on(PARTS[part][0]) for part in parts},
         "default_parts": list(default_parts_in_effect()),
         "earlier_path": list(earlier_path_parts()),
+        "stepped_back": stepped_back(),
     }
 
 
 def console_line() -> str | None:
-    """The one console line a run under a fast part prints before its first
-    step, or None when no part is asked for (a default run prints nothing
-    new): how many parts, that they are experimental, and the variables."""
+    """The one console line about the fast parts a run prints before its
+    first step: the parts asked for by name, or a default part on its earlier
+    path because the card does not hold it, and why.  None for a run that
+    takes every part with nothing set."""
     parts = requested_parts()
-    if not parts:
-        return None
-    noun = "part" if len(parts) == 1 else "parts"
-    return (f"turbo: {len(parts)} experimental fast {noun} on "
-            f"({', '.join(parts)}; set by {', '.join(asked_variables())}); "
-            "the forecast's values differ from the default run's")
+    if parts:
+        noun = "part" if len(parts) == 1 else "parts"
+        return (f"turbo: {len(parts)} fast {noun} asked for by name "
+                f"({', '.join(parts)}; set by {', '.join(asked_variables())})")
+    back = stepped_back()
+    if back:
+        return "turbo: " + "; ".join(
+            f"{part} takes its earlier path: {why}" for part, why in back.items())
+    return None
 
 
 def checkpoint_record() -> dict[str, object] | None:
@@ -262,7 +302,7 @@ def derivative_refusal(door: str) -> str | None:
     if not requested_parts():
         return None
     return (
-        f"{', '.join(asked_variables())} set: the experimental fast parts "
+        f"{', '.join(asked_variables())} set: the fast parts "
         "change the forward step, and the derivatives are of the earlier "
         f"step, so {door} under them would not be the derivative of the run; "
         "unset them for the adjoint doors"
@@ -270,6 +310,7 @@ def derivative_refusal(door: str) -> str | None:
 
 
 __all__ = [
+    "CARD_MEMORY_PARTS",
     "DEFAULT_PARTS",
     "PARTS",
     "UMBRELLA",
@@ -287,6 +328,8 @@ __all__ = [
     "requested",
     "requested_parts",
     "select_earlier_path",
+    "step_back",
+    "stepped_back",
     "switch_off",
     "switch_on",
     "umbrella_on",

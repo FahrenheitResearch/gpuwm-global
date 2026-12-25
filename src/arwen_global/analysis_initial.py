@@ -26,6 +26,7 @@ import numpy as np
 from arwen_global.spectral.orography_filter import filter_orography_coefficients
 from arwen_global.spectral.vector import VorticityDivergenceOperator
 
+from .corrections import enabled
 from .constants import GRAVITY_M_S2, KAPPA, REFERENCE_PRESSURE_PA
 from .state import ArwenGlobalState, MoistHybridState, PhysicsState, SurfaceState
 from .surface_seeding import (
@@ -1160,6 +1161,34 @@ def surface_virtual_temperature(temperature_src, humidity_src, ln_source, ps_src
     return temperature * (1.0 + 0.608 * humidity)
 
 
+def move_surface_pressure(ps_src, phi_difference, temperature_src, humidity_src, ln_source):
+    """The analysis's surface pressure on ground ``phi_difference`` (J/kg) lower than its own.
+
+    Hydrostatic: phi_difference = R int Tv dlnp from ln ps_src to ln ps.  The
+    integral is the analysis's own profile, by Simpson's rule over the layer
+    and iterated on the unknown end, so the column above keeps its heights:
+    the model fills those levels from the same profile.  Until 0.5.4 the
+    whole layer took the temperature at the analysis's surface
+    (``ARWEN_GLOBAL_FIX_START_PRESSURE=0`` and strict numerics still do).
+    That is the warm end of a layer that is cut away and the cold end of one
+    that is added, so the pressure came out too high both ways, by the square
+    of the difference: 35 Pa at 500 m and 1.4 hPa at 1000 m.  On the GDAS
+    start of 2026-09-01 00Z at T255 the 500 hPa surface stood 4.8 m too high
+    over the 487 columns whose ground is 500 to 1000 m below the analysis's
+    and 16 m (27.8 at worst) over the 22 beyond that.
+    """
+    surface = surface_virtual_temperature(temperature_src, humidity_src, ln_source, ps_src)
+    ps = ps_src * np.exp(phi_difference / (DRY_AIR_GAS_CONSTANT * surface))
+    if not enabled("start_pressure"):
+        return ps
+    for _ in range(4):
+        middle, end = (surface_virtual_temperature(temperature_src, humidity_src, ln_source, at)
+                       for at in (np.sqrt(ps_src * ps), ps))
+        mean = (surface + 4.0 * middle + end) / 6.0
+        ps = ps_src * np.exp(phi_difference / (DRY_AIR_GAS_CONSTANT * mean))
+    return ps
+
+
 #: The module and function the world hook calls (package 1.1 owns them;
 #: later packages extend the dispatch inside, never this hook).  Contract:
 #: ``edit_frame(frame, world, *, levels_pa, grid) -> (frame, record)``.
@@ -1406,10 +1435,8 @@ def analysis_initial_state(cfg, transform, frame=None, statics=None,
     # The model's terrain is the spectrally resolved version of the analysis
     # orography; surface pressure moves hypsometrically onto it so the lowest
     # layers stay hydrostatically consistent with the smoothed mountains.
-    # The reduction integrates over the air at the source surface, so its
-    # virtual temperature is interpolated to ps_src (see
-    # surface_virtual_temperature for why the bottom source level is not
-    # that air).
+    # The move integrates over the analysis's own column between the two
+    # grounds (move_surface_pressure).
     phi_src = GRAVITY_M_S2 * terrain_src
     # [initial] orography_filter_half_degree (experimental, 0 = off): an
     # isotropic spectral filter on the resolved terrain, half amplitude at
@@ -1434,12 +1461,8 @@ def analysis_initial_state(cfg, transform, frame=None, statics=None,
         transform.forward(phi_transform), transform, orography_n0)
     phi_model = transform.backend.to_numpy(transform.inverse(phi_spec))
     ln_source = np.log(levels)
-    virtual_surface = surface_virtual_temperature(
-        temperature_src, humidity_src, ln_source, ps_src
-    )
-    ps_model = ps_src * np.exp(
-        (phi_src - phi_model) / (DRY_AIR_GAS_CONSTANT * virtual_surface)
-    )
+    ps_model = move_surface_pressure(
+        ps_src, phi_src - phi_model, temperature_src, humidity_src, ln_source)
 
     pressure = cfg.vertical.pressure(ps_model, transform.backend)
     p_full = transform.backend.to_numpy(pressure["p_full"])
@@ -1784,6 +1807,7 @@ def analysis_initial_state(cfg, transform, frame=None, statics=None,
             "min": float(np.min(ps_model - ps_src)),
         },
         "surface_pressure_reduction": (
+            "hydrostatic-through-the-source-virtual-temperature-profile" if enabled("start_pressure") else
             "hypsometric-virtual-temperature-interpolated-in-ln-p-to-"
             "source-surface-pressure"
         ),
@@ -1876,6 +1900,7 @@ __all__ = [
     "PACKAGE_OWN_MAPPINGS_DIR",
     "resolve_analysis_mapping",
     "resolve_analysis_mapping_row",
+    "move_surface_pressure",
     "surface_virtual_temperature",
     "WORLD_FRAME_EDITOR",
     "edit_frame_for_world",

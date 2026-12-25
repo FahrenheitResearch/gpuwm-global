@@ -54,9 +54,10 @@ def map_source_label(tapes=()) -> str:
     engine's version ("WOOF 3.0.3" on gpuwm 3.0.3), which names neither the
     model that made the forecast nor a release of it.
 
-    The renderer titles every map with the TAPE's spacing, "Δx 55.589 km"
-    on the default 0.5 degree tape whatever the truncation (T63's maps
-    carried it too).  That number is right for the renderer's derivatives
+    The renderer titles every map with the TAPE's spacing: "Δx 55.589 km"
+    on the 0.5 degree tape every truncation was drawn on before 0.5.4, and
+    the model's own spacing since (:func:`wrfout_export.map_grid_shape`;
+    T127 and T63 keep 0.5 degree).  That number is right for the renderer's derivatives
     and is the spacing the picture is drawn at, so it stays; this line adds
     the model's own grid beside it, read from the tapes
     (``wrfout_export.TRUNCATION_ATTR``): "ArWen Global 0.5.1, T255 52.1 km
@@ -148,12 +149,7 @@ def add_render_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--size", default="1600x1000", metavar="WxH",
         help="picture size in pixels (default 1600x1000)")
-    parser.add_argument(
-        "--nlat", type=int, default=360,
-        help="latitude points of the export grid (default 360)")
-    parser.add_argument(
-        "--nlon", type=int, default=720,
-        help="longitude points of the export grid (default 720)")
+    add_map_grid_arguments(parser)
     parser.add_argument(
         "--bbox", type=float, nargs=4, default=None,
         metavar=("LAT_MIN", "LAT_MAX", "LON_MIN", "LON_MAX"),
@@ -453,6 +449,19 @@ def _parse_size(spec: str) -> tuple[int, int]:
     except ValueError:
         raise ValueError(
             f"--size {spec!r} is not WxH, for example 1600x1000") from None
+
+
+def add_map_grid_arguments(parser: argparse.ArgumentParser) -> None:
+    """``--nlat`` and ``--nlon``, the grid the maps are drawn on, for ``render`` and ``go``."""
+    parser.add_argument(
+        "--nlat", type=int, default=None,
+        help="latitude points of the grid the maps are drawn on (default: the "
+             "model's own spacing, never coarser than half a degree: 360 at "
+             "T127, 576 at T383, 1536 at T1023; --nlon follows at twice it)")
+    parser.add_argument(
+        "--nlon", type=int, default=None,
+        help="longitude points of that grid (default: the model's own, never "
+             "below 720; --nlat follows at half it)")
 
 
 def render(args: argparse.Namespace) -> int:

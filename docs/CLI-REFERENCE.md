@@ -213,8 +213,8 @@ the tool after changing an option and commit what it writes.
 | `--overwrite` | replace this run's own files in --outdir; without it an existing output is refused rather than half-rewritten |  |
 | `--until-s` `UNTIL_S` | stop the integration at this model time in seconds from the run's start instead of the config's duration_s (a cycling segment: the next segment restarts from the checkpoint this one ends on); the config identity is unchanged and the receipt records the segment end |  |
 | `--tapes` `DIR` | also write the wrfout tape of every checkpoint this run writes into DIR, from the run's own state and beside the forecast: the same file `export` writes from that checkpoint, without a second process; a tape that fails is reported and left to `export`, and a run whose state is parked in host memory or spread over cards writes none; outside the config identity |  |
-| `--tape-nlat` `TAPE_NLAT` | latitude points of the --tapes grid (default 360, as export's --nlat) | `360` |
-| `--tape-nlon` `TAPE_NLON` | longitude points of the --tapes grid (default 720, as export's --nlon) | `720` |
+| `--tape-nlat` `TAPE_NLAT` | latitude points of the --tapes grid (default: the model's own spacing, never coarser than half a degree, as export's --nlat) |  |
+| `--tape-nlon` `TAPE_NLON` | longitude points of the --tapes grid (default: the model's own, never below 720, as export's --nlon) |  |
 | `--profile-steps` `PROFILE_STEPS` | time every operator of this many steps (after --profile-warmup unprofiled ones) on the host and on the device stream, write profile.json beside the receipt and print the table; the run itself is unchanged (default 0, off) | `0` |
 | `--profile-warmup` `PROFILE_WARMUP` | steps left unprofiled before the profiled window (default 2: table builds, kernel compiles and the allocator's first shapes are not a step's steady cost) | `2` |
 | `--surface-series` `NPZ` | follow this dated SST / sea-ice series (built by `gpuwm-global surface-series`): the SST every step, the sea ice at each record, the greenness daily; overrides [surface_update] series. Without one the surface holds its cold-start values |  |
@@ -222,6 +222,10 @@ the tool after changing an option and commit what it writes.
 | `--write-forcing-record` `OUT.npz[:OPTIONS]` | write a record of this run's own low degrees for --forcing (options: degree (42), every_h (the output interval), fields (all five), dtype (complex128 or complex64)); off by default |  |
 | `--coupled-ocean` `CASE_DIR` | experimental, off by default: couple the gpuwm-ocean ocean and sea ice (pip install "gpuwm-global[ocean]") to this run's atmosphere; CASE_DIR is a gpuwm-ocean real-Earth case (gpuwm-ocean init); couples every 1800 s with 900 s ocean steps ([ocean] coupled_interval_s / coupled_dt_ocn_s in the TOML set others) |  |
 | `--coupled-ocean-rivers` `{routed,table}` | experimental, off by default: where the coupled ocean's river water comes from; routed (the default: the atmosphere's land outflow, routed to the nearest ocean columns) or table (the case's river table, gpuwm-ocean init --runoff dai2017; the routed outflow is then not handed over); [ocean] coupled_ocean_rivers in the TOML |  |
+| `--cycle` `CYCLE` | the analysis the forecast starts from: newest (the newest published GDAS cycle), a cycle YYYY-MM-DDTHH (GDAS runs at 00, 06, 12 and 18Z; ERA5 any hour), or config (the analysis and instant the config names); fetched by the door into --analysis-dir and reused there (default: the config's own) |  |
+| `--hours` `HOURS` | forecast length in hours (default: the config's duration_s; the shipped days run 24) |  |
+| `--source` `{gdas,era5}` | gdas: the NCEP GDAS 0.25-degree analysis; era5: ECMWF ERA5 from Google's public ARCO store, any hour from 1940 to about six days ago, no key (needs --cycle YYYY-MM-DDTHH) (default gdas) |  |
+| `--analysis-dir` `DIR` | where the fetched analysis lands (default data/<source>-analysis/<YYYYMMDDHH>) |  |
 | `--latitude-bands` `N` | how many latitude bands grid space is streamed through (config [memory].latitude_bands, default 0 = the sizer chooses): 1 is the resident run, and above one every grid-space operator of the step runs a band at a time while spectral space stays whole. The Legendre contraction keeps K = N = nlat at every band count, so the band count changes no arithmetic and enters no identity: a banded run shares a config hash, a checkpoint lineage and a receipt with the resident run and reproduces its checkpoints byte for byte. It buys capacity, not speed: a truncation the card cannot hold resident runs, and one that fits gains nothing. NOTHING HAS TO BE SET: with no memory flag and no [memory] table the sizer reads the card first and chooses this and the host tier together, and the receipt's 'sizer' block says what it chose and why |  |
 | `--host-spill` `{auto,on,off}` | whether the persistent grid state -- the ten grid tracers, the surface reservoirs and the native physics namespace -- lives in pinned host memory instead of on the card (config [memory].host_spill, default 'auto'). It reaches the card only as the copy its consumer builds anyway, so what stops existing is the original standing beside that copy for the life of the run. 'auto' parks the minimum the predicted peak needs, coldest slice first; 'on' parks all three; 'off' keeps every slice on the card. Memory only, same bits: a spilled run reproduces the resident run's checkpoints byte for byte and shares its config hash. WHAT IT BUYS, MEASURED 2026-09-06 at the ten-step probe of record with nothing set: T383 L40 (34.7 km) starts, fits and reports on a 16 GB RTX 5070 Ti, which it does not do resident at any radiation chunk, and T533 L40 (25.0 km) on a 32 GB RTX 5090, which ran out of memory at step 1 before this work. T533 on a 16 GB card, and T799 on either, are refused at the door by name |  |
 | `--cards` `P` | how many GPUs share the band schedule (config [memory].cards, default 1). Grid space is partitioned by latitude band and spectral space is replicated; in the default 'gather' exchange the waist rows cross the wire and the Legendre contraction still runs at K = N = nlat on every card, so two cards return the single-card answer bit for bit. Every rank needs --card-rank and the same --card-addresses list. A link slower than the 2.0 GB/s the two-card speed figures assume does not fail the run: its receipt carries the measured rate and a named warning, and no two-card speedup is claimed |  |
@@ -655,8 +659,8 @@ The ocean-only run forced by GODAS pentad fluxes. RESUMES BY DEFAULT: a run into
 | `config` (positional) | the experiment TOML the checkpoints were run under, or a shipped experiment's bare name |  |
 | `checkpoints` (positional) | checkpoints to export, one tape each, in time order |  |
 | `--outdir` `OUTDIR` | where the tapes are written |  |
-| `--nlat` `NLAT` | latitude points of the regular output grid (default 360) | `360` |
-| `--nlon` `NLON` | longitude points of the regular output grid (default 720) | `720` |
+| `--nlat` `NLAT` | latitude points of the regular output grid (default: the model's own spacing, never coarser than half a degree: 360 at T127, 576 at T383, 1536 at T1023; --nlon follows at twice it) |  |
+| `--nlon` `NLON` | longitude points of the regular output grid (default: the model's own, never below 720; --nlat follows at half it) |  |
 | `--start-date` `START_DATE` | analysis valid time as YYYY-MM-DD_HH:MM:SS. Optional: a run that starts from an analysis (or states start_time_utc) stamps its tapes from its own forecast clock, and a value that disagrees with that clock is refused; required only for an idealized run with no date |  |
 | `--overwrite` | replace tapes that already exist |  |
 | `--bbox` `('LAT_MIN', 'LAT_MAX', 'LON_MIN', 'LON_MAX')` | crop the tape to a lat/lon window (degrees, lon in -180..180) |  |
@@ -843,6 +847,12 @@ The ocean-only run forced by GODAS pentad fluxes. RESUMES BY DEFAULT: a run into
 | `--no-statics` | skip the statics stage even for a real planet |  |
 | `--no-render` | stop after the forecast |  |
 | `--overwrite` | replace an existing run directory's artifacts |  |
+| `--nlat` `NLAT` | latitude points of the grid the maps are drawn on (default: the model's own spacing, never coarser than half a degree: 360 at T127, 576 at T383, 1536 at T1023; --nlon follows at twice it) |  |
+| `--nlon` `NLON` | longitude points of that grid (default: the model's own, never below 720; --nlat follows at half it) |  |
+| `--cycle` `CYCLE` | the analysis the forecast starts from: newest (the newest published GDAS cycle), a cycle YYYY-MM-DDTHH (GDAS runs at 00, 06, 12 and 18Z; ERA5 any hour), or config (the analysis and instant the config names); fetched by the door into --analysis-dir and reused there (default: newest for a shipped day named by its name, the config's own for a TOML path) |  |
+| `--hours` `HOURS` | forecast length in hours (default: the config's duration_s; the shipped days run 24) |  |
+| `--source` `{gdas,era5}` | gdas: the NCEP GDAS 0.25-degree analysis; era5: ECMWF ERA5 from Google's public ARCO store, any hour from 1940 to about six days ago, no key (needs --cycle YYYY-MM-DDTHH) (default gdas) |  |
+| `--analysis-dir` `DIR` | where the fetched analysis lands (default data/<source>-analysis/<YYYYMMDDHH>) |  |
 
 ## `gpuwm-global render`
 
@@ -854,8 +864,8 @@ The ocean-only run forced by GODAS pentad fluxes. RESUMES BY DEFAULT: a run into
 | `--start-date` `START_DATE` | analysis valid time as YYYY-MM-DD_HH:MM:SS. Optional: a run that starts from an analysis (or states start_time_utc) stamps its tapes from its own forecast clock, and a value that disagrees with that clock is refused; required only for an idealized run with no date |  |
 | `--products` `LIST` | comma-separated products, or 'all' (default: 2m_temperature,mslp_10m_winds,10m_wind_speed_and_direction,total_qpf) | `2m_temperature,mslp_10m_winds,10m_wind_speed_and_direction,total_qpf` |
 | `--size` `WxH` | picture size in pixels (default 1600x1000) | `1600x1000` |
-| `--nlat` `NLAT` | latitude points of the export grid (default 360) | `360` |
-| `--nlon` `NLON` | longitude points of the export grid (default 720) | `720` |
+| `--nlat` `NLAT` | latitude points of the grid the maps are drawn on (default: the model's own spacing, never coarser than half a degree: 360 at T127, 576 at T383, 1536 at T1023; --nlon follows at twice it) |  |
+| `--nlon` `NLON` | longitude points of that grid (default: the model's own, never below 720; --nlat follows at half it) |  |
 | `--bbox` `('LAT_MIN', 'LAT_MAX', 'LON_MIN', 'LON_MAX')` | crop to a lat/lon window at export (degrees, lon in -180..180); checkpoints and run directories only, tapes already exported are refused |  |
 | `--tapes-dir` `TAPES_DIR` | where the intermediate tapes are written (default: a directory under --outdir that is removed when the pictures are drawn) |  |
 | `--keep-tapes` | keep the exported tapes and their receipt |  |

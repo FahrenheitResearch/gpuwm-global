@@ -14,7 +14,8 @@ WHAT A FAILURE HERE MEANS depends on which test fails, and the split is the
 point.  A manifest that does not describe this repository is a defect in this
 package.  A manifest that no longer matches the INSTALLED engine is a fact
 about the engine: the run is not refused, and `doctor` reports each moved
-file as a gap naming the engine the pins were taken at (from 0.4.0).
+file as a note naming the engine the pins were taken at, counted in its closing
+line; only an absent file is a gap (from 0.5.4; a gap from 0.4.0 to 0.5.3).
 """
 from __future__ import annotations
 
@@ -224,10 +225,11 @@ def test_the_doctor_reports_the_seam_with_no_gap_on_the_pinned_engine():
         assert row.verdict != "gap", (row.label, row.finding, row.detail)
 
 
-def test_a_moved_seam_file_is_a_gap_never_no_gaps_beside_it(monkeypatch):
-    """THE BREAKAGE: 0.3.0 on gpuwm 3.0.5 printed seven `moved ... unproven`
-    rows and then "No gaps.  Every documented command can run" (2026-11-22).
-    A moved file is a gap that names the engine the pins were taken at."""
+def test_a_moved_seam_file_is_a_counted_note_and_an_absent_one_a_gap(monkeypatch):
+    """THE BREAKAGE: 0.5.3 on a fresh install of the newest engine failed its own health check with seven
+    gaps (moved seam files) and advised going back to gpuwm 3.0.16, although the run worked.  A moved file is a
+    note, counted in the closing line beside "No gaps" (0.3.0 printed a bare "No gaps" under seven moved
+    rows, 2026-11-22), and advises no downgrade; an absent file is a gap, because the run stops."""
 
     import dataclasses
 
@@ -245,11 +247,26 @@ def test_a_moved_seam_file_is_a_gap_never_no_gaps_beside_it(monkeypatch):
     monkeypatch.setattr(engine_seam, "check_seam", lambda root=None: moved)
     report = build_report()
     rows = _seam_rows(report)
-    gaps = [row for row in rows if row.verdict == "gap"]
+    name = real[0].path.rsplit("/", 1)[-1]
+    assert not [row for row in rows if row.verdict == "gap"]
+    note = next(row for row in rows if row.label == name)
+    assert (note.finding, note.verdict) == ("moved", "note")
+    assert not any("gpuwm==" in line for line in note.detail), note
+    assert "1 engine file(s) differ" in report.render()
+
     pinned = load_manifest()["engine"]["version"]
-    assert [row.label for row in gaps] == [real[0].path.rsplit("/", 1)[-1]]
-    assert any(f'gpuwm=={pinned}' in line for line in gaps[0].detail), gaps[0]
-    assert "No gaps." not in report.render()
+    absent = (dataclasses.replace(as_pinned[0], found_sha256=None, found_size=None),) + as_pinned[1:]
+    monkeypatch.setattr(engine_seam, "check_seam", lambda root=None: absent)
+    rows = _seam_rows(build_report())
+    gaps = [row for row in rows if row.verdict == "gap"]
+    assert [row.label for row in gaps] == [name]
+    # The proven engine the installed one was compared with: the pinned one, or the installed engine itself when
+    # it is among the proven ones (3.0.19 under a 3.1.0 pin).  The engine alone, because gpuwm pins its own data
+    # companion and not at its own number: "gpuwm-data==3.1.0" names no release.
+    against = real[0].pinned_engine or pinned
+    advice = [line for line in gaps[0].detail if "pip install" in line]
+    assert advice and all(f'"gpuwm=={against}"' in line for line in advice), gaps[0]
+    assert not any("gpuwm-data==" in line for line in gaps[0].detail), gaps[0]
 
 
 def _engine_tree(root, payload, version):

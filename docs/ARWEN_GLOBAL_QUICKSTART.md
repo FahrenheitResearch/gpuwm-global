@@ -164,7 +164,9 @@ gpuwm-global render out/t255-day \
 ```
 
 `render` exports one `wrfout_d01_<valid time>` NetCDF tape per checkpoint
-on a regular lat/lon grid (360 x 720 by default), draws them, and removes
+on a regular lat/lon grid (by default the model's own spacing, never coarser
+than 360 x 720: 384 x 768 at T255, 576 x 1152 at T383; `--nlat` on `render`
+and `go` asks for another), draws them, and removes
 the tapes unless `--keep-tapes` is given. Every tape's valid time is the
 run's forecast clock plus the checkpoint's model time, and the forecast
 clock is the analysis frame's own valid time (the cycle you fetched), so
@@ -175,9 +177,8 @@ Nothing about the drawing is global-specific. The tapes carry `MAP_PROJ = 6`
 (cylindrical equidistant) and the production Rust renderer already draws
 unrotated global frames, so the pictures land in the ordinary layout,
 `out/pictures/<domain>/<product>/<valid-day>/`. Each map's title gives the
-tape's spacing (`Δx 55.589 km` on the 0.5 degree tape, whatever the
-truncation) and its source line names the model grid it was drawn from
-(`T255 52.1 km grid`; the subtitle beside it gives the render grid, `render grid 0.5°`). `gpuwm render TAPE --list-products`
+tape's spacing (`Δx 55.589 km` on 360 x 720) and its source line names the model grid it was drawn from
+(`T255 52.1 km grid`; the subtitle beside it gives the render grid). `gpuwm render TAPE --list-products`
 prints the catalogue for a tape and says which entries the tape can
 actually fill; `--products all` draws every renderable one.
 
@@ -192,29 +193,36 @@ vertical velocity `W` leaves out.
 ## All of it in one command
 
 ```bash
-gpuwm-global go arwen_global_gdas_t255_native_sl_si_24h --outdir out/day
+gpuwm-global go arwen_global_gdas_t255_native_sl_si_24h --outdir out/day --cycle config
 ```
 
 `go` runs steps 2 (the statics; the archive must already be staged), 4 and 5
-and leaves the pictures in `out/day/pictures`. Its exit code is `5` when the
+and leaves the pictures in `out/day/pictures`. `--cycle config` is the day of
+record above; without it `go` fetches the newest GDAS cycle and runs that
+(next section). Its exit code is `5` when the
 forecast stopped before its end, after the hours it reached were drawn.
 
 ## Moving to a current cycle
 
-The shipped day names its analysis in two places, and both must name the
-cycle you fetch:
+`go` and `run` do it with three flags:
 
-1. `[initial] analysis_grib` (`cases/baseline-2026090100/gdas.t00z...`), the
-   file `fetch-analysis --out` writes;
-2. `start_time_utc` in the physics options, which the run checks against
-   the analysis and refuses by name when the two disagree.
+```bash
+gpuwm-global go arwen_global_gdas_t255_native_sl_si_24h --outdir out/today
+gpuwm-global go arwen_global_gdas_t255_native_sl_si_24h --outdir out/week --cycle 2026-12-20T00 --hours 120
+gpuwm-global run arwen_global_gdas_t255_native_sl_si_24h --outdir out/era5 --cycle 2025-01-19T12 --source era5
+```
 
-Copy the config (`gpuwm-global configs --paths` prints where it is), point
-`analysis_grib` at the new file and delete `start_time_utc` so the clock
-follows the analysis; `fetch-analysis` prints that `[initial]` block for any
-file no shipped experiment reads. The forecast clock is read off the
-analysis frame, so the solar geometry, the run receipt and every tape's
-valid time follow the cycle you fetched.
+`go` on a shipped day named by its name starts from the newest published
+GDAS cycle; `--cycle YYYY-MM-DDTHH` takes that cycle, `--cycle config` the
+config's own, `--hours` sets the length and `--source era5` starts from ERA5.
+`run`, and `go` on a TOML file of your own, keep the config's analysis unless
+`--cycle` is given. The door fetches the analysis into
+`data/<source>-analysis/<YYYYMMDDHH>` (`--analysis-dir` moves it; a second run
+of the same cycle reuses it) and writes the config it ran, with
+`[initial] analysis_grib`, `analysis_mapping`, `start_time_utc` and
+`duration_s` set, into `<outdir>/dated-config/`. The forecast clock is read
+off the analysis frame, so the solar geometry, the run receipt and every
+tape's valid time follow the cycle.
 
 GDAS publishes on the 00/06/12/18 UTC grid, some hours after its cycle time.
 An older cycle still fetches: anything past the operational window

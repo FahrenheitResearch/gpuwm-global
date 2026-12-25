@@ -59,6 +59,13 @@ def numpy_as_cupy(monkeypatch):
     monkeypatch.setitem(sys.modules, "cupy", np)
 
 
+@pytest.fixture(autouse=True)
+def _wrfs_sun(monkeypatch):
+    """These worlds are measured against the carried radiation's own statements, WRF's sun; Earth's own, the almanac's,
+    is tests/test_arwen_global_almanac_sun.py's."""
+    monkeypatch.setenv("ARWEN_GLOBAL_FIX_SUN", "0")
+
+
 def _grid(nlat: int = 32, nlon: int = 64):
     """A small regular grid of cell centres in the radiation's float32."""
     lat = (np.arange(nlat) + 0.5) * (180.0 / nlat) - 90.0

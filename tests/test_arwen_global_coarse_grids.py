@@ -21,6 +21,7 @@ import pytest
 
 from arwen_global.config import load_config
 from arwen_global.configs_dir import config_root, resolve_config
+from conftest import as_0_5_3_text
 
 T255 = "arwen_global_gdas_t255_native_sl_si_24h"
 #: The keys the T255 record carries and the coarse grids do not (0.2.3).
@@ -33,8 +34,8 @@ EARTH_RADIUS_M = 6_371_220.0
 
 
 def _toml(name: str) -> dict:
-    with (config_root() / f"{name}.toml").open("rb") as stream:
-        return tomllib.load(stream)
+    """The day as 0.5.3 shipped it: 0.5.4's terrain filter and cloud options are checked below."""
+    return tomllib.loads(as_0_5_3_text((config_root() / f"{name}.toml").read_text(encoding="utf-8")))
 
 
 def _flatten(table: dict, prefix: str = "") -> dict:
@@ -93,3 +94,15 @@ def test_a_coarse_grid_says_it_is_experimental_and_not_a_forecast(name):
     text = (config_root() / f"{name}.toml").read_text(encoding="utf-8")
     assert "EXPERIMENTAL" in text
     assert "not a forecast configuration" in text
+
+
+def test_the_t127_day_filters_its_terrain_at_its_own_half_degree_as_the_t255_record_does():
+    """0.5.4: the T127 and T255 days state the half degree that leaves a tenth of the
+    terrain's amplitude at their truncation; the T255 day adds the drag variance, the T127 day runs no drag."""
+    from arwen_global.spectral.orography_filter import default_orography_half_degree
+
+    for name, truncation, variance in ((T255, 255, True), ("arwen_global_gdas_t127_native_sl_si_24h", 127, None)):
+        with (config_root() / f"{name}.toml").open("rb") as stream:
+            initial = tomllib.load(stream)["initial"]
+        assert initial["orography_filter_half_degree"] == round(default_orography_half_degree(truncation), 2)
+        assert initial.get("orography_filter_drag_variance") is variance

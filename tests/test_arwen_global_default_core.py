@@ -15,6 +15,7 @@ from __future__ import annotations
 from test_arwen_global_gf_default_d import gf_0_2_4
 
 from arwen_global.configs_dir import config_root as _shipped_configs
+from conftest import as_0_5_3_day
 import dataclasses
 from pathlib import Path
 
@@ -161,7 +162,8 @@ def test_the_bare_door_config_is_the_arm_of_record_with_nothing_said():
     assert options["orographic_drag"] == "kim-gwdo"
     assert bare.native_adapter_options["orographic_drag"] == "none"
     options["orographic_drag"] = "none"
-    record = dataclasses.replace(record, native_adapter_options=options)
+    # ...and 0.5.4's cloud options and terrain filter, physics and terrain the bare config does not take.
+    record = as_0_5_3_day(dataclasses.replace(record, native_adapter_options=options))
     differing = [
         field.name for field in dataclasses.fields(bare)
         if getattr(bare, field.name) != getattr(record, field.name)

@@ -2474,7 +2474,7 @@ class MoistHybridModel:
 
     def _fill_column_holes_band_turbo(self, q, dp, accumulators, rows: slice):
         """:meth:`_fill_column_holes_band` in one kernel per band
-        (EXPERIMENTAL, ``ARWEN_GLOBAL_TURBO_POSITIVITY``; positivity_cuda).
+        (``ARWEN_GLOBAL_TURBO_POSITIVITY``; positivity_cuda).
 
         The same borrow, fill and readings column by column; the level
         ledger is the default's expressions on the kernel's filled field.
@@ -2882,7 +2882,7 @@ class MoistHybridModel:
         waist = self.transform.open_waist(
             (self.nlev,), bands=self.pipeline.bands
         )
-        # EXPERIMENTAL (ARWEN_GLOBAL_TURBO_POSITIVITY): on one band the
+        # ARWEN_GLOBAL_TURBO_POSITIVITY (arwen_global.turbo): on one band the
         # filled vapour is held instead of fed to the waist, so a step whose
         # vapour had no negative value keeps its spectral vapour as it was
         # (below) and skips the analysis of the filled field.
@@ -3243,7 +3243,7 @@ class MoistHybridModel:
             del block
         if (self.transform.backend.name == "cupy"
                 and _turbo_enabled("positivity")):
-            # EXPERIMENTAL (ARWEN_GLOBAL_TURBO_POSITIVITY): the plane's mean
+            # ARWEN_GLOBAL_TURBO_POSITIVITY (arwen_global.turbo): the plane's mean
             # on the card, in CuPy's summation order, not copied to the host.
             model_top_pa = float(xp.mean(top.plane))
         else:
@@ -3711,7 +3711,7 @@ class MoistHybridModel:
     def _sponge_top_levels_pass(self, bundle: ArwenGlobalState, pressure,
                                 top_levels: int, dt_s: float):
         """:meth:`_sponge_only_physics_pass` on the top ``top_levels`` levels
-        only (EXPERIMENTAL, ``ARWEN_GLOBAL_TURBO_SPONGE``; one band).
+        only (``ARWEN_GLOBAL_TURBO_SPONGE``; one band).
 
         :meth:`_sponge_levels` is a static superset of the levels the
         absorber can touch (and of its heating), and the mean drag is taken

@@ -9,7 +9,14 @@ between 60S and 30N. The clear sky was within +0.6 to +0.8 W/m2 of CERES.
 
 Three options address it. Each is off by default, and off is bit-identical
 to the package before it: none of them joins the config identity at its
-default, so checkpoint hashes do not move.
+default, so checkpoint hashes do not move. From 0.5.4 the shipped native
+semi-Lagrangian days (T127, T255 with its day-one day, T383, T533, T639 and
+T1023) set the first two: on the T255 day over five days from GDAS
+2026-01-15 and 2026-11-20 00Z, with the terrain filter beside them
+(`docs/ARWEN_GLOBAL.md`), the planetary albedo at 120 h went from 0.377
+to 0.334 and from 0.380 to 0.337, and from GDAS 2026-04-20 00Z from 0.354
+to 0.323; the radiosonde Z500 RMSE fell at every lead from the January and
+November starts and to 72 h from the April one.
 
 | Option (in `[physics] native_adapter_options`) | Off (default) | On | Kind |
 |---|---|---|---|

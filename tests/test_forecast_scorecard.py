@@ -103,10 +103,29 @@ def test_the_sounding_table_comes_from_the_rw_igra2_door_mandatory_levels(tmp_pa
     calls = []
     monkeypatch.setattr(fs, "_door", lambda name, arguments: calls.append((name, list(arguments))) or {})
     valid = [dt.datetime(2026, 10, 1, 12, tzinfo=UTC), dt.datetime(2026, 10, 2, 0, tzinfo=UTC)]
-    table = fs.igra2_table(tmp_path, valid)
+    table = fs.igra2_table(tmp_path, valid, now=dt.datetime(2026, 12, 21, tzinfo=UTC))
     assert table == tmp_path / "igra2" / "igra2.csv"
     assert [(n, a[0]) for n, a in calls] == [("rw_igra2", "fetch"), ("rw_igra2", "table")]
     assert "--mandatory-only" in calls[1][1]
+
+
+def test_a_day_the_year_to_date_radiosondes_cannot_hold_fetches_none_and_the_scorecard_says_why(tmp_path, monkeypatch):
+    """THE BREAKAGE THIS PREVENTS: the T255 day from 2024-05-21, scored in December 2026, spent 18 minutes
+    fetching the IGRA2 year-to-date collection, found none of its soundings, and printed an empty radiosonde
+    table with no reason."""
+    calls = []
+    monkeypatch.setattr(fs, "_door", lambda name, arguments: calls.append((name, list(arguments))) or {})
+    valid = [dt.datetime(2024, 5, 21, 6, tzinfo=UTC), dt.datetime(2024, 5, 23, 0, tzinfo=UTC)]
+    said = []
+    assert fs.igra2_table(tmp_path, valid, said.append, now=dt.datetime(2026, 12, 21, tzinfo=UTC)) is None
+    assert calls == []
+    reason = fs.igra2_absent_reason(valid)
+    assert "no 2024 soundings" in reason and "year-to-date" in reason
+    assert said and reason in said[0]
+    assert fs.igra2_table(tmp_path, valid, now=dt.datetime(2025, 3, 1, tzinfo=UTC)) == tmp_path / "igra2" / "igra2.csv"
+    lines = fs.scorecard_lines({"label": "w", "truncation": 255, "start_time_utc": "s", "leads": [],
+                                "observations": {"igra2_absent": reason}, "reference_failures": []})
+    assert f"No radiosonde rows: {reason}" in lines
 
 
 def test_a_sounding_height_that_is_the_door_isa_stamp_is_refused_and_the_rest_kept(tmp_path):

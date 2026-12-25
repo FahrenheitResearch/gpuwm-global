@@ -196,8 +196,10 @@ def test_t511_is_admitted_on_a_card_that_holds_it_and_refused_on_one_that_does_n
     every card, which left ARWEN_GLOBAL_TURBO=1 at T511 unreachable from
     the run door.)"""
 
-    for part in ("ARWEN_GLOBAL_TURBO", "ARWEN_GLOBAL_TURBO_SPECTRAL"):
-        monkeypatch.delenv(part, raising=False)
+    # A default run has the SPECTRAL part where the card holds its tables
+    # (since 0.5.4); the day without it is asked for by name here.
+    monkeypatch.delenv("ARWEN_GLOBAL_TURBO", raising=False)
+    monkeypatch.setenv("ARWEN_GLOBAL_TURBO_SPECTRAL", "0")
     t511 = _native_cfg(truncation=511, nlat=None, nlon=None,
                        zonal_wavenumber=5, diffusion_preserve_degree=1)
     assert sizing.quadratic_grid_shape(511) == (768, 1536)
@@ -207,7 +209,7 @@ def test_t511_is_admitted_on_a_card_that_holds_it_and_refused_on_one_that_does_n
     roomy = sizing.run_memory_gate(t511, probe={"free_bytes": 95 * GIB}, neighbours=[])
     assert roomy["refuse"] is False and roomy["unfitted"] is None
     assert roomy["plan"].fits
-    # The note beside the figure cites the default day, not the day that
+    # The note beside the figure cites the day without the part, not the day that
     # held the SPECTRAL part's tables.
     notes = " ".join(sizing.extrapolation_notes(t511, 40))
     assert "20.04 GiB" in notes and "29.02" not in notes

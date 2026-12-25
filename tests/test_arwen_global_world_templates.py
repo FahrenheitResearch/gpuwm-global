@@ -21,6 +21,7 @@ import pytest
 
 from arwen_global.config import load_config
 from arwen_global.configs_dir import config_root, list_configs
+from conftest import as_0_5_3_text
 from arwen_global.world import EARTH
 
 BASE = "arwen_global_gdas_t255_native_sl_si_24h"
@@ -88,7 +89,7 @@ def test_both_world_templates_ship():
 
 @pytest.mark.parametrize("name", sorted(WORLDS))
 def test_a_world_template_is_its_base_experiment_plus_one_world_table(name):
-    base = _without_the_drag(_text(BASE))
+    base = _without_the_drag(as_0_5_3_text(_text(BASE)))
     text = _text(name)
     expected_name = name.replace("_", "-")
     stripped = _without_world(_body(text)).replace(
@@ -130,7 +131,7 @@ def test_without_its_world_a_template_hashes_as_its_base(name, tmp_path):
 
     base_path = tmp_path / "base" / f"{BASE}.toml"
     base_path.parent.mkdir()
-    base_path.write_text(_without_the_drag(_text(BASE)), encoding="utf-8")
+    base_path.write_text(_without_the_drag(as_0_5_3_text(_text(BASE))), encoding="utf-8")
     base = load_config(base_path)
     text = _without_world(_text(name)).replace(
         f'name = "{name.replace("_", "-")}"',

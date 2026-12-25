@@ -315,16 +315,18 @@ def receipt_start_utc(receipt) -> dt.datetime | None:
     return parse_utc_instant(start) if start else None
 
 
-def solar_declination_and_equation_of_time(moment: dt.datetime) -> tuple[float, float]:
-    """WRF v4.6.1 ``radconst`` geometry at ``moment``: the declination in
-    radians and the equation of time in minutes, from WRF's zero-based
-    fractional julian day on its fixed 365-day orbit (the same arithmetic
-    the native suite's RRTMGP clock runs, core/rrtmgp.py
-    ``_cosine_zenith``)."""
+def solar_declination_and_equation_of_time(moment: dt.datetime, *, wrf_orbit: bool = False) -> tuple[float, float]:
+    """The sun the radiation runs on at ``moment``: the declination in radians
+    and the equation of time in minutes, the Astronomical Almanac's, or WRF
+    v4.6.1 ``radconst``'s on its fixed 365-day orbit in a run that keeps WRF's
+    words (:mod:`arwen_global.sun`; the arithmetic of the native suite's
+    RRTMGP clock, core/rrtmgp.py ``_cosine_zenith``).  ``wrf_orbit`` asks for
+    WRF's circle whatever the run does: a world with another tilt or orbit
+    stands on it (world/sun.py)."""
+    from .sun import sun_clock, wrf_clock
+
     moment = moment.astimezone(dt.timezone.utc)
-    hour = (moment.hour + moment.minute / 60.0 + moment.second / 3600.0
-            + moment.microsecond / 3.6e9)
-    julian = moment.timetuple().tm_yday - 1.0 + hour / 24.0
+    hour, julian = (wrf_clock if wrf_orbit else sun_clock)(moment)
     degrad = math.pi / 180.0
     dpd = 360.0 / 365.0
     if julian >= 80.0:
@@ -337,4 +339,4 @@ def solar_declination_and_equation_of_time(moment: dt.datetime) -> tuple[float, 
     equation = 229.18 * (
         0.000075 + 0.001868 * math.cos(da) - 0.032077 * math.sin(da)
         - 0.014615 * math.cos(2.0 * da) - 0.04089 * math.sin(2.0 * da))
-    return declination, equation
+    return declination, equation + 60.0 * (hour - wrf_clock(moment)[0])

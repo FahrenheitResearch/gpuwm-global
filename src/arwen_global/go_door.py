@@ -6,7 +6,8 @@ run's log.  This is that shape for the global model, and it is the command a
 terminal workspace drives: it writes ``status.json`` on every stage
 transition, so a workspace can draw a progress bar without parsing prose.
 
-Three stages, and each one is a command a reader can also run alone.  Nothing
+Three stages, and each one is a command a reader can also run alone.  Before them a shipped day named
+by its name fetches the newest analysis (``--cycle``, ``--hours`` and ``--source``: ``dated_day``).  Nothing
 here reimplements them: ``go`` builds the same argument namespaces the
 standalone doors take and calls the same handlers, so a flag that works there
 works here and there is no second copy of anything to drift.
@@ -81,6 +82,11 @@ def add_go_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--overwrite", action="store_true",
         help="replace an existing run directory's artifacts")
+    from .dated_day import add_dated_arguments
+    from .render_door import add_map_grid_arguments
+
+    add_map_grid_arguments(parser)
+    add_dated_arguments(parser, door="go")
 
 
 def _statics_needed(cfg, status: StatusWriter) -> bool:
@@ -141,6 +147,15 @@ def go(args: argparse.Namespace) -> int:
     if status.log_path is not None:
         print(f"log: {status.log_path}")
     try:
+        from .dated_day import dated_config
+
+        # A shipped day named by its name starts from the newest analysis, fetched here; --cycle config
+        # keeps the day of record.  Every stage below reads the config this returns.
+        args.config = dated_config(
+            args.config, outdir, cycle=getattr(args, "cycle", None), hours=getattr(args, "hours", None),
+            source=getattr(args, "source", None), analysis_dir=getattr(args, "analysis_dir", None),
+            door="go", progress=lambda *words, **_k: (print("go:", *words, flush=True),
+                                                       status.note(" ".join(map(str, words)))))
         cfg = load_config(args.config)
 
         status.stage("statics")
@@ -198,7 +213,8 @@ def go(args: argparse.Namespace) -> int:
             config=args.config, inputs=checkpoints,
             outdir=outdir / "pictures", start_date=args.start_date,
             products=args.products or _default_products(),
-            size="1600x1000", nlat=360, nlon=720, bbox=None,
+            size="1600x1000", nlat=getattr(args, "nlat", None),
+            nlon=getattr(args, "nlon", None), bbox=None,
             tapes_dir=None, keep_tapes=False, overwrite=args.overwrite)
         try:
             code = render(leg)
@@ -267,7 +283,8 @@ def _partial(args, cfg, outdir: Path, status: StatusWriter, stopped,
         config=args.config, inputs=reached,
         outdir=outdir / "pictures", start_date=args.start_date,
         products=args.products or _default_products(),
-        size="1600x1000", nlat=360, nlon=720, bbox=None,
+        size="1600x1000", nlat=getattr(args, "nlat", None),
+        nlon=getattr(args, "nlon", None), bbox=None,
         tapes_dir=None, keep_tapes=False, overwrite=args.overwrite)
     try:
         code = render(leg)

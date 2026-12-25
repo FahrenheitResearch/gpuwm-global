@@ -10,6 +10,7 @@ import math
 import numpy as np
 
 from ..turbo import enabled as _turbo_enabled
+from ..turbo import requested as _turbo_requested
 from .backend import Backend, get_backend
 from .fft_plans import kept as kept_fft_plan
 from .grid import GaussianGrid
@@ -275,7 +276,7 @@ class BandedLegendreTable:
         ``'nj'``, or that with its last two axes swapped (C-contiguous) when
         ``transposed``.
 
-        EXPERIMENTAL: only the ``ARWEN_GLOBAL_TURBO_SPECTRAL`` contraction
+        Only the ``ARWEN_GLOBAL_TURBO_SPECTRAL`` contraction
         reads it (arwen_global.turbo).  Each layout is assembled on the host
         and held on the card only once it is read, ``(T+1)**2 x nlat``
         elements per layout held (:meth:`dense_elements`; 0.1 GB at T255
@@ -1322,8 +1323,10 @@ class SphericalHarmonicTransform:
         stacked = xp.moveaxis(values, -1, 0).reshape(m_count, -1, k)
         device = self.backend.name == "cupy"
         if (device and isinstance(table, BandedLegendreTable)
+                and (table.orders_held == table.truncation + 1
+                     or _turbo_requested("spectral"))
                 and _turbo_enabled("spectral")):
-            # EXPERIMENTAL (ARWEN_GLOBAL_TURBO_SPECTRAL, arwen_global.turbo):
+            # ARWEN_GLOBAL_TURBO_SPECTRAL (arwen_global.turbo):
             # one GEMM per order over the real and imaginary parts stacked
             # in one operand, against the whole dense table held resident.
             # The operands hold the same values; the GEMM's shape is not the

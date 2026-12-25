@@ -215,12 +215,14 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
              "spread over cards writes none; outside the config identity",
     )
     parser.add_argument(
-        "--tape-nlat", type=int, default=360,
-        help="latitude points of the --tapes grid (default 360, as export's --nlat)",
+        "--tape-nlat", type=int, default=None,
+        help="latitude points of the --tapes grid (default: the model's own "
+             "spacing, never coarser than half a degree, as export's --nlat)",
     )
     parser.add_argument(
-        "--tape-nlon", type=int, default=720,
-        help="longitude points of the --tapes grid (default 720, as export's --nlon)",
+        "--tape-nlon", type=int, default=None,
+        help="longitude points of the --tapes grid (default: the model's own, "
+             "never below 720, as export's --nlon)",
     )
     parser.add_argument(
         "--profile-steps", type=int, default=0,
@@ -271,6 +273,9 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
              "columns) or table (the case's river table, gpuwm-ocean init --runoff dai2017; the "
              "routed outflow is then not handed over); [ocean] coupled_ocean_rivers in the TOML",
     )
+    from .dated_day import add_dated_arguments
+
+    add_dated_arguments(parser, door="run")
     _add_memory_lever_arguments(parser)
 
 
@@ -1418,12 +1423,15 @@ def _add_export_wrfout_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--outdir", type=Path, required=True, help="where the tapes are written")
     parser.add_argument(
-        "--nlat", type=int, default=360,
-        help="latitude points of the regular output grid (default 360)",
+        "--nlat", type=int, default=None,
+        help="latitude points of the regular output grid (default: the "
+             "model's own spacing, never coarser than half a degree: 360 at "
+             "T127, 576 at T383, 1536 at T1023; --nlon follows at twice it)",
     )
     parser.add_argument(
-        "--nlon", type=int, default=720,
-        help="longitude points of the regular output grid (default 720)",
+        "--nlon", type=int, default=None,
+        help="longitude points of the regular output grid (default: the "
+             "model's own, never below 720; --nlat follows at half it)",
     )
     parser.add_argument(
         "--start-date", default=None,
@@ -2127,10 +2135,11 @@ def _tape_request(args: argparse.Namespace):
         return None
     from .runner import TapeRequest
 
-    nlat, nlon = int(args.tape_nlat), int(args.tape_nlon)
-    if nlat < 2 or nlon < 2:
+    nlat, nlon = getattr(args, "tape_nlat", None), getattr(args, "tape_nlon", None)
+    if any(value is not None and int(value) < 2 for value in (nlat, nlon)):
         raise ValueError("--tape-nlat and --tape-nlon must be at least 2")
-    return TapeRequest(outdir=Path(outdir), nlat=nlat, nlon=nlon)
+    return TapeRequest(outdir=Path(outdir), nlat=None if nlat is None else int(nlat),
+                       nlon=None if nlon is None else int(nlon))
 
 
 def _forcing_arguments(args) -> dict[str, object]:
@@ -2167,6 +2176,12 @@ def _run_failure_sentence(exc: BaseException, receipt_written: bool) -> str:
 
 
 def _run(args: argparse.Namespace) -> int:
+    if any(getattr(args, key, None) is not None for key in ("cycle", "hours", "source")):
+        from .dated_day import dated_config
+
+        args.config = dated_config(args.config, args.outdir, cycle=args.cycle, hours=args.hours,
+                                   source=args.source, analysis_dir=getattr(args, "analysis_dir", None),
+                                   door="run")
     loaded = _with_surface_series(args, load_config(args.config))
     if getattr(args, "coupled_ocean", None):
         from .boundary_options import with_coupled_ocean
@@ -2372,7 +2387,7 @@ def _statics(args: argparse.Namespace) -> int:
 
 def _orographic_statics(args, cfg, grid, door: str) -> int:
     """``statics --orographic``: the drag's sub-grid orography cache."""
-    from .orographic_statics import build_orographic_statistics, cache_paths
+    from .orographic_statics import build_orographic_statistics, cache_paths, dataset_in_use
     from .statics import write_cache
 
     default_out, _ = cache_paths(cfg.statics, grid)
@@ -2383,7 +2398,7 @@ def _orographic_statics(args, cfg, grid, door: str) -> int:
                 f"orographic statics cache {path} exists; pass --overwrite to "
                 "rebuild it")
     print(f"{door}: orographic statics T{grid.truncation} {grid.nlat}x"
-          f"{grid.nlon} (orogwd_10m, average_4pt, water 0) -> {out}")
+          f"{grid.nlon} ({dataset_in_use()}, water 0) -> {out}")
     if out != default_out:
         print(f"{door}: note: the run reads {default_out}; point [statics] "
               "cache_dir at this --out directory for it to be found")

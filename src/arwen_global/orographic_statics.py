@@ -27,13 +27,15 @@ points around the column centre), and the rows are ``masked = water`` with
 drag is off there, as WRF has it.  The source grid is global and periodic
 in longitude; the four points wrap across the date line.
 
-STATED, NOT MEASURED: the statistics are those of 10-arc-minute (about
-18 km) source cells, sampled at the column centre, exactly as geogrid
-samples them for a regional grid of any spacing.  They are not
-re-aggregated over the column's own area, so at T255 (52 km) VAR does not
-include the terrain variance between the 18 km and 52 km scales.  That is
-what a WRF user running ``gwd_opt = 1`` at 50 km with the default
-``geog_data_res`` gets, and it is the prescription here.
+STATED: the statistics are those of 10-arc-minute (about 18 km) source
+cells, sampled at the column centre, exactly as geogrid samples them for a
+regional grid of any spacing.  They are not re-aggregated over the column's
+own area.  Measured at T255 (52 km): a standard deviation of 72 m over land
+where the column's own box holds 122.  That is what a WRF user running
+``gwd_opt = 1`` at 50 km with the default ``geog_data_res`` gets.
+``ARWEN_GLOBAL_OWN_BOX_TERRAIN=1`` (experimental, off by default) computes
+them over the column's own box instead (:mod:`arwen_global.subgrid_terrain`),
+as MPAS-A does for the same scheme.
 
 The planes are cached once per truncation beside the land-surface statics
 cache, with the same self-hashed sidecar (:func:`arwen_global.statics.
@@ -64,6 +66,7 @@ import time
 
 import numpy as np
 
+from . import subgrid_terrain
 from .statics import (STATICS_SCHEMA, StaticsOptions, _array_hash,
                       _file_hash, cache_paths as statics_cache_paths,
                       load_statics, read_cache, machine_class, write_cache)
@@ -78,6 +81,12 @@ SSO_KIND = "orographic-statistics"
 #: The interpolation and mask GEOGRID.TBL.ARW gives every one of the rows.
 SSO_INTERPOLATION = "average_4pt"
 SSO_MASK = "water"
+
+
+def dataset_in_use() -> str:
+    """The WPS_GEOG dataset the statistics come from: the 30-second terrain, over each column's own box
+    (:mod:`.subgrid_terrain`), or WPS's ready-made 10-minute set."""
+    return subgrid_terrain.DATASET if subgrid_terrain.in_use() else SSO_DATASET
 
 
 def _leaf(name: str) -> str:
@@ -110,7 +119,8 @@ def geog_root(options: StaticsOptions) -> Path:
 def cache_paths(options: StaticsOptions, grid) -> tuple[Path, Path]:
     """``(npz, sidecar)``: the land-surface cache's stem plus the dataset."""
     npz, _ = statics_cache_paths(options, grid)
-    stem = npz.with_suffix("").name + f"-{SSO_DATASET}"
+    stem = npz.with_suffix("").name + (
+        "-orography-own-box" if subgrid_terrain.in_use() else f"-{SSO_DATASET}")
     return npz.with_name(f"{stem}.npz"), npz.with_name(f"{stem}.json")
 
 
@@ -222,7 +232,22 @@ def build_orographic_statistics(grid, options: StaticsOptions) -> tuple[dict, di
                            (grid.nlat, grid.nlon))
     out: dict[str, np.ndarray] = {}
     sources: dict[str, dict[str, object]] = {}
-    for name in SSO_FIELDS:
+    own_box = subgrid_terrain.in_use()
+    if own_box:
+        directory = Path(root) / subgrid_terrain.DATASET
+        if not (directory / "index").is_file():
+            raise FileNotFoundError(
+                f"the WPS_GEOG tree at {root} lacks {subgrid_terrain.DATASET}, which the orographic drag's "
+                f"statistics are computed from; stage it with `gpuwm fetch-geog --root {root} --datasets "
+                f"{subgrid_terrain.DATASET}`")
+        terrain = subgrid_terrain.GlobalTerrain(directory, parse_index(directory / "index"))
+        # The box is as wide as the grid spacing the drag is handed: the equatorial spacing of the columns.
+        side_m = 2.0 * np.pi * grid.radius_m / grid.nlon
+        out.update(subgrid_terrain.column_statistics(
+            terrain, grid.latitude_deg, grid.longitude_deg, side_m, ~water, grid.radius_m))
+        sources["terrain"] = {"dataset": subgrid_terrain.DATASET, "box_m": side_m,
+                              "index_sha256": _file_hash(directory / "index")}
+    for name in () if own_box else SSO_FIELDS:
         directory = Path(root) / SSO_DATASET / _leaf(name)
         if not (directory / "index").is_file():
             raise FileNotFoundError(
@@ -249,8 +274,8 @@ def build_orographic_statistics(grid, options: StaticsOptions) -> tuple[dict, di
         "truncation": int(grid.truncation),
         "nlat": int(grid.nlat), "nlon": int(grid.nlon),
         "geog_root": str(root),
-        "dataset": SSO_DATASET,
-        "interpolation": SSO_INTERPOLATION,
+        "dataset": dataset_in_use(),
+        "interpolation": "statistics-over-the-column's-own-box" if own_box else SSO_INTERPOLATION,
         "masked": SSO_MASK,
         "fill_missing": 0.0,
         "sources": sources,
@@ -312,7 +337,7 @@ FETCH_TIMEOUT_S = 900.0
 def fetch_command(root: Path) -> list[str]:
     """The engine's own fetch of the one dataset, into ``root``."""
     return [sys.executable, "-m", "gpuwm", "fetch-geog", "--root", str(root),
-            "--datasets", SSO_DATASET, "--source", FETCH_SOURCE]
+            "--datasets", dataset_in_use(), "--source", FETCH_SOURCE]
 
 
 def fetch_dataset(root: Path) -> None:
@@ -342,6 +367,8 @@ def _land_cache_geog_root(options, grid) -> Path | None:
 
 
 def _dataset_present(root: Path) -> bool:
+    if subgrid_terrain.in_use():
+        return (Path(root) / subgrid_terrain.DATASET / "index").is_file()
     return all((Path(root) / SSO_DATASET / _leaf(name) / "index").is_file()
                for name in SSO_FIELDS)
 
@@ -353,7 +380,7 @@ def unbuildable_sentence(npz_path: Path, error: BaseException) -> str:
         f"the orographic drag (orographic_drag = \"kim-gwdo\" or \"gsl\") "
         f"needs the sub-grid orography cache "
         f"{npz_path}, and it could not be built here ({reason}); stage the "
-        f"data with `gpuwm fetch-geog --datasets {SSO_DATASET} --source "
+        f"data with `gpuwm fetch-geog --datasets {dataset_in_use()} --source "
         f"{FETCH_SOURCE}` (add --root to name your WPS_GEOG tree) and build it "
         "with `gpuwm-global statics CONFIG --orographic`, or run without the "
         "drag by setting orographic_drag = \"none\" in [physics] "
@@ -423,11 +450,12 @@ def ensure_orographic_statistics(options: StaticsOptions, grid, *, say=_say,
             if not _dataset_present(root):
                 if fetch is None:
                     raise FileNotFoundError(
-                        f"the WPS_GEOG tree at {root} has no {SSO_DATASET}")
+                        f"the WPS_GEOG tree at {root} has no {dataset_in_use()}")
+                size = "183 MB" if subgrid_terrain.in_use() else "3.3 MB"
                 say(f"gpuwm-global: the orographic drag reads WPS_GEOG "
-                    f"{SSO_DATASET}, which {root} lacks; staging it with "
-                    f"`gpuwm fetch-geog --datasets {SSO_DATASET} --source "
-                    f"{FETCH_SOURCE}` (3.3 MB, SHA-256 pinned by the engine)")
+                    f"{dataset_in_use()}, which {root} lacks; staging it with "
+                    f"`gpuwm fetch-geog --datasets {dataset_in_use()} --source "
+                    f"{FETCH_SOURCE}` ({size}, SHA-256 pinned by the engine)")
                 fetch(root)
             built = dataclasses.replace(options, geog_root=str(root))
             fields, provenance = build_orographic_statistics(grid, built)

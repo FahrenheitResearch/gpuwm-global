@@ -138,6 +138,74 @@ DEFAULT_FRESH_STREAMS = (
 DEFAULT_FRESH_POINT_STREAMS = tuple(s for s in DEFAULT_FRESH_STREAMS if s not in ("atms", "goes-abi"))
 
 
+#: What ``da fresh`` held on the card at its peak: the CuPy pool's total at the live peak
+#: (``peak_total_bytes`` of the cycle receipt's ``device_memory``; the CUDA context comes on top),
+#: measured 21 Dec 2026 on one 96 GB card from the GDAS 2026-11-20 00Z analysis and one hourly cycle
+#: of iem-asos, with the T255 day as the base and T127 members: the light method (the successive
+#: correction, one member; 11.21 GiB live at its peak, 710 s) and the ensemble filter with 16 members
+#: (17.21 GiB live, 1368 s).  On a 16 GB sm_120 card the ensemble filter ran out of card in its first
+#: hour with 16 members and with 32 (15.7 GB allocated, 2026-11-23), and the light method passed there.
+FRESH_CARD_PEAK_BYTES = {"successive-correction": 13_508_928_512, 16: 19_093_517_312}
+#: The control and member truncations those figures were measured at; another shape is not priced.
+FRESH_CARD_SHAPE = (255, 127)
+LIGHT_FILTER = "successive-correction"
+
+
+def fresh_card_need_bytes(filter_name: str, members: int) -> int | None:
+    """The least card ``da fresh`` holds at its peak on the measured shape, or None when nothing at or
+    below this member count was measured: the light method's figure, or the ensemble figure of the
+    largest measured member count not above ``members`` (more members hold more, so it is a floor)."""
+    if filter_name != "letkf":
+        return int(FRESH_CARD_PEAK_BYTES[LIGHT_FILTER])
+    measured = [k for k in FRESH_CARD_PEAK_BYTES if isinstance(k, int) and k <= int(members)]
+    return int(FRESH_CARD_PEAK_BYTES[max(measured)]) if measured else None
+
+
+def fresh_card_choice(*, filter_name: str | None, members: int | None, truncation: int,
+                      ensemble_truncation: int | None, free_bytes: int | None):
+    """What ``da fresh`` runs on this card, decided before anything is fetched: ``(filter_name,
+    members, note)``.
+
+    THE BREAKAGE THIS PREVENTS: the plain command ran 32 ensemble members
+    on a 16 GB card, downloaded the analysis and the observations, and ran out of card in the
+    control's first hour, because the card was never read first.
+
+    On the measured shape (:data:`FRESH_CARD_SHAPE`), a card whose free memory is below what the
+    command would hold at least gets, when the command named neither a filter nor a member count,
+    the light method (one sentence says so, and the receipt's defaults keep it); when it named them,
+    a refusal before the download with the card's figure, the need and what fits.  A card that could
+    not be read, another shape, or a member count below every measured one is not decided here."""
+    from .da.options import EnsembleOptions
+
+    member_truncation = EnsembleOptions().truncation if ensemble_truncation is None else ensemble_truncation
+    if free_bytes is None or (int(truncation), int(member_truncation)) != FRESH_CARD_SHAPE:
+        return filter_name, members, None
+    name = DEFAULT_FRESH_FILTER if filter_name is None else str(filter_name)
+    count = members if members is not None else (DEFAULT_FRESH_MEMBERS if name == "letkf" else 1)
+    need = fresh_card_need_bytes(name, count)
+    if need is None or need <= free_bytes:
+        return filter_name, members, None
+    gib = 2.0 ** 30
+    light = fresh_card_need_bytes(LIGHT_FILTER, 1)
+    said = (f"the card has {free_bytes / gib:.1f} GiB free and `da fresh` with the {name} filter and "
+            f"{count} member{'s' if count != 1 else ''} holds at least {need / gib:.1f} GiB at its peak "
+            "on this shape (measured 21 Dec 2026)")
+    if filter_name is None and members is None and light <= free_bytes:
+        return LIGHT_FILTER, None, (
+            f"{said}, so this analysis runs the light method, --filter {LIGHT_FILTER} "
+            f"({light / gib:.1f} GiB); --filter letkf runs the ensemble on a card that holds it")
+    from .sizing import GlobalMemoryRefusal
+
+    fit = [k for k, v in FRESH_CARD_PEAK_BYTES.items() if isinstance(k, int) and v <= free_bytes]
+    if name == "letkf" and fit:
+        remedy = f"--members {max(fit)} fits this card"
+    elif light <= free_bytes:
+        remedy = f"--filter {LIGHT_FILTER} fits this card ({light / gib:.1f} GiB)"
+    else:
+        remedy = f"no analysis fits this card; --filter {LIGHT_FILTER} needs {light / gib:.1f} GiB"
+    raise GlobalMemoryRefusal(f"{said}: refused before anything is fetched; {remedy}.")
+
+
 def default_observation_bin_s(dt_s: float, member_dt_s: float | None, interval_s: float,
                               target_s: float = DEFAULT_FRESH_OBSERVATION_BIN_S) -> float:
     """The fresh door's observation bin: ``target_s`` (600 s) when the
@@ -201,6 +269,21 @@ def resolve_fresh_defaults(
         "filter": name, "members": int(count), "observation_bin_s": bin_s,
         "stream_specs": specs, "defaulted": defaulted,
     }
+
+
+def _card_free_bytes() -> int | None:
+    """This card's free bytes, read in a short-lived subprocess (the memory gate's probe), or None when
+    there is no card to read or it could not be read."""
+    try:
+        from gpuwm.core.preflight import device_memory_probe_subprocess
+        from gpuwm.local_gpu import no_local_gpu
+
+        if no_local_gpu():
+            return None
+        probe = device_memory_probe_subprocess()
+    except Exception:  # noqa: BLE001 - an unread card is not decided here
+        return None
+    return None if probe is None else int(probe["free_bytes"])
 
 
 def _now() -> dt.datetime:
@@ -835,6 +918,15 @@ def fresh(
     else:
         cutoff = now
     base_raw = tomllib.loads(Path(base_config).read_text(encoding="utf-8"))
+    card_note = None
+    if filter_name != LIGHT_FILTER:
+        filter_name, members, card_note = fresh_card_choice(
+            filter_name=filter_name, members=members,
+            truncation=int(base_raw.get("grid", {}).get("truncation", 0)),
+            ensemble_truncation=ensemble_truncation, free_bytes=_card_free_bytes())
+        if card_note is not None:
+            (progress or (lambda *_: None))(f"card: {card_note}")
+            defaulted_names = tuple(defaulted_names) + ("filter", "members")
     analysis_mode = str(base_raw.get("initial", {}).get("mode", "analytic")).lower() == "analysis"
     cycle_moment = None
     if analysis_cycle is not None:
@@ -972,6 +1064,7 @@ def fresh(
             "members": int(members), "observation_bin_s": observation_bin_s,
             "streams": list(stream_specs),
             "hybrid_beta": None if control_options is None else float(control_options.hybrid_beta),
+            "card": card_note,
             "rule": "the fresh door runs the completed system when the command names nothing else: "
                     "the ensemble filter, 32 members, 600 s bins (or the smallest multiple of the "
                     "step above it that divides the interval), the hybrid covariance at beta 0.75 "

@@ -32,7 +32,7 @@ from arwen_global.config import load_config
 from arwen_global.configs_dir import config_root, list_configs
 from arwen_global.constants import NATIVE_PHYSICS_ACKNOWLEDGEMENT
 from arwen_global.physics.native_options import NativePhysicsOptions
-from conftest import as_0_4_0_absorber
+from conftest import as_0_4_0_absorber, as_0_5_3_day
 from arwen_global.physics.native_suite import (
     NATIVE_COMPONENT_ORDER, native_component_order,
 )
@@ -133,7 +133,8 @@ def test_each_suite_day_differs_from_its_default_day_only_in_the_physics():
             "arwen_global_gdas_t127_native_sl_si_24h",
             "arwen_global_gdas_t255_native_sl_si_24h")):
         a = load_config(config_root() / f"{suite_day}.toml").config_identity
-        b = load_config(config_root() / f"{default_day}.toml").config_identity
+        # the default days as 0.5.3 shipped them: 0.5.4's cloud options and terrain filter are theirs alone
+        b = as_0_5_3_day(load_config(config_root() / f"{default_day}.toml")).config_identity
         differ = sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
         assert set(differ) <= {"name", "native_adapter_options"}, differ
 
@@ -158,7 +159,7 @@ def test_every_0_4_0_config_keeps_its_0_4_0_hash(name):
     old = as_0_4_0_absorber(cfg)
     assert (cfg.config_hash != pinned) == (old is not cfg), name
     assert old.config_hash == pinned, name
-    identity = cfg.config_identity.get("native_adapter_options") or {}
+    identity = old.config_identity.get("native_adapter_options") or {}
     assert not (NEW_KEYS & set(identity)), name
     assert sorted(identity) == PINNED["native_options_identity_keys"].get(name, []), name
 

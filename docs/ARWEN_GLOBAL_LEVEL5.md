@@ -435,7 +435,14 @@ the straight run did.
   radiation loads. The regional engine's RRTMGP uses the same NOAA CO2
   table; its CAMtr SSP2-4.5 scenario table (WRF's `ghg_input = 1`) serves
   only its older RRTMG wrappers and is not used here.
-- **Solar geometry.** WRF's `radconst` and `calc_coszen`: declination with
+- **The sun.** The Astronomical Almanac's position (declination within 0.01
+  degree, equation of time within 0.05 minute) and 1361 W/m2 at one
+  astronomical unit over the square of its distance, handed to WRF's
+  formulas (`arwen_global.sun`). Until 0.5.4 it was WRF's own sun, the next
+  two items, up to 1.0 degree and 10.5 W/m2 off; a strict run, and
+  `ARWEN_GLOBAL_FIX_SUN=0`, keep it, and so does a world with another tilt
+  or orbit.
+- **WRF's solar geometry.** WRF's `radconst` and `calc_coszen`: declination with
   a 23.5 degree obliquity and an equation of time, on WRF's zero-based
   fractional julian day over a **fixed 365-day orbit, in leap years too**.
   So from 1 March of a leap year to 31 December, every date takes the
@@ -444,11 +451,10 @@ the straight run did.
   31 December repeats the geometry of the 1 January that follows; the slip
   is at most one day and is recovered at the year end. Month ends are
   ordinary days.
-- **Solar constant.** WRF's `1370 x ECCFAC` (Paltridge and Platt
+- **WRF's solar constant.** WRF's `1370 x ECCFAC` (Paltridge and Platt
   eccentricity, the same 365-day julian): 1418.02 W/m2 at 1 January 00Z,
   1418.06 at its largest two days later and 1324.23 at its smallest, at
-  julian day 184.5 (4 July in a common year). It is WRF's choice and is kept,
-  because changing it moves every run: 1370 W/m2 is about 0.7 percent
+  julian day 184.5 (4 July in a common year): 1370 W/m2 is about 0.7 percent
   above the measured total solar irradiance near 1361 W/m2, about
   2.25 W/m2 more global-mean incoming at the top ((1370 - 1361) / 4). There
   is no solar-cycle variation.

@@ -6,6 +6,8 @@ grid point, always) and ``D`` its departure point::
     X^{n+1}_A - alpha dt (L X)^{n+1}_A = Q_X(D) + (dt/2) [2 N^n - N^{n-1}]_A
     Q_X = X^n + dt [ (1 - alpha) (L X)^n + (1/2) N^n ]
 
+(the halves are ``alpha`` and ``1 - alpha`` since 0.5.4, :class:`ResidualWeights`)
+
 ``L`` is the semi-implicit linear operator the shipped core already
 carries and ``N = A - L`` the nonlinear residual of the advective-form
 tendency.  This is the trapezoidal two-time-level scheme with the
@@ -102,6 +104,54 @@ from ..state import MoistHybridState
 
 #: The integrator names this package answers to.
 SEMILAG_INTEGRATORS = ("sl_si",)
+
+
+#: The nonlinear residuals of the dynamical bundle.
+RESIDUALS = ("n_u", "n_v", "n_theta", "n_lnps")
+
+
+class ResidualWeights:
+    """How much of the residual ``N = A - L`` acts at each end of the path.
+
+    ``L`` acts with ``alpha`` at the arrival point and ``1 - alpha`` at the
+    departure point.  ``N`` takes the same two weights.  Until 0.5.4 it took
+    one half at each end (the correction ``off_centring`` switched off, and
+    strict numerics, still do), and a parcel then met the pressure gradient
+    of a point ``(alpha - 1/2) dt`` further along its path than the Coriolis
+    force that balances it.  On an exact steady flow, solid-body rotation at
+    40 m/s in an isothermal atmosphere, the difference has a component
+    against the wind, ``(alpha - 1/2) dt f w u`` with ``w = u tan(lat) / a``
+    the parcel's rate of turning, and westward in both hemispheres: the flow
+    lost 2.7e-4 of its angular momentum a day at 300 s and 7.8e-4 at 900 s,
+    and nothing at alpha = 1/2.  With one pair of weights the pressure
+    gradient and the Coriolis force cancel at both ends, and what is left is
+    ``(alpha - 1/2) dt w**2 u``, the off-centring of the turning itself,
+    smaller by the Rossby number ``w / f`` (9e-6 and 2.2e-5 a day).
+
+    With the time-n+1 residual carried by the departure side (SETTLS) the
+    same shift of ``N`` by ``(alpha - 1/2) (N^n_A - N^{n-1}_D)`` gives
+    ``N^n - alpha N^{n-1}`` at the departure point and ``alpha N^n`` at the
+    arrival point: no new field and no new gather."""
+
+    def __init__(self, alpha: float, dt: float, scalar):
+        from ..corrections import enabled
+
+        self.matched = enabled("off_centring")
+        self.half = scalar(0.5 * dt)
+        self.dt, self.after = scalar(dt), scalar(alpha * dt)
+        self.before = scalar((1.0 - alpha) * dt)
+
+    def departure(self, now, previous=None):
+        """The departure side's share; ``previous`` (time n-1) where this
+        side carries the extrapolation."""
+        if self.matched:
+            return self.before * now if previous is None else self.dt * now - self.after * previous
+        return self.half * now if previous is None else self.half * (2.0 * now - previous)
+
+    def arrival(self, now, previous=None):
+        """The arrival side's share, ``previous`` as in :meth:`departure`."""
+        half = self.after if self.matched else self.half
+        return half * now if previous is None else half * (2.0 * now - previous)
 
 
 def grid_tables(model) -> SphericalGridTables:
@@ -422,31 +472,25 @@ def _semilag_step_resident(model, atmosphere: MoistHybridState, dt_s: float,
         # reference-subtracted form was retired, with the measurement).
         n_theta = -tendencies["l_theta"]
         n_lnps = tendencies["a_lnps"] - tendencies["l_lnps"]
-        half = scalar(0.5 * dt)
+        weigh = ResidualWeights(alpha, dt, scalar)
         lead = scalar((1.0 - alpha) * dt)
         if departure_residual:
             # Hortal's SETTLS: the residual extrapolated to t^{n+1} rides
             # the departure-side bundle, and the arrival point adds the
             # time-n residual (the assemble section below).
-            bundle_u = g["u"] + lead * tendencies["l_u"] + half * (
-                2.0 * n_u - previous.n_u)
-            bundle_v = g["v"] + lead * tendencies["l_v"] + half * (
-                2.0 * n_v - previous.n_v)
-            bundle_theta = g["theta"] + lead * tendencies["l_theta"] + half * (
-                2.0 * n_theta - previous.n_theta)
-            bundle_lnps = (
-                g["logps_anomaly"] + lead * tendencies["l_lnps"]
-                + half * (2.0 * n_lnps - previous.n_lnps)
-            )
+            ahead = {name: getattr(previous, name) for name in RESIDUALS}
         else:
-            bundle_u = g["u"] + lead * tendencies["l_u"] + half * n_u
-            bundle_v = g["v"] + lead * tendencies["l_v"] + half * n_v
-            bundle_theta = (
-                g["theta"] + lead * tendencies["l_theta"] + half * n_theta)
-            # About ln(p_ref): arwen_global.lnps_reference says why.
-            bundle_lnps = (
-                g["logps_anomaly"] + lead * tendencies["l_lnps"] + half * n_lnps
-            )
+            ahead = dict.fromkeys(RESIDUALS)
+        bundle_u = (g["u"] + lead * tendencies["l_u"]
+                    + weigh.departure(n_u, ahead["n_u"]))
+        bundle_v = (g["v"] + lead * tendencies["l_v"]
+                    + weigh.departure(n_v, ahead["n_v"]))
+        bundle_theta = (g["theta"] + lead * tendencies["l_theta"]
+                        + weigh.departure(n_theta, ahead["n_theta"]))
+        # About ln(p_ref): arwen_global.lnps_reference says why.
+        bundle_lnps = (g["logps_anomaly"] + lead * tendencies["l_lnps"]
+                       + weigh.departure(n_lnps, ahead["n_lnps"]))
+        del ahead
         del tendencies
         bundle_x, bundle_y, bundle_z = cartesian_wind(
             bundle_u, bundle_v, tables
@@ -590,19 +634,14 @@ def _semilag_step_resident(model, atmosphere: MoistHybridState, dt_s: float,
     with prof.section("assemble"):
         if (startup or options.extrapolation == "none"
                 or departure_residual):
-            arrival_u = arrival_u + half * n_u
-            arrival_v = arrival_v + half * n_v
-            departure_theta = departure_theta + half * n_theta
-            departure_lnps = departure_lnps + half * n_lnps
+            ahead = dict.fromkeys(RESIDUALS)
         else:
-            arrival_u = arrival_u + half * (2.0 * n_u - previous.n_u)
-            arrival_v = arrival_v + half * (2.0 * n_v - previous.n_v)
-            departure_theta = departure_theta + half * (
-                2.0 * n_theta - previous.n_theta
-            )
-            departure_lnps = departure_lnps + half * (
-                2.0 * n_lnps - previous.n_lnps
-            )
+            ahead = {name: getattr(previous, name) for name in RESIDUALS}
+        arrival_u = arrival_u + weigh.arrival(n_u, ahead["n_u"])
+        arrival_v = arrival_v + weigh.arrival(n_v, ahead["n_v"])
+        departure_theta = departure_theta + weigh.arrival(n_theta, ahead["n_theta"])
+        departure_lnps = departure_lnps + weigh.arrival(n_lnps, ahead["n_lnps"])
+        del ahead
         trial_zeta, trial_divergence = model.vector.vordiv_from_wind(
             arrival_u, arrival_v
         )
@@ -1151,28 +1190,24 @@ def _band_pass(model, atmosphere, sources, mass_grid, window, *, tables,
     n_v = a_v - l_v
     n_theta = -l_theta
     n_lnps = a_lnps - l_lnps
-    half = scalar(0.5 * dt)
     alpha = float(model.semi_implicit.off_centring_weight)
+    weigh = ResidualWeights(alpha, dt, scalar)
     lead = scalar((1.0 - alpha) * dt)
     if extrapolate and departure_residual:
         # Hortal's SETTLS: the residual extrapolated to t^{n+1} rides the
         # departure-side bundle on every held row, and the arrival point
         # adds the time-n residual (the assembly below).
-        bundle_u = g["u"] + lead * l_u + half * (
-            2.0 * n_u - _previous(previous, "n_u", held, xp))
-        bundle_v = g["v"] + lead * l_v + half * (
-            2.0 * n_v - _previous(previous, "n_v", held, xp))
-        bundle_theta = g["theta"] + lead * l_theta + half * (
-            2.0 * n_theta - _previous(previous, "n_theta", held, xp))
-        bundle_lnps = (
-            g["logps_anomaly"] + lead * l_lnps
-            + half * (2.0 * n_lnps - _previous(previous, "n_lnps", held, xp))
-        )
+        def ahead(name):
+            return _previous(previous, name, held, xp)
     else:
-        bundle_u = g["u"] + lead * l_u + half * n_u
-        bundle_v = g["v"] + lead * l_v + half * n_v
-        bundle_theta = g["theta"] + lead * l_theta + half * n_theta
-        bundle_lnps = g["logps_anomaly"] + lead * l_lnps + half * n_lnps
+        def ahead(name):
+            return None
+    bundle_u = g["u"] + lead * l_u + weigh.departure(n_u, ahead("n_u"))
+    bundle_v = g["v"] + lead * l_v + weigh.departure(n_v, ahead("n_v"))
+    bundle_theta = (g["theta"] + lead * l_theta
+                    + weigh.departure(n_theta, ahead("n_theta")))
+    bundle_lnps = (g["logps_anomaly"] + lead * l_lnps
+                   + weigh.departure(n_lnps, ahead("n_lnps")))
     del a_u, a_v, a_lnps, l_u, l_v, l_theta, l_lnps
     bundle_x, bundle_y, bundle_z = cartesian_wind(
         bundle_u, bundle_v, tables, rows=held)
@@ -1268,21 +1303,15 @@ def _band_pass(model, atmosphere, sources, mass_grid, window, *, tables,
     n_lnps_own = mine(n_lnps)
     del n_u, n_v, n_theta, n_lnps
     if not extrapolate or departure_residual:
-        arrival_u = arrival_u + half * n_u_own
-        arrival_v = arrival_v + half * n_v_own
-        departure_theta = departure_theta + half * n_theta_own
-        departure_lnps = departure_lnps + half * n_lnps_own
+        def ahead(name):
+            return None
     else:
-        arrival_u = arrival_u + half * (
-            2.0 * n_u_own - _previous(previous, "n_u", rows, xp))
-        arrival_v = arrival_v + half * (
-            2.0 * n_v_own - _previous(previous, "n_v", rows, xp))
-        departure_theta = departure_theta + half * (
-            2.0 * n_theta_own - _previous(previous, "n_theta", rows, xp)
-        )
-        departure_lnps = departure_lnps + half * (
-            2.0 * n_lnps_own - _previous(previous, "n_lnps", rows, xp)
-        )
+        def ahead(name):
+            return _previous(previous, name, rows, xp)
+    arrival_u = arrival_u + weigh.arrival(n_u_own, ahead("n_u"))
+    arrival_v = arrival_v + weigh.arrival(n_v_own, ahead("n_v"))
+    departure_theta = departure_theta + weigh.arrival(n_theta_own, ahead("n_theta"))
+    departure_lnps = departure_lnps + weigh.arrival(n_lnps_own, ahead("n_lnps"))
 
     window.raise_if_escaped("step")
     result = _BandResult()
@@ -1391,7 +1420,6 @@ def _semilag_step_banded(model, atmosphere: MoistHybridState, dt_s: float,
         extrapolate and options.extrapolation == "settls_departure")
     departure_residual = bool(
         extrapolate and options.extrapolation in RESIDUAL_DEPARTURE_FORMS)
-    half = scalar(0.5 * dt)
 
     with prof.section("grid_state"):
         sources = model.grid_sources(

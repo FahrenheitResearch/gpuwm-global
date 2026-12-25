@@ -122,6 +122,11 @@ class ReferenceFamily:
     fetch_arguments: tuple[str, ...]
     file_pattern: str
     cycle_hours: tuple[int, ...]
+    #: The first instant whose analysis ``mapping`` can read (UTC stamp), and
+    #: why an earlier one cannot: an earlier instant is a named missing row,
+    #: neither fetched nor decoded.
+    readable_from: str = ""
+    unreadable_before: str = ""
 
 
 REFERENCE_FAMILIES: dict[str, ReferenceFamily] = {
@@ -138,14 +143,28 @@ REFERENCE_FAMILIES: dict[str, ReferenceFamily] = {
         label="ifs",
         subject="the IFS analysis: the ECMWF open-data oper cycle's 0 h field on the 0.25 degree grid",
         # By file name: the engine's ecmwf-open-data row is the regional
-        # forecast mapping, and the bare id answers both tables with
-        # different bytes (MappingTablesDisagree); this package's global
-        # row is the one that decodes the whole globe on isobaric levels.
-        mapping="rw-wps-ecmwf-open-data-global-forecast-grib2.mapping.json",
+        # forecast mapping.  This package's global analysis row decodes the
+        # whole globe on isobaric levels, and its composition (beside it in
+        # data/package-mappings) supplies the terrain from the file's own
+        # orography, or from each column's height at its surface pressure
+        # when the file carries none (before 2024-12-03 00Z), and reads the
+        # soil in either of the feed's two spellings.
+        mapping="rw-wps-ecmwf-open-data-global-analysis-grib2.mapping.json",
         fetch_source="ecmwf-open-data",
         fetch_arguments=("--hours", "0", "--mode", "full-file"),
         file_pattern="%Y%m%d%H0000-0h-oper-fc.grib2",
         cycle_hours=(0, 12),
+        # The feed's 0 h object, read from its index files: 14 pressure
+        # levels from 2026-05-13 (13, without 10 hPa, before: the row's era
+        # ladder), a surface geopotential only from 2024-12-03 00Z, soil as
+        # level-indexed records from 2024-11-12 12Z and as depth-layer
+        # records before.  Before 2024-03-18 12Z the soil is not all there:
+        # three of the eight records from 2024-03-06, one before (and 9
+        # pressure levels to 2024-03-05), and the row needs all eight.
+        readable_from="2024-03-18T12:00:00Z",
+        unreadable_before=("the ECMWF open-data object carries all eight soil records only from "
+                           "2024-03-18 12Z (three of them from 2024-03-06, one before), which this "
+                           "row needs; no IFS row for this instant"),
     ),
 }
 
@@ -298,9 +317,29 @@ def asos_record(obs_dir: Path, valid_times: list[dt.datetime], progress=None) ->
     return out / "record.json"
 
 
-def igra2_table(obs_dir: Path, valid_times: list[dt.datetime], progress=None) -> Path:
+def igra2_absent_reason(valid_times: list[dt.datetime]) -> str:
+    """Why a window has no radiosonde rows when :func:`igra2_table` does not fetch."""
+    years = sorted({_utc(v).year for v in valid_times})
+    span = f"{years[0]}" if len(years) == 1 else f"{years[0]} to {years[-1]}"
+    return (f"rw_igra2 reads the IGRA2 year-to-date collection, which holds no {span} soundings; the "
+            "period-of-record collection (every station's whole history) is not fetched")
+
+
+def igra2_table(obs_dir: Path, valid_times: list[dt.datetime], progress=None, *,
+                now: dt.datetime | None = None) -> Path | None:
     """The radiosonde mandatory levels of the window as a neutral table,
-    through ``rw_igra2`` (the year-to-date archive, every station)."""
+    through ``rw_igra2`` (the year-to-date archive, every station).
+
+    ``None``, with nothing fetched, when the window ends before the year before
+    ``now``: the year-to-date collection cannot file one of its soundings, and
+    its fetch is about 18 minutes for every station.  Until 0.5.4 a day such as
+    2024-05-21 fetched it anyway and its scorecard printed an empty radiosonde
+    table with no reason; :func:`igra2_absent_reason` now says why."""
+    now = _utc(now or dt.datetime.now(dt.timezone.utc))
+    if _utc(valid_times[-1]).year < now.year - 1:
+        if progress is not None:
+            progress(f"score:   rw_igra2 not run: {igra2_absent_reason(valid_times)}")
+        return None
     out = Path(obs_dir) / "igra2"
     raw = out / "raw"
     raw.mkdir(parents=True, exist_ok=True)
@@ -628,6 +667,11 @@ def gather_references(by_family: dict, families, valid_times, root: Path, *, pro
                 continue
             if _stamp(valid) in by_family.get(family_label, {}):
                 continue
+            if family.readable_from and _stamp(valid) < family.readable_from:
+                failures.append({"family": family_label, "valid_time": _stamp(valid),
+                                 "reason": family.unreadable_before})
+                progress(f"score: {family_label} analysis {_stamp(valid)} NOT fetched: {family.unreadable_before}")
+                continue
             progress(f"score: {family_label} analysis {_stamp(valid)} through gpuwm fetch")
             try:
                 by_family.setdefault(family_label, {})[_stamp(valid)] = fetch(family, valid, root)
@@ -726,9 +770,12 @@ def score_forecast(
     if asos is None:
         progress("score: ASOS through rw_asos (networks, stations, fetch, decode)")
         asos = asos_record(out_dir / "obs", valid_times, progress)
+    igra2_absent = None
     if igra2 is None:
         progress("score: radiosondes through rw_igra2 (fetch, table --mandatory-only)")
         igra2 = igra2_table(out_dir / "obs", valid_times, progress)
+        if igra2 is None:
+            igra2_absent = igra2_absent_reason(valid_times)
 
     by_family: dict[str, dict[str, Path]] = {}
     for family_label, path in references or []:
@@ -759,7 +806,10 @@ def score_forecast(
             observations, seam)
         entry["surface"] = surface
         plf = reader.sample(row["path"])
-        raw_soundings, sounding_counters = soundings_from_table(igra2, row["valid"])
+        if igra2 is not None:
+            raw_soundings, sounding_counters = soundings_from_table(igra2, row["valid"])
+        else:
+            raw_soundings, sounding_counters = [], {"absent": igra2_absent}
         frames = {}
         for name, files in sorted(by_family.items()):
             if stamp in files:
@@ -781,7 +831,7 @@ def score_forecast(
             entry["upper_air"] = upper
         else:
             entry["upper_air"] = None
-            entry["upper_air_absent"] = f"the radiosonde table files no sounding under {stamp}"
+            entry["upper_air_absent"] = igra2_absent or f"the radiosonde table files no sounding under {stamp}"
         entry["analyses"] = {}
         for name, (path, frame, decode) in frames.items():
             ref = reference_fields(frame, grid, path=str(path), decode=decode)
@@ -805,7 +855,8 @@ def score_forecast(
         "integrator": receipt.get("config", {}).get("integrator"),
         "start_time_utc": _stamp(rows[0]["valid"] - dt.timedelta(seconds=rows[0]["time_s"])),
         "surface_geopotential": phi_provenance,
-        "observations": {"asos_record": str(asos), "igra2_table": str(igra2),
+        "observations": {"asos_record": str(asos), "igra2_table": str(igra2) if igra2 is not None else None,
+                         "igra2_absent": igra2_absent,
                          "doors": ["rw_asos", "rw_igra2"]},
         "references": {name: {"subject": REFERENCE_FAMILIES[name].subject, "mapping": str(mappings[name]),
                               "files": {k: str(v) for k, v in sorted(files.items())}}
@@ -860,6 +911,10 @@ def scorecard_lines(payload: dict) -> list[str]:
     lines.append("")
     lines.append("Radiosondes (IGRA2 via rw_igra2), global, minus observation: bias / rmse; winds: rmsve")
     lines.append(f"{'lead h':>6s} {'row':18s} {'sites':>5s} {'Z500 m':>15s} {'T850 K':>15s} {'T500 K':>15s} {'W250':>7s} {'W850':>7s}")
+    if not any(lead.get("upper_air") for lead in payload["leads"]):
+        reason = ((payload.get("observations") or {}).get("igra2_absent")
+                  or "the radiosonde table files no sounding at any scored lead")
+        lines.append(f"No radiosonde rows: {reason}")
     for lead in payload["leads"]:
         upper = lead.get("upper_air")
         if not upper:

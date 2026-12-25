@@ -1369,7 +1369,7 @@ def representation_floor(frame, receipt: dict, *, levels_pa=LEVELS_PA, path: str
     against the artifact."""
     from arwen_global.spectral.vector import VorticityDivergenceOperator
 
-    from .analysis_initial import _global_regridder, _to_model_levels, surface_virtual_temperature
+    from .analysis_initial import _global_regridder, _to_model_levels, move_surface_pressure
     from .vertical import HybridCoordinate
 
     transform = build_transform_from_receipt(receipt)
@@ -1440,8 +1440,7 @@ def representation_floor(frame, receipt: dict, *, levels_pa=LEVELS_PA, path: str
     # hydrostatic geopotential from those coefficients exactly as it does
     # for a checkpoint, so this row is the hour-0 checkpoint in float64.
     phi_model = truncate(phi_s)
-    virtual_surface = surface_virtual_temperature(t_src, q_src, ln_source, ps)
-    ps_model = ps * np.exp((phi_s - phi_model) / (DRY_AIR_GAS_CONSTANT * virtual_surface))
+    ps_model = move_surface_pressure(ps, phi_s - phi_model, t_src, q_src, ln_source)
     p_full_model = np.asarray(vertical.pressure(ps_model, transform.backend)["p_full"], dtype=np.float64)
     ln_model = np.log(p_full_model)
     t_model = _to_model_levels(t_src, ln_source, ln_model, extrapolate_below=True)

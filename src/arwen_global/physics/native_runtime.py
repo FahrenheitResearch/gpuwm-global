@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from .. import corrections
 from ..profile import profiler_of
 from ..constants import (
     CONVECTIVE_RAIN_ACCUMULATOR,
@@ -26,6 +27,7 @@ from ..statics import (
 )
 from ..water import SOIL_LAYER_THICKNESS_M
 from . import frozen_surface
+from . import pbl_budget
 from .native_state import (
     CUMULUS_DYNAMICS_QV_LANE, CUMULUS_DYNAMICS_THETA_LANE, CUMULUS_EXIT_QV,
     CUMULUS_EXIT_THETA, CUMULUS_EXIT_TIME_KEY, NOAH_SNOW_AGE,
@@ -412,6 +414,9 @@ class NativePhysicsRuntime:
                 # second band's driver costs its geometry planes and the
                 # trace-gas read, not a second set of tables.
                 radiation_class, world_sun = module.RRTMGPRadiation, {}
+                if corrections.enabled("sun"):
+                    from ..sun import almanac_radiation_class
+                    radiation_class = almanac_radiation_class(radiation_class)
                 if self.world_sun is not None:
                     # Another world's sun: the same radiation with its two
                     # sun methods overridden (arwen_global.world.radiation).
@@ -1829,11 +1834,16 @@ class NativePhysicsRuntime:
         exner = xp.power(xp.float32(c.P0) / xp.asarray(psfc, dtype=xp.float32), xp.float32(c.RCP))
         chs = xp.asarray(f["chs"], dtype=xp.float32)
         exchange_heat = rho * xp.float32(c.CP) * chs * exner
+        ice_heat = f["ice_hfx"]
+        if corrections.enabled("ice_lake_heat"):
+            # The surface layer's flux is one of potential temperature; the ice loses the energy the air gains.
+            energy = pbl_budget.surface_exner(xp, psfc)
+            exchange_heat, ice_heat = exchange_heat * energy, ice_heat * energy
         exchange_moisture = rho * xp.float32(self._ice_moisture_availability(persistent)) * chs
         column = frozen_surface.column_step(
             layers=layers, dz=dz, snow_depth_m=f["noah_snowh"], bottom_k=bottom,
             bottom_extra_resistance=extra, swdown=f["swdown"], albedo=ice_albedo,
-            glw=f["glw"], emissivity=ice_emissivity, hfx=f["ice_hfx"], qfx=f["ice_qfx"],
+            glw=f["glw"], emissivity=ice_emissivity, hfx=ice_heat, qfx=f["ice_qfx"],
             dt_s=elapsed, xp=xp,
             exchange_heat_w_m2_k=exchange_heat, exchange_moisture_kg_m2_s=exchange_moisture,
             skin_reference_k=skin_seen, psfc_pa=psfc,
@@ -1916,11 +1926,14 @@ class NativePhysicsRuntime:
         skin = xp.asarray(surface.temperature_k, dtype=xp.float32)
         emissivity = xp.asarray(surface.emissivity, dtype=xp.float32)
         albedo = xp.asarray(surface.albedo, dtype=xp.float32)
+        heat = f["hfx"]
+        if corrections.enabled("ice_lake_heat"):
+            heat = heat * pbl_budget.surface_exner(xp, batch.arrays["p_half"][0])
         net = (
             f["swdown"] * (xp.float32(1.0) - albedo)
             + emissivity * f["glw"]
             - emissivity * xp.float32(STEFAN_BOLTZMANN) * skin ** 4
-            - f["hfx"]
+            - heat
             - xp.float32(LATENT_HEAT_VAPORIZATION) * f["qfx"]
         )
         capacity = xp.asarray(surface.heat_capacity_j_m2_k, dtype=xp.float32)
@@ -1933,10 +1946,29 @@ class NativePhysicsRuntime:
             persistent.metadata.get("lake_surface_calls", 0)
         ) + 1
 
-    def _satmedmf_pbl(self, batch, persistent, dz):
+    def _scheme_heat_flux(self, batch, persistent, *, diffuses_temperature: bool):
+        """The heat flux the boundary-layer scheme gets, of its own kind (pbl_budget)."""
+        flux = persistent.arrays["hfx"]
+        if not corrections.enabled("land_heat"):
+            return flux
+        xp = batch.xp
+        if persistent.metadata.get("last_land_time_s") is None:
+            land_model = xp.zeros(flux.shape, dtype=bool)  # the land model has not run: every flux is the surface layer's
+        else:
+            land_model = (self._xland(batch) < xp.float32(1.5)) & ~self._frozen_columns(batch, persistent)
+        return pbl_budget.heat_flux(
+            xp, flux, surface_pressure_pa=batch.arrays["p_half"][0], land_model=land_model,
+            diffuses_temperature=diffuses_temperature)
+
+    def _satmedmf_pbl(self, batch, persistent, dz, hfx):
         """Run GFS SA-TKE-EDMF PBL on device columns (fast FP32 GPU port by default)."""
         xp = batch.xp
         f = persistent.arrays
+        qfx = f["qfx"]
+        if corrections.enabled("edmf_air_density"):
+            # Both forms divide by p / (R_d T) and lay the flux into a layer of dp / g: the air's own density has T_v.
+            moist = batch.arrays["virtual_temperature"][0] / batch.arrays["temperature"][0]
+            hfx, qfx = hfx * moist, qfx * moist
         nz, nlat, nlon = batch.shape
         if "tke_edmf" not in f or tuple(f["tke_edmf"].shape) != (nz, nlat, nlon):
             f["tke_edmf"] = xp.full((nz, nlat, nlon), xp.float32(0.01), dtype=xp.float32)
@@ -1953,7 +1985,7 @@ class NativePhysicsRuntime:
                 batch.arrays["p_full"], batch.arrays["p_half"], batch.arrays["exner"], dz,
                 f["rad_rthratensw"], f["rad_rthratenlw"], f["tke_edmf"],
                 f["znt"], batch.surface.vegetation_fraction, self._xland(batch),
-                f["br"], batch.surface.temperature_k, f["hfx"], f["qfx"],
+                f["br"], batch.surface.temperature_k, hfx, qfx,
                 f["ust"], f["wspd"], f["u10"], f["v10"], f["fm"], f["fh"],
                 dx_m=float(self.options.dx_m),
                 dt_s=float(batch.dt_s),
@@ -1994,8 +2026,8 @@ class NativePhysicsRuntime:
         planes = {
             "znt": f["znt"], "vegfra": batch.surface.vegetation_fraction,
             "xland": self._xland(batch), "br": f["br"],
-            "tsk": batch.surface.temperature_k, "hfx": f["hfx"],
-            "qfx": f["qfx"], "ust": f["ust"], "wspd": f["wspd"],
+            "tsk": batch.surface.temperature_k, "hfx": hfx,
+            "qfx": qfx, "ust": f["ust"], "wspd": f["wspd"],
             "u10": f["u10"], "v10": f["v10"], "fm": f["fm"], "fh": f["fh"],
         }
         planes = {name: plane.reshape(n) for name, plane in planes.items()}
@@ -2097,8 +2129,10 @@ class NativePhysicsRuntime:
     def _pbl_step(self, batch, persistent):
         f = persistent.arrays
         dz = self._dz(batch)
-        if self.options.pbl in {"satmedmf", "satmedmf_fp32", "satmedmf_fp64"}:
-            out = self._satmedmf_pbl(batch, persistent, dz)
+        edmf = self.options.pbl in {"satmedmf", "satmedmf_fp32", "satmedmf_fp64"}
+        hfx = self._scheme_heat_flux(batch, persistent, diffuses_temperature=edmf)
+        if edmf:
+            out = self._satmedmf_pbl(batch, persistent, dz, hfx)
         else:
             module = self._module("arwen_global.core.ysu")
             out = module.launch_ysu(
@@ -2108,7 +2142,7 @@ class NativePhysicsRuntime:
                 batch.arrays["exner"], dz,
                 rthraten=f["rad_rthratenlw"] + f["rad_rthratensw"],
                 psfc=batch.arrays["p_half"][0], znt=f["znt"], ust=f["ust"],
-                hfx=f["hfx"], qfx=f["qfx"], wspd=f["wspd"], br=f["br"],
+                hfx=hfx, qfx=f["qfx"], wspd=f["wspd"], br=f["br"],
                 psim=f["fm"], psih=f["fh"],
                 xland=self._xland(batch),
                 u10=f["u10"], v10=f["v10"], dt=batch.dt_s,
@@ -2116,6 +2150,9 @@ class NativePhysicsRuntime:
                 free_atmosphere_mixing_length=(
                     self.options.ysu_free_atmosphere_mixing_length),
             )
+        if corrections.enabled("pbl_water"):
+            pbl_budget.column_water_rates(
+                batch.xp, batch.arrays, out, batch.dry_fraction, batch.dt_s, contents=edmf)
         if self.options.orographic_drag_enabled:
             # WRF's PBL driver adds gwd_opt's drag to RUBLTEN/RVBLTEN after
             # the PBL scheme, from the same column state the PBL scheme read
@@ -2672,6 +2709,7 @@ class NativePhysicsRuntime:
         # adds, so the integral and the measured change below differ only
         # by the float32 rounding of the updated species.
         rain_model = None
+        per_moist_mass = self.options.cumulus_scheme == "gf" and corrections.enabled("gf_water")
         for name, target in CUMULUS_RATE_FIELDS:
             rate = getattr(result, name, None)
             if rate is None:
@@ -2681,6 +2719,9 @@ class NativePhysicsRuntime:
                     f"cumulus {name} shape {tuple(rate.shape)} != {shape}"
                 )
             increment = step * xp.asarray(rate, dtype=xp.float32)
+            if per_moist_mass and target in WATER_SPECIES:
+                # sum(dr dp / g) is what the scheme's heating was formed with: laid on the dry mass the column holds.
+                increment /= xp.asarray(batch.dry_fraction, dtype=xp.float32)
             if target == "qc" and getattr(self, "_tempo_detr_qc", None) is not None:
                 self._tempo_detr_qc = self._tempo_detr_qc + xp.maximum(increment, xp.float32(0.0))
             elif target == "qi" and getattr(self, "_tempo_detr_qi", None) is not None:
@@ -3131,8 +3172,9 @@ class NativePhysicsRuntime:
         # the dycore's ledger will see: the kernel's own kg/m2 total is
         # formed from its mixing ratios and rho*dz and differs from that by
         # O(q) -- 1-2% of a burst, above the repair gate on a 1 kg/m2 event
-        # -- so it feeds the accumulators and the land buckets Noah is
-        # forced with, not the closure (audit 2026-09-01 NB-3).  Column
+        # -- so it is not the closure (audit 2026-09-01 NB-3), and the
+        # accumulators and the land buckets Noah is forced with take the
+        # kernel's species in the metric's amount (``rain_mass``).  Column
         # interior conversions conserve mixing-ratio water, and the metric
         # prices r_x at the batch's INBOUND dry fraction (native_batch
         # docstring), so they conserve this reading too and fallout is the
@@ -3143,12 +3185,15 @@ class NativePhysicsRuntime:
         total = xp.maximum(f["rainncv"], 0.0)
         snow = xp.minimum(xp.maximum(f["snowncv"], 0.0), total)
         graupel = xp.minimum(xp.maximum(f["graupelncv"], 0.0), total - snow)
-        liquid = total - snow - graupel
         # The suite clips the water species after the call
         # (native_suite._validate_result), so this reading is not handed on.
-        self._credit_reservoir(
-            batch, column_before - self._water_after(batch, hand_on=False)
-        )
+        lost = column_before - self._water_after(batch, hand_on=False)
+        self._credit_reservoir(batch, lost)
+        if corrections.enabled("rain_mass"):
+            # The rain on the maps and into the land is the water the column lost, in the model's own mass.
+            share = pbl_budget.fallen_share(xp, lost, total)
+            total, snow, graupel = total * share, snow * share, graupel * share
+        liquid = total - snow - graupel
         batch.surface.accumulated_rain_kg_m2 += liquid
         batch.surface.accumulated_snow_kg_m2 += snow
         batch.surface.accumulated_graupel_kg_m2 += graupel

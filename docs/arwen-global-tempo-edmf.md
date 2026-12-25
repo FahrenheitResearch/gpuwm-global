@@ -154,7 +154,7 @@ How they are coupled here (`arwen_global/physics/native_runtime.py`):
 
 ## What it needs from gpuwm
 
-**This release's own pin, `gpuwm>=3.0.8,<3.1`; the suite is measured on
+**This release's own pin, `gpuwm>=3.0.8,<3.2`; the suite is measured on
 gpuwm 3.0.8.** It needs three things 3.0.8 adds: GFS SAS's and NSCV's
 convective cloud handed to the radiation (`GfsSas.convective_cloud`,
 `launch_shcu_nscv(convective_cloud=True)`; without them the suite is refused

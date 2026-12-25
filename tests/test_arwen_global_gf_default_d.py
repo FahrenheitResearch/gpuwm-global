@@ -10,7 +10,7 @@ added.  The hashes are pinned in tests/data/gf_default_d_hashes_before.json.
 """
 from __future__ import annotations
 
-from conftest import as_0_4_0_absorber
+from conftest import as_0_4_0_absorber, as_0_5_3_text
 import json
 from pathlib import Path
 
@@ -113,7 +113,7 @@ def _runs_gf(cfg) -> bool:
 
 
 def _back(tmp_path, name):
-    text = (config_root() / f"{name}.toml").read_text(encoding="utf-8")
+    text = as_0_5_3_text((config_root() / f"{name}.toml").read_text(encoding="utf-8"))
     lines = text.splitlines(keepends=True)
     hits = [i for i, line in enumerate(lines) if line.startswith("native_adapter_options = {")]
     assert len(hits) == 1, name

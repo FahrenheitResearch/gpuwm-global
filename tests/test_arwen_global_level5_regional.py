@@ -48,6 +48,14 @@ _KAPPA = 287.0 / 1004.0
 _BASE_SURFACE_PRESSURE_PA = 100_000.0
 
 
+@pytest.fixture(autouse=True)
+def _a_forecast_process(monkeypatch):
+    """An adjoint test earlier in the session leaves the earlier path selected for its process."""
+    from arwen_global import turbo
+
+    monkeypatch.setattr(turbo, "_EARLIER_PATH", False)
+
+
 def _base_state(cfg):
     """Hydrostatic base state for the fixture target, surface-to-top.
 
@@ -398,6 +406,24 @@ def test_theta_below_the_parent_bottom_follows_the_standard_lapse():
 
 
 @requires_render_kernels
+def test_the_surface_pressure_on_other_ground_keeps_the_heights(monkeypatch):
+    """A standard atmosphere over ground at 1500 m, moved to ground at 500 to 2500 m: the pressure is the atmosphere's."""
+    from arwen_global.regional.translate import surface_pressure_on
+
+    r, g, lapse = 287.0, 9.80616, 0.0065
+    pressure = lambda z: 101325.0 * (1.0 - lapse * z / 288.15) ** (g / (r * lapse))
+    ground, targets = 1500.0, np.array([[500.0, 1000.0, 1500.0, 2000.0, 2500.0]])
+    ps = np.full(targets.shape, pressure(ground))
+    sigma = np.linspace(0.05, 0.997, 60)[:, None, None]
+    p_full = sigma * ps
+    tv = 288.15 * (p_full / 101325.0) ** (r * lapse / g)
+    moved = lambda: surface_pressure_on(g * targets, g * np.full(targets.shape, ground), ps, p_full, tv)
+    np.testing.assert_allclose(moved(), pressure(targets), atol=3.0)
+    monkeypatch.setenv("ARWEN_GLOBAL_FIX_START_PRESSURE", "0")
+    high = moved() - pressure(targets)
+    assert high[0, 0] > 80.0 and high[0, 4] > 80.0 and abs(high[0, 2]) < 1e-6
+
+
 def test_extrapolation_past_one_parent_bottom_layer_is_refused():
     source_p = np.array([200.0, 500.0, 850.0, 985.0])[:, None, None] * 100.0
     theta = np.array([400.0, 330.0, 300.0, 289.0])[:, None, None]

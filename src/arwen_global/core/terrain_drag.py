@@ -54,6 +54,15 @@ _EP_1 = np.float32(_R_V / _R_D - np.float32(1.0))
 _PI = np.float32(3.141592653)
 
 
+def module_options() -> tuple[str, ...]:
+    """The build a call takes: the physics fast part's define added
+    (``glibc_flt32.cuh``'s native ``powf``) when that part runs."""
+    from arwen_global.core.kernels import _turbo_physics
+
+    return (MODULE_OPTIONS + ("-DARWEN_GLOBAL_TURBO_PHYSICS=1",)
+            if _turbo_physics() else MODULE_OPTIONS)
+
+
 def module_source() -> str:
     """The exact source string NVRTC compiles."""
     from arwen_global.core.kernels import _preamble
@@ -64,7 +73,7 @@ def module_source() -> str:
 
 
 @lru_cache(maxsize=None)
-def _module(device: int):
+def _module(device: int, options: tuple[str, ...] = MODULE_OPTIONS):
     """NVRTC directly, -fmad=false and --ftz=false, one module per device.
 
     Not ``cupy.RawModule``: CuPy appends ``-ftz=true`` after the caller's
@@ -88,10 +97,10 @@ def _module(device: int):
     source = module_source()
     with cp.cuda.Device(device), observe_module_compile(MODULE_KEY):
         ptx, _ = compiler.compile_using_nvrtc(
-            source, MODULE_OPTIONS, None, "terrain_drag.cu")
+            source, options, None, "terrain_drag.cu")
         module = cp.cuda.function.Module()
         module.load(ptx.encode() if isinstance(ptx, str) else ptx)
-    record_module(MODULE_KEY, source=source, options=MODULE_OPTIONS,
+    record_module(MODULE_KEY, source=source, options=options,
                   module=None)
     return module
 
@@ -99,7 +108,7 @@ def _module(device: int):
 def _kernel(name: str):
     import cupy as cp
 
-    return _module(cp.cuda.Device().id).get_function(name)
+    return _module(cp.cuda.Device().id, module_options()).get_function(name)
 
 
 def _f32(xp, array, shape, name):

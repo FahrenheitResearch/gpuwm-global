@@ -1,10 +1,11 @@
-"""The fast parts' switches: the four default parts on unless set to 0, the
-others off unless asked, a part asked for refused by name under strict
-numerics, the default parts on their earlier path under strict numerics and
-behind an adjoint door, and the receipt saying which ran.
+"""The fast parts' switches: every part on unless set to 0, a part asked for
+refused by name under strict numerics, the default parts on their earlier path
+under strict numerics and behind an adjoint door, the two parts that hold card
+memory given only to a run whose card holds them, and the receipt saying which
+ran.
 
-THE BREAKAGE THESE PREVENT.  An opt-in part must never run in a default run;
-a default part must never run in the strict proof mode (whose whole claim is
+THE BREAKAGE THESE PREVENT.  A plain run must not leave a fast part off; a
+default part must never run in the strict proof mode (whose whole claim is
 the earlier words) or under an adjoint door (whose derivatives are of the
 earlier step); a part set to 0 must take the earlier path; and a run must say
 which parts it used where its numbers are read.  The parts' own effects are
@@ -23,6 +24,7 @@ def _clean_environment(monkeypatch):
     for variable in (turbo.UMBRELLA, *(v for v, _ in turbo.PARTS.values())):
         monkeypatch.delenv(variable, raising=False)
     monkeypatch.setattr(turbo, "_EARLIER_PATH", False)
+    monkeypatch.setattr(turbo, "_STEPPED_BACK", {})
 
 
 def _strict(monkeypatch, strict: bool):
@@ -31,9 +33,9 @@ def _strict(monkeypatch, strict: bool):
     monkeypatch.setattr(numerics, "mode", lambda: "strict" if strict else "fast")
 
 
-def test_the_four_default_parts_run_by_default_and_nothing_else(monkeypatch):
+def test_every_part_runs_with_nothing_set(monkeypatch):
     _strict(monkeypatch, False)
-    assert turbo.DEFAULT_PARTS == ("physics", "positivity", "sponge", "lipschitz")
+    assert turbo.DEFAULT_PARTS == tuple(turbo.PARTS)
     assert turbo.requested_parts() == ()
     assert tuple(p for p in turbo.PARTS if turbo.enabled(p)) == turbo.DEFAULT_PARTS
     assert turbo.default_parts_in_effect() == turbo.DEFAULT_PARTS
@@ -41,7 +43,7 @@ def test_the_four_default_parts_run_by_default_and_nothing_else(monkeypatch):
     turbo.refuse_under_strict()
 
 
-@pytest.mark.parametrize("part", ["physics", "positivity", "sponge", "lipschitz"])
+@pytest.mark.parametrize("part", list(turbo.PARTS))
 def test_a_default_part_set_to_0_takes_its_earlier_path(monkeypatch, part):
     _strict(monkeypatch, False)
     monkeypatch.setenv(turbo.PARTS[part][0], "0")
@@ -85,11 +87,11 @@ def test_the_umbrella_turns_on_every_part_and_a_part_turns_on_itself(monkeypatch
     monkeypatch.delenv("ARWEN_GLOBAL_TURBO")
     monkeypatch.setenv("ARWEN_GLOBAL_TURBO_SPECTRAL", "1")
     assert turbo.requested_parts() == ("spectral",)
-    assert turbo.enabled("spectral") and not turbo.enabled("tracer_fixer")
+    assert turbo.enabled("spectral")
     record = turbo.receipt()
     assert record["parts"] == ["spectral"] and not record["umbrella"]
     assert record["variables"] == {"ARWEN_GLOBAL_TURBO_SPECTRAL": True}
-    assert record["default_parts"] == list(turbo.DEFAULT_PARTS)
+    assert record["default_parts"] == [p for p in turbo.PARTS if p != "spectral"]
     assert record["earlier_path"] == []
 
 
@@ -185,14 +187,15 @@ def test_a_default_run_carries_no_turbo_mark_and_a_turbo_run_carries_one(
     assert result["status"] == "pass"
     assert result["turbo"] == receipt["turbo"] == {
         "parts": [], "umbrella": False, "variables": {},
-        "default_parts": list(turbo.DEFAULT_PARTS), "earlier_path": []}
+        "default_parts": list(turbo.DEFAULT_PARTS), "earlier_path": [], "stepped_back": {}}
     assert "turbo" not in metadata
     monkeypatch.setenv("ARWEN_GLOBAL_TURBO_LIPSCHITZ", "1")
     _cfg, result, receipt, marked, metadata = _smoke_run(tmp_path, "turbo")
     assert result["turbo"] == receipt["turbo"] == {
         "parts": ["lipschitz"], "umbrella": False,
         "variables": {"ARWEN_GLOBAL_TURBO_LIPSCHITZ": True},
-        "default_parts": ["physics", "positivity", "sponge"], "earlier_path": []}
+        "default_parts": [p for p in turbo.PARTS if p != "lipschitz"],
+        "earlier_path": [], "stepped_back": {}}
     assert metadata["turbo"] == {"parts": ["lipschitz"],
                                  "variables": ["ARWEN_GLOBAL_TURBO_LIPSCHITZ"]}
     # The host backend reaches no part, so the arrays are the default run's;
@@ -254,3 +257,89 @@ def test_the_adjoint_doors_refuse_a_part_by_name(monkeypatch, variable):
     assert built == []
     monkeypatch.delenv(variable)
     assert turbo.derivative_refusal("the adjoint") is None
+
+
+class _Card:
+    """``plan_run_memory`` for a card of ``free`` bytes: the forecast takes
+    one band and nothing parked while its price fits, two bands above it."""
+
+    def __init__(self, sizing, forecast: int):
+        self.sizing, self.forecast, self.asked = sizing, forecast, []
+
+    def __call__(self, cfg, free_bytes, estimate=None, census=None):
+        from types import SimpleNamespace
+
+        need = self.forecast + self.sizing.turbo_spectral_dense_bytes(255, 384, 4) \
+            + (500 if turbo.by_default("tracer_fixer") else 0)
+        self.asked.append(need)
+        fits = need <= free_bytes
+        return SimpleNamespace(fits=True, bands=1 if fits else 2, spill_slices=())
+
+
+def _settle(monkeypatch, free, forecast=1000):
+    from types import SimpleNamespace
+
+    from arwen_global import sizing
+
+    monkeypatch.setattr(sizing, "plan_run_memory", _Card(sizing, forecast))
+    return sizing.settle_card_memory_parts(
+        object(), free, SimpleNamespace(backend="cupy")), sizing
+
+
+def test_a_card_with_room_holds_the_parts_that_need_it(monkeypatch):
+    _strict(monkeypatch, False)
+    back, sizing = _settle(monkeypatch, 10 ** 12)
+    assert back == {} and turbo.console_line() is None
+    assert turbo.enabled("spectral") and turbo.enabled("tracer_fixer")
+    assert sizing.turbo_spectral_dense_bytes(255, 384, 4) == 5 * 256 * 256 * 384 * 4
+
+
+def test_a_part_the_card_does_not_hold_steps_back_with_one_line_and_no_new_plan(monkeypatch):
+    """The run keeps the band count it had without the part."""
+    _strict(monkeypatch, False)
+    tables = 5 * 256 * 256 * 384 * 4
+    back, sizing = _settle(monkeypatch, 1000 + tables - 1)
+    assert list(back) == ["spectral"]
+    assert not turbo.enabled("spectral") and turbo.enabled("tracer_fixer")
+    assert sizing.turbo_spectral_dense_bytes(255, 384, 4) == 0
+    line = turbo.console_line()
+    assert line.count("\n") == 0 and "spectral takes its earlier path" in line
+    assert turbo.receipt()["stepped_back"] == back
+    # The next run on a roomier card has it again.
+    assert _settle(monkeypatch, 10 ** 12)[0] == {}
+
+
+def test_an_unread_card_holds_neither_and_a_part_asked_for_by_name_is_not_weighed(monkeypatch):
+    _strict(monkeypatch, False)
+    assert set(_settle(monkeypatch, None)[0]) == set(turbo.CARD_MEMORY_PARTS)
+    monkeypatch.setenv("ARWEN_GLOBAL_TURBO", "1")
+    assert _settle(monkeypatch, 1)[0] == {}
+    assert turbo.enabled("spectral") and turbo.enabled("tracer_fixer")
+
+
+def test_the_native_build_holds_no_binary64_word(repo_root):
+    """The physics part's text of the spots 0.5.3 left in binary64: Noah's
+    residual, Grell-Freitas' two forcing lines, the ozone interpolation and
+    the drag's own build."""
+    import re
+
+    from arwen_global.core import kernels
+
+    def built(name):
+        return kernels._turbo_source(name, kernels.module_source(name))
+
+    assert len(re.findall(r"reslin = \(\(float\)[^;]*;", built("noah"))) == 3
+    assert not re.search(r"reslin = \([^;]*\(double\)", built("noah"), re.S)
+    gf = built("gf")
+    native = gf[gf.index("// dhdt and omeg"):]
+    native = native[:native.index("K_TMIN")]
+    assert "dhdt[k]" in native and "omeg[k]" in native
+    assert "(double)" not in native and "DMUL" not in native
+    assert "const double* __restrict__ o3," not in built("rrtmgp_gas")
+    # the files are the ones the adjoint's derivatives were generated from
+    assert "const double* __restrict__ o3," in kernels.module_source("rrtmgp_gas")
+    from arwen_global.core import rrtmgp, terrain_drag
+
+    assert "double" not in rrtmgp._CAM_OZONE_SOURCE.replace("double", "float")
+    assert rrtmgp._ozone_dtype() is __import__("numpy").float32
+    assert "-DARWEN_GLOBAL_TURBO_PHYSICS=1" in terrain_drag.module_options()

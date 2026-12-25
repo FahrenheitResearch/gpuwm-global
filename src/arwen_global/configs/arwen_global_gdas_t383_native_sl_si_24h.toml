@@ -53,6 +53,15 @@ mode = "analysis"
 analysis_grib = "cases/baseline-2026090100/gdas.t00z.pgrb2.0p25.f000"
 analysis_mapping = "gdas-global"
 surface_water_kg_m2 = 500.0
+# The terrain filter and the drag variance, on from 0.5.4: unfiltered, the cut analysis terrain rings at
+# this truncation and the day drew the ripple as rows of rain cells off Ecuador and closed 500 hPa
+# contours over the northern Andes (docs/ARWEN_GLOBAL.md, "The terrain filter").  The half degree
+# leaves a tenth of the terrain's amplitude at the truncation
+# (spectral.orography_filter.default_orography_half_degree); the drag variance hands the terrain the
+# model no longer resolves to the orographic drag.  orography_filter_half_degree = 0.0 is the
+# unfiltered path.
+orography_filter_half_degree = 283.57
+orography_filter_drag_variance = true
 
 # start_time_utc matches the ingested GDAS cycle (2026-09-01 00Z), so the
 # RRTMGP solar geometry runs on the analysis instant.  dx_m feeds sfclay its
@@ -75,10 +84,14 @@ surface_water_kg_m2 = 500.0
 # T255 day, whose notes give what it measured there; its skill was measured
 # at T255 only.  The run door builds the sub-grid orography cache it reads
 # when it is missing; orographic_drag = "none" turns it off.
+# morrison_droplet_number = "land_ocean" and radiation_liquid_radius = "wrf_relcalc", on from 0.5.4:
+# the cloud droplet count over land and over sea, and WRF's droplet size for radiation, take the
+# planetary albedo from about 0.38 to about 0.34 over five days (CERES-EBAF about 0.30)
+# (docs/albedo-fixes.md).  "fixed" and "scheme" are the arithmetic before.
 [physics]
 mode = "arwen-native"
 native_adapter_name = "arwen-cuda-column-suite-v1"
-native_adapter_options = { acknowledgement = "device-pending-arwen-native-physics-v1", start_time_utc = "2026-09-01T00:00:00Z", radiation = "rrtmgp", radiation_interval_s = 3000.0, radiation_column_chunk = 5000, radiation_validation_mode = "fused", surface_layer = "sfclay", sfclay_option = 1, land_surface = "noah", land_surface_interval_s = 300.0, pbl = "ysu", ysu_topdown_pblmix = 1, microphysics = "morrison", morr_rimed_ice = 1, dx_m = 34700.0, orographic_drag = "kim-gwdo" }
+native_adapter_options = { acknowledgement = "device-pending-arwen-native-physics-v1", morrison_droplet_number = "land_ocean", radiation_liquid_radius = "wrf_relcalc", start_time_utc = "2026-09-01T00:00:00Z", radiation = "rrtmgp", radiation_interval_s = 3000.0, radiation_column_chunk = 5000, radiation_validation_mode = "fused", surface_layer = "sfclay", sfclay_option = 1, land_surface = "noah", land_surface_interval_s = 300.0, pbl = "ysu", ysu_topdown_pblmix = 1, microphysics = "morrison", morr_rimed_ice = 1, dx_m = 34700.0, orographic_drag = "kim-gwdo" }
 
 # Order 8 at 36 min (2026-09-04): the energy ledger read the truncation band
 # fed by the resolved cascade faster than the order 4 / 4 h drain removed it

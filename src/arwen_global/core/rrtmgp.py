@@ -3749,11 +3749,31 @@ def _cam_ozone_kernel_on(device: int):
         return cp.RawKernel(_CAM_OZONE_SOURCE, "cam_ozone")
 
 
-def _cam_ozone_kernel():
+@lru_cache(maxsize=None)
+def _cam_ozone_f32_kernel_on(device: int):
+    """The same interpolation with every word in binary32: the physics fast
+    part's build (``ARWEN_GLOBAL_TURBO_PHYSICS``, arwen_global.turbo)."""
     import cupy as cp
 
+    with cp.cuda.Device(device):
+        return cp.RawKernel(
+            _CAM_OZONE_SOURCE.replace("double", "float"), "cam_ozone")
+
+
+def _ozone_dtype():
+    """The word of the ozone table and its interpolation: binary32 with the
+    physics fast part, binary64 on the earlier path."""
+    from ..turbo import enabled
+
+    return np.float32 if enabled("physics") else np.float64
+
+
+def _cam_ozone_kernel(native: bool = False):
+    import cupy as cp
+
+    on = _cam_ozone_f32_kernel_on if native else _cam_ozone_kernel_on
     return _observe_launch("rrtmgp_cam_ozone", "cam_ozone",
-                           _cam_ozone_kernel_on(int(cp.cuda.Device().id)))
+                           on(int(cp.cuda.Device().id)))
 
 
 @dataclass
@@ -3993,10 +4013,10 @@ class RRTMGPRadiation:
         # float64 out of cupy.interp even from float32 tables; the kernel
         # narrows on the store, which is the store the CuPy path did.
         ozone = self._ozone(play, columns)
-        if ozone.dtype != cp.float64:
+        if ozone.dtype != _ozone_dtype():
             raise TypeError(
-                "gas VMR ozone interpolation must be float64 for the fused "
-                f"fill kernel, got {ozone.dtype}")
+                f"gas VMR ozone interpolation must be {_ozone_dtype().__name__} "
+                f"for the fused fill kernel, got {ozone.dtype}")
         # Later writes win, which is the precedence the sequence of CuPy
         # assignments had: h2o, then ozone, then trace gases in trace_vmr
         # order.
@@ -4150,22 +4170,26 @@ class RRTMGPRadiation:
         ozmix = self._cam_ozone.ozmix
         table = ozmix[:, :, nm] * fact1 + ozmix[:, :, np_] * fact2  # (59, 64)
         self._ozone_date_table = cp.asarray(
-            np.ascontiguousarray(table.T), dtype=cp.float64)  # (64, 59)
+            np.ascontiguousarray(table.T), dtype=_ozone_dtype())  # (64, 59)
         self.ozone_date = {"julian": float(julian), "months": [int(nm) + 1, int(np_) + 1],
                            "weights": [float(fact1), float(fact2)]}
 
     def _ozone(self, play, columns):
-        """Per-element ozone (float64, play's ravel order) for the chunk's
+        """Per-element ozone (``_ozone_dtype``, play's ravel order) for the chunk's
         ``columns`` slice of the driver's packed columns."""
         import cupy as cp
 
         if self.ozone_climatology != "cam-zonal-monthly" or columns is None:
-            return cp.interp(cp.log(play).ravel(), self._ozone_logp, self._ozone_vmr)
+            return cp.interp(cp.log(play).ravel(), self._ozone_logp,
+                             self._ozone_vmr).astype(_ozone_dtype(), copy=False)
         if self._ozone_date_table is None:
             raise RuntimeError("the CAM ozone date table is not set for this call")
         play = cp.ascontiguousarray(play)
         ncol, nlay = int(play.shape[0]), int(play.shape[1])
-        out = cp.empty(ncol * nlay, dtype=cp.float64)
+        table = self._ozone_date_table
+        native = table.dtype == cp.float32
+        plev = self._cam_plev.astype(table.dtype, copy=False)
+        out = cp.empty(ncol * nlay, dtype=table.dtype)
         threads = 256
         if isinstance(columns, slice):
             first, column_lat = columns.start, self._column_lat
@@ -4175,12 +4199,11 @@ class RRTMGPRadiation:
             # it is handed the listed columns' latitudes from zero.
             first = 0
             column_lat = cp.ascontiguousarray(self._column_lat[columns])
-        _cam_ozone_kernel()(
+        _cam_ozone_kernel(native)(
             ((ncol * nlay + threads - 1) // threads,), (threads,), (
                 play, np.int32(ncol), np.int32(nlay), np.int32(first),
                 column_lat, self._cam_lat, np.int32(self._cam_lat.size),
-                self._cam_plev, np.int32(self._cam_plev.size),
-                self._ozone_date_table, out))
+                plev, np.int32(plev.size), table, out))
         return out
 
     def __call__(self, *, atmosphere, fields, state, cfg):

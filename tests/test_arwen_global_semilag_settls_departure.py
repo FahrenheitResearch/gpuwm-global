@@ -224,10 +224,13 @@ def test_the_residual_form_gathers_the_extrapolated_residual_on_the_shipped_traj
     assert any(not np.array_equal(got, want)
                for got, want in zip(full["stencil"], shipped["stencil"]))
 
-    # (b) the gathered theta bundle carries (dt/2)(N^n - N^{n-1}) more.
+    # (b) the gathered theta bundle carries alpha dt (N^n - N^{n-1}) more
+    # (step.ResidualWeights), alpha the shipped off-centring.
+    alpha = float(lead.semi_implicit.off_centring_weight)
+    assert alpha == 0.55
     n_now = np.asarray(shipped["after"].n_theta)
     assert np.array_equal(n_now, np.asarray(residual["after"].n_theta))
-    increment = 0.5 * 300.0 * (n_now - np.asarray(previous.n_theta))
+    increment = alpha * 300.0 * (n_now - np.asarray(previous.n_theta))
     assert float(np.max(np.abs(increment))) > 0.0
     difference = residual["bundle"][3] - shipped["bundle"][3]
     scale = float(np.max(np.abs(shipped["bundle"][3])))

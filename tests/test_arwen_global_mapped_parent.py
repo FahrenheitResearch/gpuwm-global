@@ -227,9 +227,12 @@ def test_a_frame_is_the_tapes_state_with_mass_point_winds(smoke_export):
     terrain = None
     for row, tape in zip(receipt["frames"], tapes):
         with Dataset(row["frame"]) as frame, Dataset(tape) as wrf:
-            for name in ("T", "PB", "PHB", "QVAPOR", "PSFC", "HGT", "TSK", "T2", "Q2"):
+            for name in ("T", "PHB", "QVAPOR", "PSFC", "HGT", "TSK", "T2", "Q2"):
                 np.testing.assert_array_equal(
                     np.asarray(frame[name][0]), np.asarray(wrf[name][0]), err_msg=name)
+            # The frame's pressure is the model's layer pressure; the tape's is that of the layer's middle height.
+            model, tape_pressure = (np.asarray(x["PB"][0], dtype=np.float64) for x in (frame, wrf))
+            assert np.all(tape_pressure[1:] < model[:-1]) and np.all(tape_pressure[:-1] > model[1:])
             np.testing.assert_array_equal(
                 np.asarray(frame["lat"][:], dtype=np.float32), np.asarray(wrf["XLAT"][0, :, 0]))
             np.testing.assert_array_equal(

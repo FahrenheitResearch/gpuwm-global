@@ -27,7 +27,7 @@ def _args(tmp_path: Path, **extra) -> argparse.Namespace:
         config=config_root() / "arwen_global_t255_quickstart.toml",
         outdir=tmp_path / "run", start_date="2026-09-01_00:00:00",
         products=None, geog_root=None, no_statics=True, no_render=False,
-        overwrite=True,
+        overwrite=True, cycle="config",  # the day of record: a shipped day otherwise fetches the newest cycle
     )
     values.update(extra)
     return argparse.Namespace(**values)

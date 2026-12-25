@@ -158,7 +158,7 @@ ENGINE_REQUIREMENTS: Mapping[tuple[str, str], tuple[str, tuple[str, ...]]] = Map
 #: This package's engine pin, said in every refusal.  The suite's convective
 #: cloud for the radiation and its SA-TKE-EDMF launch on a 16 GB card at T255
 #: need gpuwm 3.0.8 (measured on it).
-ENGINE_PIN = "gpuwm>=3.0.8,<3.1"
+ENGINE_PIN = "gpuwm>=3.0.8,<3.2"
 
 
 def resolve_suite(name: object) -> PhysicsSuite:

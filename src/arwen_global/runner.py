@@ -39,6 +39,7 @@ from .constants import DRY_TARGET_MASS_RELATIVE_DRIFT_FLOOR, EARTH_RADIUS_M
 #: is appended to this file as "step seconds" (host timing only).
 _STEP_WALL_LOG = os.environ.get("ARWEN_GLOBAL_STEP_WALL_LOG", "")
 from . import turbo as _turbo
+from . import corrections as _corrections
 from .device_memory import (
     device_memory_receipt,
     keep_fft_plans,
@@ -1826,8 +1827,10 @@ class TapeRequest:
     Outside the config identity, like ``--until-s``."""
 
     outdir: Path
-    nlat: int = 360
-    nlon: int = 720
+    #: None is the model's own spacing, never coarser than half a degree (wrfout_export.map_grid_shape),
+    #: the grid ``export`` and ``render`` write by default from 0.5.4.
+    nlat: int | None = None
+    nlon: int | None = None
 
 
 def tape_refusal(cfg, model) -> str | None:
@@ -1872,14 +1875,14 @@ class _TapeWriter:
         import numpy as np
 
         from .spectral.backend import Backend
-        from .wrfout_export import TapeGrid, _require_tape_writer
+        from .wrfout_export import TapeGrid, _require_tape_writer, map_grid_shape
 
         # Refused here, before the first step, rather than at the first
         # output time: no tape writer, no render kernels, or an undated run
         # (tape_start asks for the date the export would be given).
         _require_tape_writer()
-        self.grid = TapeGrid(cfg, model, transform,
-                             nlat=int(request.nlat), nlon=int(request.nlon))
+        self.nlat, self.nlon = map_grid_shape(cfg, request.nlat, request.nlon)
+        self.grid = TapeGrid(cfg, model, transform, nlat=self.nlat, nlon=self.nlon)
         self.outdir = Path(request.outdir)
         self.outdir.mkdir(parents=True, exist_ok=True)
         self.request = request
@@ -1963,8 +1966,8 @@ class _TapeWriter:
     def receipt(self) -> dict[str, object]:
         return {
             "outdir": str(self.outdir),
-            "nlat": int(self.request.nlat),
-            "nlon": int(self.request.nlon),
+            "nlat": int(self.nlat),
+            "nlon": int(self.nlon),
             "written": [row["tape"] for row in self.rows],
             "synthesis_seconds": round(self.synthesis_seconds, 4),
             "host_seconds": round(sum(row["host_s"] for row in self.rows), 4),
@@ -2463,6 +2466,12 @@ def run(
     # An experimental fast part under strict numerics is refused here, by
     # name, before the first device byte (arwen_global.turbo).
     _turbo.refuse_under_strict()
+    # The default parts that hold card memory, where no door has weighed the
+    # card for them (sizing.settle_card_memory_parts).
+    if door_plan is None:
+        from .sizing import _free_device_bytes, settle_card_memory_parts
+
+        settle_card_memory_parts(cfg, _free_device_bytes())
     # A run under a fast part says so on its console once, before its first
     # step: before 0.5.2's walk only the receipt's row and a higher price
     # showed it.  Nothing is printed when no part is asked for.
@@ -3753,6 +3762,7 @@ def _run_tracked(
         # The fast parts (arwen_global.turbo): those asked for, the default
         # parts in effect and the default parts on their earlier path.
         "turbo": _turbo.receipt(),
+        "corrections": _corrections.receipt(),
         **({"branch": {
             "opt_in": "branch_config (--branch-from-other-config)",
             "parent_config_hash": restart_metadata["config_hash"],

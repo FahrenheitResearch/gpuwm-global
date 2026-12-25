@@ -1,6 +1,6 @@
 """The semi-Lagrangian tracer mass fixer in four batched kernels.
 
-EXPERIMENTAL, off by default: the ``ARWEN_GLOBAL_TURBO_TRACER_FIXER`` part
+The ``ARWEN_GLOBAL_TURBO_TRACER_FIXER`` part
 (:mod:`arwen_global.turbo`), reached from :func:`tracers.fix_mass` for the
 ``bermejo_conde``, ``mass_proportional`` and ``none`` forms on a float32
 CuPy run.  It is :func:`tracers.fix_mass`'s algorithm, every species of a

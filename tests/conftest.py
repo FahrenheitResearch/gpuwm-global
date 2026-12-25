@@ -243,7 +243,7 @@ if NO_LOCAL_GPU:
 # this.  An operator who sets the variable keeps it.
 os.environ.setdefault("ARWEN_GLOBAL_LEGENDRE_CACHE", "off")
 
-# The suite runs the earlier path of the four default fast parts
+# The suite runs the earlier path of the default fast parts
 # (arwen_global.turbo.DEFAULT_PARTS) unless a test asks otherwise.  THE
 # BREAKAGE THIS PREVENTS: the pinned digests, the WRF-oracle and the
 # reference-route tests hold the 0.5.1 arithmetic word for word, and the
@@ -321,9 +321,61 @@ def as_0_4_0_absorber(cfg):
     """
     from dataclasses import replace
 
+    cfg = as_0_5_3_day(cfg)
     if cfg.sponge_absorber_ramp == "log_pressure" and cfg.sponge_base_pa == 500.0:
         return replace(cfg, sponge_absorber_ramp="pressure", sponge_base_pa=5000.0)
     return cfg
+
+
+#: The cloud options 0.5.4 turns on in the shipped native days (items 230 and 228 of 20 Dec 2026).
+CLOUD_0_5_4 = {"morrison_droplet_number": "land_ocean", "radiation_liquid_radius": "wrf_relcalc"}
+
+
+def as_0_5_3_day(cfg):
+    """``cfg`` as 0.5.3 read it: without the cloud options 0.5.4 turns on in the shipped T127 to T1023 native
+    days, and without the terrain filter (with its drag variance) it turns on in the T127, T255 and T383
+    ones.  A pinned hash recorded before 0.5.4 is compared with this.  The T533 and larger days keep the
+    filter they had (350, no drag variance)."""
+    from dataclasses import replace
+
+    options = dict(cfg.native_adapter_options or {})
+    if all(options.get(key) == value for key, value in CLOUD_0_5_4.items()):
+        # the values a config that names neither loads with, which stay out of the identity
+        options.update(morrison_droplet_number="fixed", radiation_liquid_radius="scheme")
+        cfg = replace(cfg, native_adapter_options=options)
+    if cfg.name in FILTER_DAYS_0_5_4:
+        cfg = replace(cfg, orography_filter_half_degree=0.0, orography_filter_drag_variance=False)
+    return cfg
+
+
+#: The days 0.5.4 gives the terrain filter (with the drag variance, but at T127, which runs no drag).
+FILTER_DAYS_0_5_4 = {
+    "arwen-global-gdas-t127-native-sl-si-24h", "arwen-global-gdas-t255-native-sl-si-24h",
+    "arwen-global-gdas-t255-native-sl-si-24h-dayone", "arwen-global-gdas-t383-native-sl-si-24h",
+}
+
+
+#: What 0.5.4 wrote into the shipped native days, as text: the cloud options, their note, and the T127-T383
+#: terrain filter block.  A test that rebuilds an older release's file from the shipped text takes them out.
+CLOUD_0_5_4_TEXT = 'morrison_droplet_number = "land_ocean", radiation_liquid_radius = "wrf_relcalc", '
+_NOTES_0_5_4 = (
+    ("# The terrain filter and the drag variance, on from 0.5.4:", "orography_filter_drag_variance = true"),
+    ("# The terrain filter, on from 0.5.4:", "orography_filter_half_degree = "),
+    ('# morrison_droplet_number = "land_ocean" and radiation_liquid_radius = "wrf_relcalc", on from 0.5.4:',
+     '# (docs/albedo-fixes.md).  "fixed" and "scheme" are the arithmetic before.'),
+)
+
+
+def as_0_5_3_text(text: str) -> str:
+    """A shipped day's text as 0.5.3 shipped it (see :func:`as_0_5_3_day`)."""
+    lines = text.split("\n")
+    for first, last in _NOTES_0_5_4:
+        starts = [i for i, line in enumerate(lines) if line.startswith(first)]
+        if not starts:
+            continue
+        end = next(i for i in range(starts[0], len(lines)) if lines[i].startswith(last))
+        lines = lines[:starts[0]] + lines[end + 1:]
+    return "\n".join(lines).replace(CLOUD_0_5_4_TEXT, "", 1)
 
 
 # ------------------------------------------- the static-fields rows variant

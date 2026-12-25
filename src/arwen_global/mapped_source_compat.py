@@ -84,6 +84,7 @@ from typing import NamedTuple, Sequence
 __all__ = [
     "COMPOSE_SCRATCH_ENV",
     "DecodedSource",
+    "composition_beside",
     "decode_through_engine",
     "engine_scratch",
     "engine_takes_scratch_destination",
@@ -468,15 +469,100 @@ def _surface_preserve_mask_adaptation(mapping_path):
             _ENGINE_LOAD_MAPPING.pop()
 
 
+def composition_beside(mapping_path) -> tuple[Path, Path] | None:
+    """The composition and provenance documents a mapping declares beside it.
+
+    ``X.mapping.json`` is decoded as a composed source when
+    ``X.composition.json`` sits in the same directory, with
+    ``X.provenance.json`` as the provenance of its in-band supplements.  A
+    row whose file omits a field the canonical contract needs (the IFS open
+    data's orography before 2024-12-03) states how it is supplied in its
+    composition, and the engine's composed decode is the only route that
+    applies such a statement; a plain decode of the same row refuses the
+    file for the missing field.
+    """
+
+    path = Path(mapping_path)
+    suffix = ".mapping.json"
+    if not path.name.endswith(suffix):
+        return None
+    stem = path.name[: -len(suffix)]
+    composition = path.with_name(stem + ".composition.json")
+    if not composition.is_file():
+        return None
+    return composition, path.with_name(stem + ".provenance.json")
+
+
+def _decode_composed(mapping_path, composition, provenance, inputs, receipt,
+                     scratch_destination):
+    """One composed decode whose supplements are read from the inputs.
+
+    Every supplement of a package composition is in band: its records are
+    in the same files as the primary fields (the composition's data_role
+    says so), so the inputs are handed to each supplement role and the
+    provenance document beside the mapping to each provenance role.  A
+    supplement that names a separate product is refused here, because
+    handing it the primary files would decode a field from files the
+    composition does not name.
+    """
+
+    import hashlib
+    import tempfile
+
+    from gpuwm.mapped_authoring import author_input_manifest
+    from gpuwm.mapped_composition import decode_composed_source
+
+    contract = json.loads(Path(composition).read_text(encoding="utf-8"))
+    supplement_files: dict[str, list[Path]] = {}
+    provenance_files: dict[str, Path] = {}
+    for name, supplement in (contract.get("supplements") or {}).items():
+        role = str(supplement.get("data_role", ""))
+        if "in_band" not in role:
+            raise ValueError(
+                f"{composition}: supplement {name!r} reads data role {role!r}, "
+                "which is not in band; this door hands a supplement the "
+                "primary files only")
+        supplement_files[role] = list(inputs)
+        provenance_files[str(supplement["provenance_role"])] = Path(provenance)
+    with tempfile.TemporaryDirectory(prefix="arwen-global-compose-") as folder:
+        manifest = Path(folder) / "input-manifest.json"
+        author_input_manifest(
+            manifest, mapping_path=mapping_path, composition_path=composition,
+            primary_files=inputs, supplement_files=supplement_files,
+            provenance_files=provenance_files)
+        manifest_sha256 = hashlib.sha256(manifest.read_bytes()).hexdigest()
+        keywords = {}
+        if scratch_destination is not None and "scratch_destination" in \
+                inspect.signature(decode_composed_source).parameters:
+            keywords["scratch_destination"] = scratch_destination
+        bundle = decode_composed_source(
+            composition, mapping_path, inputs, supplement_files,
+            provenance_files, input_manifest=manifest,
+            input_manifest_sha256=manifest_sha256, **keywords)
+        frames = tuple(bundle.frames)
+    receipt["composition"] = str(composition)
+    receipt["composition_sha256"] = bundle.composition_sha256
+    receipt["input_manifest_sha256"] = manifest_sha256
+    receipt["record_aliases"] = (
+        None if bundle.record_aliases is None else dict(bundle.record_aliases))
+    alignment = dict(bundle.alignment_receipt or {})
+    receipt["terrain"] = (
+        "derived where the files carry none" if alignment.get("derived") is not None
+        else "read from the files")
+    return frames
+
+
 def decode_through_engine(
     mapping_path, files: Sequence, *, scratch_destination=None,
 ) -> DecodedSource:
     """Decode one mapped source through the installed engine.
 
-    The only route this package takes to `decode_mapped_source`.  The
-    engine's decoder does the byte work; this places its scratch, adapts the
-    one mapping rule a published engine narrowed, and records both in a
-    receipt block the caller keeps beside the mapping digest.
+    The only route this package takes to `decode_mapped_source`, and to
+    `decode_composed_source` for a mapping with a composition beside it
+    (:func:`composition_beside`).  The engine's decoder does the byte work;
+    this places its scratch, adapts the one mapping rule a published engine
+    narrowed, and records both in a receipt block the caller keeps beside
+    the mapping digest.
     """
 
     from gpuwm.mapped_source import decode_mapped_source
@@ -486,11 +572,16 @@ def decode_through_engine(
         "mapping": str(mapping_path),
         "inputs": [str(item) for item in inputs],
     }
+    composed = composition_beside(mapping_path)
     with engine_scratch(scratch_destination) as scratch, \
             _surface_preserve_mask_adaptation(mapping_path) as adaptation:
         receipt["scratch"] = dict(scratch)
         receipt.update(adaptation)
-        if scratch["mechanism"] == "scratch_destination keyword":
+        if composed is not None:
+            frames = _decode_composed(
+                mapping_path, composed[0], composed[1], inputs, receipt,
+                scratch_destination)
+        elif scratch["mechanism"] == "scratch_destination keyword":
             frames = decode_mapped_source(
                 mapping_path, inputs, scratch_destination=scratch_destination)
         else:

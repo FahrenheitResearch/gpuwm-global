@@ -12,6 +12,7 @@ from ..constants import (
     WATER_SPECIES,
 )
 from .. import render_kernels
+from ..corrections import enabled
 from ..export import PARENT_WATER_SPECIES, read_parent_export
 from ..physics.native_batch import mixing_ratio_from_specific_humidity
 from .artifact import (
@@ -66,6 +67,32 @@ def _vertical(parent_pressure, parent_value, target_pressure, bottom_values=None
     )
 
 
+def surface_pressure_on(target_phi, parent_phi, parent_ps, parent_p_full, parent_tv):
+    """The parent's surface pressure on the target's ground, so the column above keeps its heights.
+
+    parent_phi - target_phi = R int Tv dlnp over the layer that is added or
+    cut away, with the parent's own Tv(ln p) in it and, below its lowest
+    level, the standard lapse the temperatures are continued with.  One
+    temperature for the layer, the parent's lowest, is the warm end of a
+    layer cut away and the cold end of one added: the pressure came out too
+    high both ways, by 1.4 hPa at 1000 m, and every height above with it
+    (``ARWEN_GLOBAL_FIX_START_PRESSURE=0`` and strict numerics still do).
+    """
+    lower = parent_phi - target_phi
+    lowest_p, lowest_tv = parent_p_full[-1], parent_tv[-1]
+    ps = parent_ps * np.exp(lower / np.maximum(DRY_AIR_GAS_CONSTANT * lowest_tv, 1.0))
+    if not enabled("start_pressure"):
+        return ps
+    power = DRY_AIR_GAS_CONSTANT * STANDARD_LAPSE_RATE_K_M / GRAVITY_M_S2
+    share = ((np.arange(16) + 0.5) / 16)[:, None, None]
+    for _ in range(5):
+        at = parent_ps * (ps / parent_ps) ** share
+        below = lowest_tv * np.maximum(at / lowest_p, 1.0) ** power
+        tv = np.where(at >= lowest_p, below, _vertical(parent_p_full, parent_tv, np.minimum(at, lowest_p)))
+        ps = parent_ps * np.exp(lower / (DRY_AIR_GAS_CONSTANT * tv.mean(axis=0)))
+    return ps
+
+
 def _hydrostatic_half(virtual_temperature, p_half, terrain_geopotential):
     """Half- and full-level geopotential reintegrated up from the target
     terrain, in the Rust render kernels."""
@@ -109,13 +136,11 @@ def translate_parent_to_regional_frame(
     parent_phi_surface = _horizontal(
         parent, "surface_geopotential_m2_s2", target_lat, target_lon
     )
-    parent_tv_surface = _horizontal(
-        parent, "virtual_temperature_k", target_lat, target_lon
-    )[-1]
+    parent_p_full = _horizontal(parent, "p_full_pa", target_lat, target_lon)
     target_phi_surface = GRAVITY_M_S2 * target["terrain_height_m"]
-    ps = parent_ps * np.exp(
-        -(target_phi_surface - parent_phi_surface)
-        / np.maximum(DRY_AIR_GAS_CONSTANT * parent_tv_surface, 1.0)
+    ps = surface_pressure_on(
+        target_phi_surface, parent_phi_surface, parent_ps, parent_p_full,
+        _horizontal(parent, "virtual_temperature_k", target_lat, target_lon),
     )
     if np.any(ps < 30_000.0) or np.any(ps > 120_000.0):
         raise ValueError("terrain-adjusted regional surface pressure is outside bounds")
@@ -124,7 +149,6 @@ def translate_parent_to_regional_frame(
         raise ValueError("target hybrid pressure is not monotonic")
     dp = p_half[1:] - p_half[:-1]
 
-    parent_p_full = _horizontal(parent, "p_full_pa", target_lat, target_lon)
     parent_theta = _horizontal(
         parent, "potential_temperature_k", target_lat, target_lon
     )
@@ -289,7 +313,10 @@ def translate_parent_to_regional_frame(
                 "independent-column-log-pressure-theta-standard-lapse-below-"
                 "parent-bottom-others-held-v1"
             ),
-            "surface_pressure": "single-layer-hypsometric-virtual-temperature-v1",
+            "surface_pressure": (
+                "hydrostatic-through-the-parent-profile-v2" if enabled("start_pressure")
+                else "single-layer-hypsometric-virtual-temperature-v1"
+            ),
             "wind": (
                 "earth-to-grid-rotation-then-nonperiodic-C-grid-average-with-"
                 "zeroth-order-outer-faces-v1"

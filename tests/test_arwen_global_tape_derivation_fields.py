@@ -86,6 +86,31 @@ def test_the_coriolis_terms_and_the_map_factors_have_known_answers():
     np.testing.assert_array_equal(still["E"], 0.0)
 
 
+def test_a_pressure_surface_is_read_at_its_height():
+    """The map reader takes the mean of a layer's interface heights for the height at the tape's pressure of the layer.
+
+    In a standard atmosphere, on the shipped forty layers, over the sea and over a plateau, against the closed form: the
+    pairs are exact at the layers, and between them only the reader's straight line in ln p is left."""
+    from arwen_global.wrfout_export import middle_height_pressure
+
+    cfg = load_config(config_root() / "arwen_global_gdas_t255_native_sl_si_24h.toml")
+    a, b = np.asarray(cfg.a_half_pa, np.float64), np.asarray(cfg.b_half, np.float64)
+    r, g, lapse, t0, p0 = 287.0, 9.80616, 0.0065, 288.15, 101325.0
+    height = lambda p: t0 / lapse * (1.0 - (p / p0) ** (r * lapse / g))
+    for ground, before in ((103000.0, 4.0), (100000.0, 4.0), (62000.0, 0.1)):
+        p_half = a + b * ground
+        p_full, z_half = np.sqrt(p_half[1:] * p_half[:-1]), height(p_half)
+        middle = 0.5 * (z_half[1:] + z_half[:-1])
+        column = lambda x: x[:, None, None]
+        tape = middle_height_pressure(column(p_half), column(p_full), column(t0 * (p_full / p0) ** (r * lapse / g)))[:, 0, 0]
+        troposphere = (p_full > 2.4e4) & (np.arange(p_full.size) < p_full.size - 1)
+        assert np.abs(height(tape) - middle)[troposphere].max() < 0.3
+        assert np.abs(height(p_full) - middle)[troposphere].max() > 2.0
+        read = lambda p, level: np.interp(np.log(level), np.log(p), middle) - height(level)
+        assert abs(read(tape, 50000.0)) < 2.4 and read(p_full, 50000.0) < -before, ground
+        assert abs(read(tape, 25000.0)) < abs(read(p_full, 25000.0)) - 2.0, ground
+
+
 def test_a_category_comes_from_the_nearest_column_and_is_never_blended():
     """Four Gaussian rows and four longitudes, every column its own
     category.  A tape point takes the category of the column nearest to it,

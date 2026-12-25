@@ -590,7 +590,8 @@ Model terrain is the spectrally resolved version of the analysis orography
 and surface pressure moves hypsometrically onto it, so the lowest layers
 stay hydrostatically consistent with the smoothed mountains.
 
-An experimental, off-by-default key filters that terrain further:
+A key filters that terrain further, set by the shipped semi-Lagrangian
+T127 to T1023 days (below):
 `[initial] orography_filter_half_degree = n0` multiplies its spectral
 coefficients by `exp(-ln2 (n(n+1)/(n0(n0+1)))^2)` (half amplitude at total
 degree n0, degree 0 kept) before the surface pressure moves onto it, and
@@ -600,7 +601,7 @@ must lie in `0 < n0 <= truncation`, joins the hash, and is named in the
 receipt's `initial.provenance.orography_filter`. Only an analysis start
 reads it; the analytic modes refuse the key.
 
-KNOWN LIMIT: the unfiltered terrain rings at T255 and below. Cut sharply at
+The unfiltered terrain rings at T255 and below. Cut sharply at
 the truncation, the 0.25 degree analysis orography still holds about a
 third of its n = 100 amplitude at n = 255, and from GDAS 2026-11-20 00Z the
 cut put a sign-changing ripple of 10.0 m RMS and up to 36 m on the open
@@ -625,6 +626,23 @@ deviation; with the filter it makes NH Z500 RMSE better than unfiltered on
 both starts (10.05 and 8.54 m) but keeps the NH mean lower, loses the
 tropics gain and leaves the Andes drier.
 
+From 0.5.4 the T127, T255 and T383 semi-Lagrangian days (and the T255
+day-one day) state that half degree with `orography_filter_drag_variance =
+true`, beside the two cloud options of `docs/albedo-fixes.md`. Measured on
+the T255 day over five days (21 Dec 2026, against IGRA2 radiosondes, Z500
+RMSE at 24 / 48 / 72 / 96 / 120 h): from GDAS 2026-01-15 00Z 15.46 / 23.49
+/ 28.20 / 36.51 / 48.59 m released, 15.29 / 21.88 / 27.32 / 34.86 / 47.68 m
+with the set; from GDAS 2026-11-20 00Z 16.12 / 20.47 / 31.90 / 34.98 /
+47.96 m released, 16.05 / 19.92 / 30.57 / 33.19 / 45.17 m with the set;
+from GDAS 2026-04-20 00Z 15.73 / 19.89 / 30.02 / 42.61 / 52.33 m released,
+15.59 / 19.18 / 28.76 / 43.12 / 52.98 m with the set (better to 72 h, about
+1 % worse at 96 and 120 h). Planetary albedo at 120 h went from 0.377 to
+0.334, 0.380 to 0.337 and 0.354 to 0.323 (CERES-EBAF about 0.30). On the
+24 h day from GDAS 2026-11-20 00Z the 500 hPa height's grid roughness
+(RMS five-point Laplacian) over the northern Andes (10S-10N, 80-70W) went
+from 15.3 m to 5.0 m, the closed contours over the Andes went, and the rain
+there from 3.15 to 2.81 mm (the drier Andes above, still there).
+
 The semi-Lagrangian T533, T799 and T1023 days set it, at `350.0` each (the
 T533 configs on other cores, untested, do not). On the T1023 day
 (`arwen_global_gdas_t1023_native_sl_si_24h`), unfiltered, the
@@ -637,12 +655,13 @@ about 0.76) went from 3.62 / 2.98 at 9 h and 4.21 / 3.90 at 15 h
 1.67 / 1.50 and 1.17 / 1.18 to 0.89 / 0.67. The cost is the highest
 terrain in NV/UT/ID (37-45N 120-110W), 3170 m down to 2901 m. Every other
 shipped config leaves the key at its default, so no other hash moved; each
-of the four with `orography_filter_half_degree = 0.0` is back to its hash
-before the default (`tests/test_arwen_global_orography_filter_defaults.py`).
+of the eight with `orography_filter_half_degree = 0.0` (and the drag variance
+line taken out) is back to its hash before the default
+(`tests/test_arwen_global_orography_filter_defaults.py`).
 At T799 the same key brought that ratio to 1.12 / 0.86 at 12 h and
 1.31 / 1.10 at 24 h; at T533 from 1.91 / 1.66 to 0.98 / 0.74 at 12 h, for
 0.1 K colder West land 2 m temperature and 10-14 % less 0-12 h rain over
-the Andes and the Himalaya (CHANGELOG 0.2.5). Nothing below T533 sets it.
+the Andes and the Himalaya (CHANGELOG 0.2.5).
 
 Model levels above the analysis top (every level above 10 hPa on the IFS
 open-data start under the 1 hPa lid) take the analysis top temperature
@@ -655,10 +674,15 @@ both rules. Holding temperature as well left the IFS start 20 to 40 K cold
 between 10 and 1 hPa.
 
 A second analysis source is another mapping row. The ECMWF IFS open-data
-step-0 object (0.25 degree, 14 pressure levels from 1000 to 10 hPa,
-surface pressure, skin temperature, land-sea mask, 2 m and 10 m fields,
-four soil layers) initializes the same way through
-`analysis_mapping = "ecmwf-open-data-global-forecast"`. That product
+step-0 object (0.25 degree, 14 pressure levels from 1000 to 10 hPa, or
+13 without 10 hPa before 2026-05-13, surface pressure, skin temperature,
+land-sea mask, 2 m and 10 m fields, four soil layers) initializes the same
+way through `analysis_mapping = "ecmwf-open-data-global-forecast"`, for
+objects from 2024-12-03 00Z, the first with a surface geopotential.
+`score` reads the IFS analyses from 2024-03-18 12Z through the package's
+own `rw-wps-ecmwf-open-data-global-analysis-grib2` row, whose composition
+derives the terrain the earlier objects lack and reads their depth-layer
+soil records. That product
 carries no sea-ice concentration and no snow depth (it publishes a sea-ice
 thickness without a concentration, and snow as water equivalent with a
 density), so the cold start takes those surface groups from a second
@@ -826,7 +850,15 @@ commands and `orographic_drag = "none"`. What is prescribed, not measured:
 * the planes are GEOGRID.TBL.ARW's: `average_4pt` of the 10-arc-minute
   source at each column, 0 on water. They are not re-aggregated over a
   column's own area, so at T255 VAR misses the terrain variance between
-  the 18 km and 52 km scales, as it does for a WRF user at 50 km. The
+  the 18 km and 52 km scales, as it does for a WRF user at 50 km: over land
+  a standard deviation of 72 m, where the columns' own boxes hold 122.
+  `ARWEN_GLOBAL_OWN_BOX_TERRAIN=1` (EXPERIMENTAL, off by default) computes
+  the ten planes over each column's own box from `topo_gmted2010_30s`
+  (183 MB, staged the same way), as MPAS-A does for this scheme, into its
+  own cache `<stem>-orography-own-box.npz` (22 s at T255). It makes the
+  drag over land seven times as strong (0.18 against 0.02 Pa) and no
+  forecast has been scored with it yet; a restart keeps the planes its
+  checkpoint was made with. The
   engine's static-fields crate refuses the Gaussian grid for these rows,
   so this package reads the dataset itself;
 * the scheme's grid length is one value for the globe, `dx_m`;
@@ -1185,7 +1217,8 @@ set. Notes: `docs/arwen-global-microwave-operator.md`.
 ## Render tapes, and the standard render path
 
 `gpuwm-global export` writes one `wrfout_d01_<valid time>` NetCDF tape per
-checkpoint on a regular lat/lon grid (360 x 720 by default; `--bbox` crops
+checkpoint on a regular lat/lon grid (by default the model's own spacing,
+never coarser than 360 x 720: 384 x 768 at T255, 1536 x 3072 at T1023; `--bbox` crops
 to a window). The tapes carry `MAP_PROJ = 6`, so weather fields go out
 through the ordinary render door and land in the ordinary layout:
 
@@ -1220,6 +1253,14 @@ derives fields of its own, and every tape carries them beside the state:
 | `W` | interface | m s-1 | the air's vertical velocity relative to the ground, less one part that is zero at the ground; see below |
 
 "none" is an empty `units` attribute, as WRF writes it.
+
+`P` + `PB` is the pressure at the middle height of the layer, the mean of the
+layer's two interface heights, which is the height a reader of WRF files pairs
+with it. The model's own layer pressure, the geometric mean of the interfaces',
+lies above that height: on forty layers every height read from a tape was 2 m
+low at 500 hPa and 6 m low at 250 hPa for it. The two pressures differ by
+0.15 hPa and 0.3 hPa there. What is left on a map, 1 to 2 m at 500 hPa and up to
+6 m at 250 hPa, is the reader's straight line between two layers.
 
 `DX` and `DY` are both the spacing of the tape's columns at the equator, so
 a derivative along a row is `MAPFAC_MX / DX` times the difference between
@@ -1430,27 +1471,33 @@ another folder, or `off` turns the cache off. Truncations below 127,
 tables over 1 GiB, a transform split over several cards and a streaming
 transform are never cached. The folder can be deleted at any time.
 
-## Fast parts (four on by default)
+## Fast parts (on by default)
 
 Seven parts of the step have a faster form that does not give the earlier
-words. Four of them, `PHYSICS`, `POSITIVITY`, `SPONGE` and `LIPSCHITZ`, are the
-default since 0.5.3 (`arwen_global.turbo.DEFAULT_PARTS`): a fast-numerics run
-takes them with nothing set. `ARWEN_GLOBAL_TURBO=0` is the one switch back:
-with it the run is 0.5.2's default run, byte for byte.
-`ARWEN_GLOBAL_TURBO_<PART>=0` takes the earlier path of one part. A switch is
-on when set to `1`, off when set to anything else, and the default when it is
-not set. Strict numerics (`GPUWM_NUMERICS=strict` or
-`GPUWM_WRF_EXACT=1`) takes the earlier path of all four without being asked,
-and so does every adjoint door (the gradient, `adjoint-test` and
-`sensitivity`) for the rest of its process, because the derivatives are of
-the earlier step. The other three, `SPECTRAL`, `TRACER_FIXER` and
-`SKIP_CHECKS`, are off unless their variable is set to `1`;
-`ARWEN_GLOBAL_TURBO=1` turns on all seven, and the dynamic ocean's two fast
-switches with them (`docs/ARWEN_GLOBAL_DYNAMIC_OCEAN.md`).
+words, and a fast-numerics run takes all seven with nothing set
+(`arwen_global.turbo.DEFAULT_PARTS`; `PHYSICS`, `POSITIVITY`, `SPONGE` and
+`LIPSCHITZ` since 0.5.3, `SPECTRAL`, `TRACER_FIXER` and `SKIP_CHECKS` since
+0.5.4). `ARWEN_GLOBAL_TURBO=0` is the one switch back: with it the run is
+0.5.2's default run, byte for byte. `ARWEN_GLOBAL_TURBO_<PART>=0` takes the
+earlier path of one part. A switch is on when set to `1`, off when set to
+anything else, and the default when it is not set. Strict numerics
+(`GPUWM_NUMERICS=strict` or `GPUWM_WRF_EXACT=1`) takes the earlier path of all
+seven without being asked, and so does every adjoint door (the gradient,
+`adjoint-test` and `sensitivity`) for the rest of its process, because the
+derivatives are of the earlier step.
+
+Two of them hold card memory: `SPECTRAL` its dense tables and `TRACER_FIXER`
+every species' room and weight at once. A run takes them where the card holds
+them with the plan the run would have without them, at the same band count and
+with nothing more parked in host memory. Elsewhere the part takes its earlier
+path and one console line says why; no run is refused, banded or parked for a
+part nobody asked for. `ARWEN_GLOBAL_TURBO=1` asks for all seven by name,
+whatever they hold, and turns on the dynamic ocean's two fast switches with
+them (`docs/ARWEN_GLOBAL_DYNAMIC_OCEAN.md`).
 
 They change no config hash. Every receipt carries a `turbo` row: the parts
-asked for with `1` (and their variables), the default parts in effect, and
-the default parts on their earlier path. A checkpoint written by a run that
+asked for with `1` (and their variables), the default parts in effect,
+the default parts on their earlier path, and the parts that stepped back for the card's memory. A checkpoint written by a run that
 asked for a part with `1` carries a `turbo` entry in its metadata (the parts
 and the variables); a default run's checkpoints have no such entry. A part
 asked for with `1` is refused by name under strict numerics before the run
@@ -1464,7 +1511,7 @@ the earlier arithmetic.
 |---|---|
 | `ARWEN_GLOBAL_TURBO_PHYSICS` | the carried physics kernels in native binary32: hardware `expf`/`logf`/`powf` in place of the glibc-exact float32 routines (Grell-Freitas, new Tiedtke), the surface layer's log ratio, Noah's energy residuals and the McICA cloud generator in binary32 where they were binary64, the RTE g-point fold by warp shuffle (reached on every solver call, including the shipped 12,500- and 5,000-column radiation chunks, because the solvers cut each chunk into spans of at most 32 columns per SM so the g-point tile lands on 32 or more) |
 | `ARWEN_GLOBAL_TURBO_SPECTRAL` | the Legendre contraction as one GEMM per order over the real and imaginary parts together, against whole dense tables held on the card: `(T+1)^2 x nlat` elements per layout read (0.1 GB at T255 float32, 6.4 GB at T1023), up to five layouts, which the run door adds to its price; refused on a transform split over cards by order. At T255 L40 it added 0.47 GiB of live peak, the priced tables; a T511 L40 day with every part on held 29.02 GiB live, 1.24 GiB above the model with the tables at that run's radiation chunk, so above the fitted domain the run door adds that shortfall to its price and the card decides |
-| `ARWEN_GLOBAL_TURBO_TRACER_FIXER` | the semi-Lagrangian tracer mass fixer (`bermejo_conde`, `mass_proportional`, `none`) with every species in one launch per stage and the masses summed in binary64. It holds every species' room and weight at once: +0.56 GiB of live peak on the T255 L40 day (5.63 to 6.19 GiB), which the run door does not price |
+| `ARWEN_GLOBAL_TURBO_TRACER_FIXER` | the semi-Lagrangian tracer mass fixer (`bermejo_conde`, `mass_proportional`, `none`) with every species in one launch per stage and the masses summed in binary64. It holds every species' room and weight at once: +0.56 GiB of live peak on the T255 L40 day (5.63 to 6.19 GiB), which the run door prices for a default run at an upper bound (0.88 GiB there) |
 | `ARWEN_GLOBAL_TURBO_POSITIVITY` | the vapour hole filler and the level water readings in one kernel each; on one band, no re-analysis of the vapour when the step left none negative; the model-top pressure averaged on the card |
 | `ARWEN_GLOBAL_TURBO_SPONGE` | with no physics suite, the lid absorber synthesizes and analyzes its own top levels only; the levels below keep their spectral words instead of their round trip |
 | `ARWEN_GLOBAL_TURBO_LIPSCHITZ` | the trajectory fold gate's derivatives, norms and determinants in one kernel (its readings, not the forecast, move) |
@@ -1496,7 +1543,7 @@ all seven on, the hour-6 land means of skin temperature, 2 m temperature,
 2 m humidity and convective rain differ from the default's by
 +0.0006 K, +0.0002 K, +0.0002 g/kg and +0.3 %. `LIPSCHITZ` and `SKIP_CHECKS` leave the forecast's values as
 they were: `LIPSCHITZ` changes the fold gate's readings at rounding level,
-and `SKIP_CHECKS`, which stays opt-in, removes refusals. `SPONGE` acts only
+and `SKIP_CHECKS` removes refusals (strict numerics keeps them). `SPONGE` acts only
 without a physics suite; with one, a run is the same with it on or off.
 
 Why the four are the default, measured over two days against observations:
@@ -1541,6 +1588,25 @@ ms, same card and repetitions).
 None of them turns on TF32 tensor-core contractions; that remains the
 transform's own `tensor_core_contractions` setting, as before.
 
+## Corrections (on by default)
+
+Defects of the carried reference schemes, and of this model's own joints, that
+a plain run no longer has (`arwen_global/corrections.py`). Each is switched
+back by its variable set to `0`; strict numerics and the adjoint doors run
+without them; the receipt's `corrections` entry says which ran.
+
+| Variable | What a run has with it | What it moves |
+|---|---|---|
+| `ARWEN_GLOBAL_FIX_EDMF_AIR_DENSITY` | the SA-TKE-EDMF suites turn the surface's heat and evaporation into kinematic fluxes with the density of moist air | both reach the air 0.6 to 1.0 percent short over warm sea without it |
+| `ARWEN_GLOBAL_FIX_GF_WATER` | the Grell-Freitas convection takes from the column the water its heating condensed: its rates are per unit of air and are laid on the dry part of it | the column kept 1 to 2 percent of the vapour whose heat it had been given, and its convective rain was that much short of the scheme's |
+| `ARWEN_GLOBAL_FIX_ICE_LAKE_HEAT` | ice, glaciers and lakes lose the energy the air above them gains | their heat exchange, 12 percent too large at 680 hPa (Antarctic plateau), 6 percent at 820 hPa (Lake Tana) |
+| `ARWEN_GLOBAL_FIX_LAND_HEAT` | the land model's sensible heat goes to the boundary-layer scheme as the flux that scheme diffuses (YSU: of potential temperature; SA-TKE-EDMF: of temperature), where WRF hands both whatever the surface wrote | the daytime air over high ground: YSU gained 0.95 of the heat Noah gave at 860 hPa, 0.91 at 765 hPa and 0.83 at 565 hPa |
+| `ARWEN_GLOBAL_FIX_OFF_CENTRING` | the semi-Lagrangian step weighs the nonlinear residual at the two ends of a path as it weighs the linear terms, `off_centring_weight` and one minus it, where it used one half and one half | the drag of the off-centring on balanced flow: on solid-body rotation at 40 m/s the loss of angular momentum falls from 2.7e-4 to 9e-6 a day at 300 s, about 0.02 m/s a day at 45 degrees |
+| `ARWEN_GLOBAL_FIX_PBL_WATER` | the boundary layer's water rates are those of the dry mass the column's water is counted with | 0.5 to 1.3 percent of the evaporation did not reach the column |
+| `ARWEN_GLOBAL_FIX_RAIN_MASS` | the microphysics' rain, snow and graupel on the maps and into the land are the water the column lost | 1 percent (where rain forms at 6 g/kg) to 3 percent (18 g/kg) too much of each |
+| `ARWEN_GLOBAL_FIX_START_PRESSURE` | the analysis's surface pressure moved onto the model's ground through the analysis's own temperature profile, where the layer between the two grounds took one temperature | surface pressure at the start up to 2.7 hPa too high, and the 500 hPa height 5 m (500 to 1000 m between the grounds) to 28 m too high, over mountains only; the experimental frame for the regional engine (`translate`) moves the parent's pressure the same way |
+| `ARWEN_GLOBAL_FIX_SUN` | the Astronomical Almanac's sun and 1361 W/m2 at one astronomical unit, for WRF `radconst`'s circular orbit and 1370 W/m2 | declination by up to 1.0 degree (1 October), sunlight at the top of the air by up to 10.5 W/m2 |
+
 ## The fast profile: `ARWEN_GLOBAL_TURBO=1`
 
 `ARWEN_GLOBAL_TURBO=1` turns on every member below, in the atmosphere and the
@@ -1557,12 +1623,12 @@ table to each other both ways.
 | member | part of the model | what it turns on |
 |---|---|---|
 | `ARWEN_GLOBAL_TURBO_PHYSICS` | atmosphere | the carried physics kernels in native binary32 (above); a plain run's default since 0.5.3 |
-| `ARWEN_GLOBAL_TURBO_SPECTRAL` | atmosphere | the Legendre contraction against whole dense tables (above; the run door prices the tables) |
-| `ARWEN_GLOBAL_TURBO_TRACER_FIXER` | atmosphere | the batched semi-Lagrangian tracer mass fixer |
+| `ARWEN_GLOBAL_TURBO_SPECTRAL` | atmosphere | the Legendre contraction against whole dense tables (above; the run door prices the tables); a plain run's default since 0.5.4 where the card holds them |
+| `ARWEN_GLOBAL_TURBO_TRACER_FIXER` | atmosphere | the batched semi-Lagrangian tracer mass fixer; a plain run's default since 0.5.4 where the card holds it |
 | `ARWEN_GLOBAL_TURBO_POSITIVITY` | atmosphere | the vapour hole filler and water readings in one kernel each; a plain run's default since 0.5.3 |
 | `ARWEN_GLOBAL_TURBO_SPONGE` | atmosphere | the dry lid absorber on its own top levels only; a plain run's default since 0.5.3 |
 | `ARWEN_GLOBAL_TURBO_LIPSCHITZ` | atmosphere | the trajectory fold gate in one kernel; a plain run's default since 0.5.3 |
-| `ARWEN_GLOBAL_TURBO_SKIP_CHECKS` | atmosphere | the native physics bridge without its per-call self-checks |
+| `ARWEN_GLOBAL_TURBO_SKIP_CHECKS` | atmosphere | the native physics bridge without its per-call self-checks; a plain run's default since 0.5.4 |
 | `GPUWM_OCEAN_FAST_CUDA` | dynamic ocean | the fused binary64 tripolar ocean and sea-ice step (a plain run's default on a tripolar grid on a card since 0.5.2) |
 | `ARWEN_OCEAN_MIXED_PREC` | dynamic ocean | the fused step in mixed precision (`docs/ARWEN_GLOBAL_DYNAMIC_OCEAN.md`) |
 

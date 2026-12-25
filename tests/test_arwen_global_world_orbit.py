@@ -61,6 +61,13 @@ EARTH_TOLERANCE = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _wrfs_sun(monkeypatch):
+    """These worlds are measured against the carried radiation's own statements, WRF's sun; Earth's own, the almanac's,
+    is tests/test_arwen_global_almanac_sun.py's."""
+    monkeypatch.setenv("ARWEN_GLOBAL_FIX_SUN", "0")
+
+
 def _world(text: str):
     import tomllib
 

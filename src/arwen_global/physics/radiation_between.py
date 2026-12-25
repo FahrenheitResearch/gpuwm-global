@@ -129,10 +129,9 @@ def cosine_zenith(xp, latitude_deg, longitude_deg, valid_time):
     """
     lat = xp.asarray(latitude_deg, dtype=F)
     lon = xp.asarray(longitude_deg, dtype=F)
-    hour = (valid_time.hour + valid_time.minute / 60.0
-            + valid_time.second / 3600.0
-            + valid_time.microsecond / 3.6e9)
-    julian = valid_time.timetuple().tm_yday - 1.0 + hour / 24.0
+    from ..sun import sun_clock
+
+    hour, julian = sun_clock(valid_time)
     degrad = np.pi / 180.0
     dpd = 360.0 / 365.0
     if julian >= 80.0:

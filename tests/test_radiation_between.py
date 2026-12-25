@@ -130,8 +130,8 @@ def test_the_summer_pole_sees_the_sine_of_the_tilt():
     lon = np.asarray([[0.0, 0.0]], F)
     mu = rb.cosine_zenith(np, lat, lon, when)
     assert mu.dtype == np.float32
-    assert mu[0, 0] == pytest.approx(np.sin(np.deg2rad(23.5)), abs=1e-3)
-    assert mu[0, 1] == pytest.approx(-np.sin(np.deg2rad(23.5)), abs=1e-3)
+    assert mu[0, 0] == pytest.approx(np.sin(np.deg2rad(23.436)), abs=2e-4)
+    assert mu[0, 1] == pytest.approx(-np.sin(np.deg2rad(23.436)), abs=2e-4)
 
 
 def test_local_noon_on_the_equator_at_the_equinox_is_overhead():
@@ -308,9 +308,9 @@ def test_a_world_sun_moves_the_surface_shortwave_between_calls():
     # so at local noon swdown is 1000 cos(latitude) in both hemispheres.
     world = _audit_apply(WorldSun(obliquity_deg=0.0))
     assert world == pytest.approx([500.0, 500.0, 342.0], abs=1.0)
-    # What the update did before: Earth's solstice sun, 804 / 113 / 0.
+    # What the update did before: Earth's solstice sun, 803 / 114 / 0.
     earth = _audit_apply(None)
-    assert earth == pytest.approx([804.0, 113.0, 0.0], abs=1.0)
+    assert earth == pytest.approx([803.2, 114.3, 0.0], abs=0.5)
 
 
 def test_the_runtime_hands_the_update_its_world_sun(monkeypatch):

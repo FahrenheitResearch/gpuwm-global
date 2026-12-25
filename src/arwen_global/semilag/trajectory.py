@@ -1219,7 +1219,7 @@ LIPSCHITZ_LEVEL_CHUNK = 8
 
 
 
-#: EXPERIMENTAL (ARWEN_GLOBAL_TURBO_LIPSCHITZ, arwen_global.turbo): the fold
+#: ARWEN_GLOBAL_TURBO_LIPSCHITZ (arwen_global.turbo): the fold
 #: gate's derivatives, norms and determinants in one kernel per call,
 #: whole grid only.  The derivative stencils are :func:`lipschitz`'s
 #: (centred zonal difference, the three-point Gauss-row meridional

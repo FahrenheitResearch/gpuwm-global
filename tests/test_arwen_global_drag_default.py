@@ -14,7 +14,7 @@ from test_arwen_global_gf_default_d import NEWTON_LS_BACK, NEWTON_LS_FROM_0_2_5,
 
 from types import SimpleNamespace
 
-from conftest import as_0_4_0_absorber
+from conftest import as_0_4_0_absorber, as_0_5_3_text
 import pytest
 
 from arwen_global.config import load_config
@@ -90,7 +90,7 @@ def test_a_config_without_the_drag_builds_nothing(tmp_path):
 
 
 def _copy_with(tmp_path, name, *edits):
-    text = (config_root() / f"{name}.toml").read_text(encoding="utf-8")
+    text = as_0_5_3_text((config_root() / f"{name}.toml").read_text(encoding="utf-8"))
     for old, new in edits:
         assert text.count(old) == 1, old
         text = text.replace(old, new)
@@ -191,7 +191,7 @@ def test_stating_the_drag_off_brings_back_each_high_resolution_day_s_0_2_5_hash(
     of native_adapter_options): either spelling is that day's hash at
     rel/0.2.5 85cf765 exactly, terrain filter and all."""
     for name, digest in HIRES_DRAG_0_2_5.items():
-        text = (config_root() / f"{name}.toml").read_text(encoding="utf-8")
+        text = as_0_5_3_text((config_root() / f"{name}.toml").read_text(encoding="utf-8"))
         assert text.count(DRAG_OFF[0]) == 1, name
         if name in NEWTON_LS_FROM_0_2_5:  # its solver also came after the pins
             text = text.replace(*NEWTON_LS_BACK)

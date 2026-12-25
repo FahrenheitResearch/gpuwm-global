@@ -43,13 +43,14 @@ contents, and `gpuwm.core.constants` alone reaches the assembled source of
 every carried kernel: move it and every kernel's `source_sha256`, PTX and
 floating-point contraction move with it, with no other signal.
 
-A GAP IN `doctor`, NOT A REFUSAL OF THE RUN (from 0.4.0).  A moved seam file
+A NOTE IN `doctor`, NOT A REFUSAL OF THE RUN (from 0.5.4).  A moved seam file
 is reported by name, with the engine version the pins were taken at, as a
-`doctor` gap: the forecast on that engine is not the one this release proved.
-Before 0.4.0 it was a note, and on gpuwm 3.0.5 the report printed seven moved
-rows and then "No gaps" (2026-11-22).  The run itself is not stopped: the
-version ceiling in the dependency pin is the refusal, and `doctor` names the
-one-line remedy, installing the pinned engine.
+`doctor` note, and the report's closing line counts the moved files beside
+"No gaps" (on gpuwm 3.0.5, 0.3.0 printed seven moved rows and then a bare "No
+gaps", 2026-11-22).  From 0.4.0 to 0.5.3 it was a gap, and a fresh install of
+the newest engine failed its own health check and advised going back to the
+pinned one although the run worked (0.5.3 on gpuwm 3.0.19: seven gaps).  Only
+an ABSENT file is a gap: the carried physics imports it, so the run stops.
 
 SEVERAL PROVEN ENGINES (from 0.5.3).  `files` holds the pins of the newest
 engine this release was proven on, and `proven_engines` the files whose bytes

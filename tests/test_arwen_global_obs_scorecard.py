@@ -447,6 +447,19 @@ def test_the_ifs_open_data_single_time_mapping_is_an_authority_row():
               for name in table.get("policy_controlled_fields", ())}
     assert composed_only <= policy, composed_only - policy
     assert not composed_only & set(PRODUCT_SURFACE_FIELDS + PRODUCT_LEVEL_FIELDS)
-    skip = {"terrain_height"} | composed_only
-    assert {k: v for k, v in oper["fields"].items() if k not in skip} == \
-        {k: v for k, v in mapping["fields"].items() if k not in skip}
+    # The engine's row grows optional fields release by release (snow water
+    # and density by gpuwm 3.0.19, cloud covers and column paths in 3.1.0)
+    # that the scorecard and the cold start do not read.  An optional field
+    # the oper row declares and this one does not is a field this row leaves
+    # undecoded, never a refusal; a REQUIRED one would be a field this row
+    # cannot decode, and that still fails here.
+    engine_only = set(oper["fields"]) - set(mapping["fields"]) - composed_only
+    assert all(oper["fields"][name].get("optional") for name in engine_only), \
+        sorted(name for name in engine_only if not oper["fields"][name].get("optional"))
+    shared = (set(oper["fields"]) & set(mapping["fields"])) - {"terrain_height"}
+    assert {k: oper["fields"][k] for k in shared} == {k: mapping["fields"][k] for k in shared}
+    # Every ladder the engine's row admits, this row admits too.
+    ladders = {tuple(ladder) for ladder in
+               mapping["coordinates"]["vertical"].get("era_ladders", ())}
+    for ladder in oper["coordinates"]["vertical"].get("era_ladders", ()):
+        assert tuple(ladder) in ladders, ladder

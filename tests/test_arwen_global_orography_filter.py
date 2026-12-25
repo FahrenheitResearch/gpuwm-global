@@ -185,16 +185,23 @@ def test_the_default_leaves_a_tenth_at_the_truncation():
         default_orography_half_degree(0)
 
 
-def test_no_shipped_day_below_t533_filters_its_terrain():
-    """The filter is opt-in in 0.5.0: the T255 days (the quick start's, the 40-
-    and 127-level tempo_edmf days) and the T127 day cut the GDAS terrain at the
-    truncation as before."""
+def test_the_t127_to_t383_native_days_filter_their_terrain_and_the_suite_days_do_not():
+    """The filter was opt-in in 0.5.0; from 0.5.4 the T127, T255 and T383 native
+    semi-Lagrangian days state the half degree that leaves a tenth of the amplitude at their truncation,
+    because unfiltered they drew the ripple off Ecuador as rows of rain cells and closed 500 hPa contours over
+    the northern Andes.  The experimental tempo_edmf days cut the GDAS terrain at the truncation as before."""
     from arwen_global.configs_dir import config_root
+    from arwen_global.spectral.orography_filter import default_orography_half_degree
 
-    for name in ("arwen_global_gdas_t255_native_sl_si_24h",
-                 "arwen_global_gdas_t255_tempo_edmf_24h",
-                 "arwen_global_gdas_t255_l127_tempo_edmf_24h",
-                 "arwen_global_gdas_t127_native_sl_si_24h"):
+    for name, truncation in (("arwen_global_gdas_t127_native_sl_si_24h", 127),
+                             ("arwen_global_gdas_t255_native_sl_si_24h", 255),
+                             ("arwen_global_gdas_t255_native_sl_si_24h_dayone", 255),
+                             ("arwen_global_gdas_t383_native_sl_si_24h", 383)):
+        cfg = load_config(config_root() / f"{name}.toml")
+        assert cfg.orography_filter_half_degree == round(default_orography_half_degree(truncation), 2), name
+        assert cfg.orography_filter_drag_variance == (truncation != 127), name
+    for name in ("arwen_global_gdas_t255_tempo_edmf_24h",
+                 "arwen_global_gdas_t255_l127_tempo_edmf_24h"):
         cfg = load_config(config_root() / f"{name}.toml")
         assert cfg.orography_filter_half_degree == 0.0, name
 

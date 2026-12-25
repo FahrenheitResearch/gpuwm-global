@@ -1,6 +1,6 @@
 """The vapour hole filler and the level water readings in one kernel each.
 
-EXPERIMENTAL, off by default: the ``ARWEN_GLOBAL_TURBO_POSITIVITY`` part
+The ``ARWEN_GLOBAL_TURBO_POSITIVITY`` part
 (:mod:`arwen_global.turbo`).  The default path is
 ``MoistHybridModel._fill_column_holes_band`` and ``_level_water_mass_rows``
 in :mod:`arwen_global.dynamics`, a chain of array expressions; these kernels

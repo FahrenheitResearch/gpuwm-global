@@ -74,6 +74,8 @@ class Report:
     """The whole report, section by section."""
 
     sections: list[tuple[str, list[Row]]] = field(default_factory=list)
+    #: Engine seam files whose installed bytes differ from the pinned ones (notes, counted in the closing line).
+    moved_seam_files: int = 0
 
     def section(self, title: str) -> list[Row]:
         rows: list[Row] = []
@@ -101,6 +103,9 @@ class Report:
             out.append(f"{len(gaps)} gap(s).  Each one above names the command it stops.")
         else:
             out.append("No gaps.  Every documented command can run on this machine.")
+        if self.moved_seam_files:
+            out.append(f"{self.moved_seam_files} engine file(s) differ from the engine this release measured "
+                       "(notes under engine seam); runs use the installed engine.")
         return "\n".join(out)
 
 
@@ -306,14 +311,18 @@ def _engine_seam_section(report: Report) -> None:
     assembled source, its digest, its PTX and its contraction, with no other
     signal anywhere.
 
-    A moved file is a GAP naming the file and the engine it was proven on
-    (from 0.4.0; it was a note before).  THE BREAKAGE: a forecast run on an
-    engine whose seam bytes this release never measured is a forecast this
-    release never proved, and the same report used to end "No gaps.  Every
-    documented command can run" directly under seven such rows (0.3.0 on
-    gpuwm 3.0.5, 2026-11-22).  The run is not refused here; `doctor` says
-    the install is not the proven one and names the one-line remedy, the
-    engine the pins were taken at.
+    An ABSENT file is a gap: the carried physics imports it, so a run stops.
+    A MOVED file is a note naming the file and the engine its bytes were
+    measured on, and the closing line counts the moved files beside "No
+    gaps", so the report never reads as the measured install when it is not
+    (0.3.0 on gpuwm 3.0.5 printed seven moved rows and then a bare "No gaps",
+    2026-11-22).  THE BREAKAGE OF MAKING IT A GAP (0.4.0 to 0.5.3): every
+    engine release moves some of these bytes, so a fresh install of the
+    newest engine failed its own health check (0.5.3 on gpuwm 3.0.19: seven
+    gaps, exit 1) and advised going back to the engine of the pins, although
+    nothing was missing and the run worked.  Nothing a user can do follows
+    from a moved file, so it does not fail the check and advises no
+    downgrade.
     """
 
     from .engine_seam import check_seam, load_manifest, proven_engines
@@ -333,22 +342,28 @@ def _engine_seam_section(report: Report) -> None:
     proven_on = ", ".join(proven_engines(manifest))
     unproven = [row for row in seam if row.verdict != "proven"]
     for row in unproven:
+        absent = row.verdict == "absent"
         rows.append(Row(
             row.path.rsplit("/", 1)[-1],
-            "absent" if row.verdict == "absent" else "moved",
-            verdict="gap",
+            "absent" if absent else "moved",
+            verdict="gap" if absent else "note",
             detail=(f"{row.path}",
                     f"pinned {row.pinned_sha256[:12]} at gpuwm "
                     f"{pinned_against}"
                     + ("" if row.found_sha256 is None
                        else f", installed {row.found_sha256[:12]}"),
-                    f"this package reaches {row.reached}",
-                    "it stops `run` and `go` from being the forecast this "
-                    "release proved: the installed engine's copy of this "
-                    "file is not the one measured",
-                    f"install the proven engine: pip install "
-                    f"\"gpuwm=={pinned_against}\" "
-                    f"\"gpuwm-data=={pinned_against}\"")))
+                    f"this package reaches {row.reached}")
+            # The engine alone: each gpuwm release pins its own gpuwm-data
+            # exactly, and not at its own number (3.1.0 takes 3.0.19), so
+            # naming the data at the engine's number asks pip for a release
+            # that does not exist.
+            + ((("the carried physics imports it, so `run` and `go` stop: "
+                 f"install an engine that has it, pip install \"gpuwm=={pinned_against}\""),)
+               if absent else
+               ("the installed engine's copy is newer than the one this release "
+                "measured, and `run` and `go` use it; nothing is missing",))))
+        if not absent:
+            report.moved_seam_files += 1
     proven = len(seam) - len(unproven)
     # THE TOKEN IS THE SUMMARY, and a reader scans tokens.  Measured on
     # the desktop 2026-09-10 with a comment appended to the installed

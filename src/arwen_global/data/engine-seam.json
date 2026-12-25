@@ -2,7 +2,7 @@
   "schema": "gpuwm.arwen-global-engine-seam/v1",
   "engine": {
     "distribution": "gpuwm",
-    "version": "3.0.16"
+    "version": "3.1.0"
   },
   "files": [
     {
@@ -19,14 +19,14 @@
     },
     {
       "path": "gpuwm/config.py",
-      "size": 592031,
-      "sha256": "deda041ff292f1edd6f4be54e7f75f99b30043765023fe995cafb105d18bc27a",
+      "size": 616204,
+      "sha256": "5f67d6957c821c4e98a694880a82476d346f65ee605e0cae18bbe2e6c2e6affe",
       "reached": "DEFAULT_COLUMN_CHUNK, radiation_enabled, radiation_scheme_ids, RunConfig and SASE_PBL_SCHEME.  RunConfig IS constructed in carried npref, twice, inside its reference-state builders; no door of this package and no test calls those.  Against the cut revision the file differs by 1,130 lines at gpuwm 2.7.3 (308 at 2.7.0), 105 of them inside RunConfig, and RunConfig's own 2.7.0-to-2.7.3 movement is comment text with no field, default or validation changed.  From 2.8.0 to 2.8.5 RunConfig flips moist_cq to True and appends regional fields with off defaults; the native suite hands its schemes a namespace, never a RunConfig, and the four functions it binds here are unchanged"
     },
     {
       "path": "gpuwm/core/state.py",
-      "size": 94459,
-      "sha256": "013003299180e7aad57761790b41a9cd0bb79072290e8bcaf206fb188ab4cb5f",
+      "size": 95553,
+      "sha256": "cfa9bb3a9c4bd4d255896c3a8549ac66077018b0730fba54912fdb1768d475ce",
       "reached": "DTYPE, DomainState and the constants wdm6/sase read.  The DomainState constructor and init_at_rest are reached only from the same two reference-state builders in carried npref.  Against the cut revision the file differs by 141 lines at gpuwm 2.7.3 (100 at 2.7.0), 109 of them inside DomainState; the 2.7.0-to-2.7.3 movement is one comment in DomainState plus a scratch-arena dtype rule that widens what is accepted and an optional argument nothing here passes.  From 2.8.0 to 2.8.5 DomainState gains a device face-mass kernel and a host copy option, and init_at_rest an admission refusal; DTYPE is unchanged and the two builders still have no caller"
     },
     {
@@ -37,38 +37,38 @@
     },
     {
       "path": "gpuwm/core/preflight.py",
-      "size": 936081,
-      "sha256": "962cf4e8442d3bf2382310a703065af1ced8e7b1170982f9e0ff84fdfd15a6a3",
+      "size": 961068,
+      "sha256": "7f933dc3455bf11e04c1dc0315da0ee98a82b260f4202027d3a018b57a9a2dfc",
       "reached": "EXTERNAL_MARGIN_BYTES, device_memory_probe_reason, device_memory_probe_subprocess and MEASURED_LOCAL_MEMORY_PROFILE, which carried ntiedtke reads for its SM count"
     },
     {
       "path": "gpuwm/physics_compat.py",
-      "size": 196872,
-      "sha256": "6feed0f12aa6ecd5b627c3554702ad5ada8895ac08c6f535b89d111b2ed42eeb",
+      "size": 213009,
+      "sha256": "08602ef29a33c747c90c26db0e0e16fd4e28a73e4fb70f6a68dec64ac2d96170",
       "reached": "WRF_RRTMG_TO_RTE_RRTMGP and WRF_RRTMG_TO_RTE_RRTMGP_V1, two string tokens carried rrtmgp binds"
     },
     {
       "path": "gpuwm/physics_vertical_contract.py",
-      "size": 18905,
-      "sha256": "43936246b26ed1c9859b87c3c583dd4aa4f15fe81935b2d1ea796a7c2a6ee72d",
+      "size": 19916,
+      "sha256": "65556dacd12cb20f74924460652ccf41c7f5a994c440ba2c8c10d277c7c103ed",
       "reached": "outside_vertical_bounds and refuse_vertical_levels, bound at module scope by carried ysu.  Nothing in this package binds MAX_RRTMGP_LAYERS, and carried rrtmgp does not reach this file"
     },
     {
       "path": "gpuwm/core/kf.py",
-      "size": 68291,
-      "sha256": "570cd268bdde89b931f34addfa36423b4eb0b08cfb74345792f4302ca063e76f",
+      "size": 69577,
+      "sha256": "79b7e59e0372b2fd7f6f447470a4e6adf630922313433e55d21a09a4e1f6ecbd",
       "reached": "_model_clock_dt, imported at module scope by carried gf, unchanged at 2.8.5.  KainFritsch moved (an adaptive-step cumulus period and uncleared output buffers) and is bound by carried physics only at cu_physics=1, which the native suite never selects"
     },
     {
       "path": "gpuwm/core/health_ledger.py",
-      "size": 25891,
-      "sha256": "9b742f38eafa609d3272189c424ee4860674888675265ffeca18cba2119607c5",
+      "size": 26365,
+      "sha256": "080e6055391059ac13120d68068eb5f8d03341e280141f61363497fd2938e11a",
       "reached": "the validation-flag ledger carried ysu and carried rrtmgp read and write.  NOT gpuwm/core/health.py, which differs and is not reached"
     },
     {
       "path": "gpuwm/data_assets.py",
-      "size": 29608,
-      "sha256": "1354d2b232f4fef3b76b5c8304304ddab7726096045820e6adbe663a0a9da245",
+      "size": 31202,
+      "sha256": "10f394476478f9a5721302cd7896e06dfe74fcbc40cdf2a35f6d729951e6681a",
       "reached": "rrtmgp_data_dir and require_companion_member, called by carried rrtmgp at MODULE scope: the companion data wheel is an import requirement of the physics driver, not merely a run requirement"
     },
     {
@@ -79,26 +79,26 @@
     },
     {
       "path": "gpuwm/core/mynn_radiation.py",
-      "size": 13064,
-      "sha256": "2e92a58cca0ac535e9d35571eb40d8f1f40a4a3ae31942a29cee15e7d94af8f8",
+      "size": 14990,
+      "sha256": "e2187f355f637ab7de56eec9a7b3673a62386e7220e6bf1af3af8ae4a8639d93",
       "reached": "merge_mynn_bl_clouds, mynn_bl_cloud_active and wrf_itimestep; the package runs icloud_bl 0 so the merge is inert, but carried rrtmgp imports it at module scope"
     },
     {
       "path": "gpuwm/core/morrison_constants.py",
-      "size": 5102,
-      "sha256": "1e40c65f760c4b5e6525a228eb286ff622ff627b8c1c240bc0968eaa13b492da",
+      "size": 4460,
+      "sha256": "68d94710cafbae0d280da88d5d596991ff70b46ed0f2adb728b0908b69953171",
       "reached": "rimed_ice_constants, which is what morr_rimed_ice = 1 selects; bound at module scope by carried morrison and carried npref"
     },
     {
       "path": "gpuwm/core/microphysics.py",
-      "size": 110919,
-      "sha256": "1407002912dd0de72d9a9ab3e9f2174c54ef2da46dfa700cd28ac886ce6deb27",
+      "size": 114409,
+      "sha256": "271da984effdc73e0383d4ca38a70a5d04162bb9b67bf402455ec90c5389c8ff",
       "reached": "MicrophysicsDiagnostics and its siblings, reached only through morrison.apply, which this package never calls"
     },
     {
       "path": "gpuwm/core/refl.py",
-      "size": 82211,
-      "sha256": "8d2b3a0b831dc9e76397cd0d2741c9177351e98caa5bc83e4cb1d7ede19d1df7",
+      "size": 87902,
+      "sha256": "a9b8894122a0343b46863aaee69272dc92762377051c3142ea81fa4d6c4db213",
       "reached": "the reflectivity constants carried npref's mirrors read"
     },
     {
@@ -139,8 +139,8 @@
     },
     {
       "path": "gpuwm/__init__.py",
-      "size": 14771,
-      "sha256": "fc7c1deb74398410e747b9500dce8e67fda97fadc69a7169ef2e41ecef7a7573",
+      "size": 15039,
+      "sha256": "5447c435b11355e809646a2777f93d4db7867ae840f27a196a63c603d16ab28f",
       "reached": "the engine's package init, which executes before any engine module the carried physics imports; carried rrtmgp reaches data_assets through it.  From 2.8.5 it reads its version from the distribution that owns the package, and installs the engine's strict-arithmetic compile hook (gpuwm.wrf_exact) when a GPUWM_WRF_EXACT=1 variable is set; that hook patches CuPy's compiler for the whole process, carried kernels included, and nothing in this package sets it"
     },
     {
@@ -151,8 +151,8 @@
     },
     {
       "path": "gpuwm/core/mynn_sfclay.py",
-      "size": 12103,
-      "sha256": "b5941b85a4b3372c7dd0e3f0e823f6ec1acaf823ce82de91d04e9c7706c1fc77",
+      "size": 12769,
+      "sha256": "5b5eab7572a9a4a9ff00579d43af7983a57bdd602645db7a4843a875f4141d41",
       "reached": "MYNN_SURFACE_OUTPUTS, MynnSurfaceResult, launch_mynn_surface_layer and seed_mynn_surface_first_step.  This model runs sfclay, so they are bound at import and never called"
     },
     {
@@ -163,38 +163,38 @@
     },
     {
       "path": "gpuwm/core/ruc_runtime.py",
-      "size": 64530,
-      "sha256": "68dd8376838684e3089eb0ad8903a886692894d2609c81f49ee30771a0d17535",
+      "size": 63210,
+      "sha256": "066b974ff5bda69c83891e0aa20d6c15105d030e6f8906f8538039d12f7278fb",
       "reached": "the RUC LSM inventories, cold start and step.  This model runs Noah, so they are bound at import and never called"
     },
     {
       "path": "gpuwm/core/mynn_pbl_runtime.py",
-      "size": 30496,
-      "sha256": "e6bc595a425d55e1ad9dce8b046a13f63a9d90ad1bd318eeaa19d13610809666",
+      "size": 30846,
+      "sha256": "cad4f17267db311bc16b06fac8a3faaf253b465e562bbca45ac452380c1cbc81",
       "reached": "the MYNN PBL inventories, mynn_pbl_step and validate_mynn_tendencies.  This model runs YSU, so they are bound at import and never called"
     },
     {
       "path": "gpuwm/core/myjpbl.py",
-      "size": 17649,
-      "sha256": "ed0507fa8a3fac9054b2e82bb0693c25b5664951b174be6226d048ae9f782c02",
+      "size": 18885,
+      "sha256": "c2e1a548f5df9c7d0d61d1c205a543398ecb29319b409af9fc757d44b847ec70",
       "reached": "MYJ_PBL_INOUT, myj_pbl_step and validate_myj_pbl_outputs.  This model runs YSU, so they are bound at import and never called"
     },
     {
       "path": "gpuwm/core/myjsfc.py",
-      "size": 9683,
-      "sha256": "e7f0957674b13dea0c9afb61a8216bf34b8e9352e6903a00de0478b08ff843dc",
+      "size": 9848,
+      "sha256": "994bfcaabbf53a634ba33d45c2e896991620f2ca9c33e929b15888a684eb668b",
       "reached": "MYJ_SFCLAY_INOUT, MYJ_SFCLAY_OUTPUTS and launch_myj_sfclay.  This model runs sfclay, so they are bound at import and never called"
     },
     {
       "path": "gpuwm/core/shinhong.py",
-      "size": 21428,
-      "sha256": "79eff982f6a0ce0a4045f728d2dbd543de73c6b1db3ea276296a9845d27808a1",
+      "size": 21593,
+      "sha256": "4ab064156022efe7103f166a25e7c6aefa3d23fe595acfbdc760bbbed83975db",
       "reached": "the ShinHong passenger inventory, its TKE floor and its launchers.  This model runs YSU, so they are bound at import and never called"
     },
     {
       "path": "gpuwm/core/sase.py",
-      "size": 108590,
-      "sha256": "16a466a605709e67b59acef82eb94142832920bc314552e57170afcb170a9a49",
+      "size": 109673,
+      "sha256": "3b201982be186d3a2b33ab8aa9695312326483639042cf6d80444d1fc059f4a4",
       "reached": "the eleven SASE launchers carried physics binds at module scope.  This model runs YSU, so they are bound at import and never called"
     },
     {
@@ -205,20 +205,20 @@
     },
     {
       "path": "gpuwm/core/radiation_carriers.py",
-      "size": 29352,
-      "sha256": "bd4083a5a0100f1accbdf6a97da462a6db85bf05a4aedd688a79a6575d0d4441",
+      "size": 30634,
+      "sha256": "cbda0a5d44a0be4f9a6415411a3098ccac966d4b553a837d162a5c43232d0252",
       "reached": "the carrier-source tokens, CarrierContract, CarrierContractError and consumer_carriers, which every radiation call in this model goes through.  It differs from the graded tree by one added token (CARRIER_SOURCE_CAM_OZONE) and the two lists it appears in; every name the carried code binds is identical"
     },
     {
       "path": "gpuwm/ingest/wrf_ozone.py",
-      "size": 24717,
-      "sha256": "659fe66d2ff7457961c5ab81dc2c2b47dc9846714c21188b3fe68e3635c4edad",
+      "size": 28493,
+      "sha256": "3e8b7f6da0c258960ec76dc91090a47c2c068a0e9e7d4483ea317b4b6942350d",
       "reached": "load_ozone_climatology and _ozone_time_weights: the CAM zonal-monthly ozone climatology WRF and MPAS-A ship, read by date, latitude and pressure by the carried radiation (core/rrtmgp.py, the default ozone from 0.1.4)"
     },
     {
       "path": "gpuwm/ingest/soil.py",
-      "size": 99123,
-      "sha256": "87609314c884db1bf0f467ad85fb1fbcb422c9e08e163b73bf2d193d4a52cb7a",
+      "size": 99744,
+      "sha256": "242a878fcec60294d0f1ddeb93b5a998246e3032c0330028a963f1794521de5e",
       "reached": "NOAH_LAYER_THICKNESS_M, the four Noah layer depths every land-surface step is handed.  The file differs from the graded tree by 165 lines and the array is identical in both"
     },
     {
@@ -236,19 +236,19 @@
     {
       "path": "gpuwm/core/dudhia.py",
       "size": 26262,
-      "sha256": "ba3a33976731ca8840a2057f7a15bdd494366e402136c23e50a88d536048f354",
+      "sha256": "9e927e222e918e49ccd751f999b0f43ac3188f644bd2d5ab6c4b31013cd2e0c7",
       "reached": "wrf_solar_geometry, imported inside the analytic COSZEN provider a radiation-free run needs, and DudhiaShortwaveRadiation at ra_sw=1.  This model runs RRTMGP with radiation active"
     },
     {
       "path": "gpuwm/core/rrtm_lw.py",
-      "size": 63200,
-      "sha256": "1f07143a2a33420ec27e261d118aed210187887815f5f6b31eb75b3628898fb9",
+      "size": 63291,
+      "sha256": "8792715a7e2a7676c02691921dcf84d0ab760384c43a78e738424fc6102fe5f5",
       "reached": "RRTMDudhiaRadiation, imported inside the radiation selector at ra_lw=ra_sw=1.  The native adapter admits radiation='rrtmgp' only, which is why its 83 differing lines are not this model's physics"
     },
     {
       "path": "gpuwm/core/rrtmg_legacy.py",
-      "size": 164976,
-      "sha256": "4b1ae9f4f2a79938eda6f3ed5f89e81de86a17b04c011fee623be2450a6f9562",
+      "size": 166902,
+      "sha256": "112b0ca6a240125865eb41e3884f0457571dc37894aff9acf35f2b4953b7b58e",
       "reached": "RRTMGLegacyRadiation, imported inside the radiation selector at ra_lw=ra_sw=4 with the legacy variant.  The native adapter admits radiation='rrtmgp' only, which is why its 177 differing lines at gpuwm 2.7.3 (157 at 2.7.0) are not this model's physics"
     },
     {
@@ -289,22 +289,254 @@
     },
     {
       "path": "gpuwm/nvrtc_ptx_cache.py",
-      "size": 14974,
-      "sha256": "149014ed7bb5bb0a371da4fa6f6812964aa09a4ae83f03422d8816498f89f2c9",
+      "size": 15959,
+      "sha256": "5923452bc82a276b1c81f8f16d696d5194bd84c8d7d67629f6b8a3d56f3ad844",
       "reached": "compile_using_nvrtc, the NVRTC route carried terrain_drag compiles gwdo_column through with -fmad=false and --ftz=false (CuPy's RawModule would append -ftz=true).  Reached only under orographic_drag = 'kim-gwdo'; it decides the compiled words of the drag kernel, which is why it is pinned and not measured by symbol"
     },
     {
       "path": "gpuwm/kernel_compile_notice.py",
-      "size": 22604,
-      "sha256": "45c37684964cddc7d3bc7cdb1a4de61aae2c75276b7a28c28ca76721599d32ec",
+      "size": 23314,
+      "sha256": "b4723759d84d8cf88cfc2a71483e14b26503719fe6fd651c4525905447ac21a5",
       "reached": "observe_module_compile, the context carried terrain_drag compiles its module inside, as the engine's own launcher does.  It prints and times a first compile and moves no number"
     }
   ],
   "proven_engines": {
+    "3.0.19": {
+      "gpuwm/config.py": {
+        "size": 598278,
+        "sha256": "8778a02a6ad93f4b9c8e3cdd75e5e70678f2e6cd1d088f7a15c79be3533f38c4"
+      },
+      "gpuwm/core/state.py": {
+        "size": 94459,
+        "sha256": "013003299180e7aad57761790b41a9cd0bb79072290e8bcaf206fb188ab4cb5f"
+      },
+      "gpuwm/core/preflight.py": {
+        "size": 942603,
+        "sha256": "63f062644019e2280d48cbb3cbd8fd27f2f356fc34d913b148c55f5e65a3ceb1"
+      },
+      "gpuwm/physics_compat.py": {
+        "size": 199067,
+        "sha256": "b31d633169428cdad048c13a0936f792c34115e9ba46ac72acf1eef0a3f1493b"
+      },
+      "gpuwm/physics_vertical_contract.py": {
+        "size": 19046,
+        "sha256": "417b07ed0137c2af6b52bc5cfaa6a0f6acb270717a1f1c891bbfb17404be32e2"
+      },
+      "gpuwm/core/kf.py": {
+        "size": 68291,
+        "sha256": "570cd268bdde89b931f34addfa36423b4eb0b08cfb74345792f4302ca063e76f"
+      },
+      "gpuwm/core/health_ledger.py": {
+        "size": 25891,
+        "sha256": "9b742f38eafa609d3272189c424ee4860674888675265ffeca18cba2119607c5"
+      },
+      "gpuwm/data_assets.py": {
+        "size": 29608,
+        "sha256": "1354d2b232f4fef3b76b5c8304304ddab7726096045820e6adbe663a0a9da245"
+      },
+      "gpuwm/core/mynn_radiation.py": {
+        "size": 13064,
+        "sha256": "2e92a58cca0ac535e9d35571eb40d8f1f40a4a3ae31942a29cee15e7d94af8f8"
+      },
+      "gpuwm/core/morrison_constants.py": {
+        "size": 5102,
+        "sha256": "1e40c65f760c4b5e6525a228eb286ff622ff627b8c1c240bc0968eaa13b492da"
+      },
+      "gpuwm/core/microphysics.py": {
+        "size": 110919,
+        "sha256": "1407002912dd0de72d9a9ab3e9f2174c54ef2da46dfa700cd28ac886ce6deb27"
+      },
+      "gpuwm/core/refl.py": {
+        "size": 82766,
+        "sha256": "c289abc518b22a1d49227e6f748ff86c528e26593ddf418251207ab056f46cb1"
+      },
+      "gpuwm/__init__.py": {
+        "size": 14771,
+        "sha256": "fc7c1deb74398410e747b9500dce8e67fda97fadc69a7169ef2e41ecef7a7573"
+      },
+      "gpuwm/core/mynn_sfclay.py": {
+        "size": 12103,
+        "sha256": "b5941b85a4b3372c7dd0e3f0e823f6ec1acaf823ce82de91d04e9c7706c1fc77"
+      },
+      "gpuwm/core/ruc_runtime.py": {
+        "size": 64530,
+        "sha256": "68dd8376838684e3089eb0ad8903a886692894d2609c81f49ee30771a0d17535"
+      },
+      "gpuwm/core/mynn_pbl_runtime.py": {
+        "size": 30496,
+        "sha256": "e6bc595a425d55e1ad9dce8b046a13f63a9d90ad1bd318eeaa19d13610809666"
+      },
+      "gpuwm/core/myjpbl.py": {
+        "size": 17649,
+        "sha256": "ed0507fa8a3fac9054b2e82bb0693c25b5664951b174be6226d048ae9f782c02"
+      },
+      "gpuwm/core/myjsfc.py": {
+        "size": 9683,
+        "sha256": "e7f0957674b13dea0c9afb61a8216bf34b8e9352e6903a00de0478b08ff843dc"
+      },
+      "gpuwm/core/shinhong.py": {
+        "size": 21428,
+        "sha256": "79eff982f6a0ce0a4045f728d2dbd543de73c6b1db3ea276296a9845d27808a1"
+      },
+      "gpuwm/core/sase.py": {
+        "size": 108590,
+        "sha256": "16a466a605709e67b59acef82eb94142832920bc314552e57170afcb170a9a49"
+      },
+      "gpuwm/core/radiation_carriers.py": {
+        "size": 29352,
+        "sha256": "bd4083a5a0100f1accbdf6a97da462a6db85bf05a4aedd688a79a6575d0d4441"
+      },
+      "gpuwm/ingest/wrf_ozone.py": {
+        "size": 24717,
+        "sha256": "659fe66d2ff7457961c5ab81dc2c2b47dc9846714c21188b3fe68e3635c4edad"
+      },
+      "gpuwm/ingest/soil.py": {
+        "size": 99410,
+        "sha256": "28df26d683eabd0967da9e0829dadfc72bff5f0e93906b84fb872c642b32ec9f"
+      },
+      "gpuwm/core/dudhia.py": {
+        "size": 26262,
+        "sha256": "ba3a33976731ca8840a2057f7a15bdd494366e402136c23e50a88d536048f354"
+      },
+      "gpuwm/core/rrtm_lw.py": {
+        "size": 63200,
+        "sha256": "1f07143a2a33420ec27e261d118aed210187887815f5f6b31eb75b3628898fb9"
+      },
+      "gpuwm/core/rrtmg_legacy.py": {
+        "size": 164976,
+        "sha256": "4b1ae9f4f2a79938eda6f3ed5f89e81de86a17b04c011fee623be2450a6f9562"
+      },
+      "gpuwm/nvrtc_ptx_cache.py": {
+        "size": 15393,
+        "sha256": "79335317e17b1b303d36ccd7a2b8622a7394e1f02cd5a1035e0ba694cbc17e9f"
+      },
+      "gpuwm/kernel_compile_notice.py": {
+        "size": 22604,
+        "sha256": "45c37684964cddc7d3bc7cdb1a4de61aae2c75276b7a28c28ca76721599d32ec"
+      }
+    },
+    "3.0.16": {
+      "gpuwm/config.py": {
+        "size": 592031,
+        "sha256": "deda041ff292f1edd6f4be54e7f75f99b30043765023fe995cafb105d18bc27a"
+      },
+      "gpuwm/core/state.py": {
+        "size": 94459,
+        "sha256": "013003299180e7aad57761790b41a9cd0bb79072290e8bcaf206fb188ab4cb5f"
+      },
+      "gpuwm/core/preflight.py": {
+        "size": 936081,
+        "sha256": "962cf4e8442d3bf2382310a703065af1ced8e7b1170982f9e0ff84fdfd15a6a3"
+      },
+      "gpuwm/physics_compat.py": {
+        "size": 196872,
+        "sha256": "6feed0f12aa6ecd5b627c3554702ad5ada8895ac08c6f535b89d111b2ed42eeb"
+      },
+      "gpuwm/physics_vertical_contract.py": {
+        "size": 18905,
+        "sha256": "43936246b26ed1c9859b87c3c583dd4aa4f15fe81935b2d1ea796a7c2a6ee72d"
+      },
+      "gpuwm/core/kf.py": {
+        "size": 68291,
+        "sha256": "570cd268bdde89b931f34addfa36423b4eb0b08cfb74345792f4302ca063e76f"
+      },
+      "gpuwm/core/health_ledger.py": {
+        "size": 25891,
+        "sha256": "9b742f38eafa609d3272189c424ee4860674888675265ffeca18cba2119607c5"
+      },
+      "gpuwm/data_assets.py": {
+        "size": 29608,
+        "sha256": "1354d2b232f4fef3b76b5c8304304ddab7726096045820e6adbe663a0a9da245"
+      },
+      "gpuwm/core/mynn_radiation.py": {
+        "size": 13064,
+        "sha256": "2e92a58cca0ac535e9d35571eb40d8f1f40a4a3ae31942a29cee15e7d94af8f8"
+      },
+      "gpuwm/core/morrison_constants.py": {
+        "size": 5102,
+        "sha256": "1e40c65f760c4b5e6525a228eb286ff622ff627b8c1c240bc0968eaa13b492da"
+      },
+      "gpuwm/core/microphysics.py": {
+        "size": 110919,
+        "sha256": "1407002912dd0de72d9a9ab3e9f2174c54ef2da46dfa700cd28ac886ce6deb27"
+      },
+      "gpuwm/core/refl.py": {
+        "size": 82211,
+        "sha256": "8d2b3a0b831dc9e76397cd0d2741c9177351e98caa5bc83e4cb1d7ede19d1df7"
+      },
+      "gpuwm/__init__.py": {
+        "size": 14771,
+        "sha256": "fc7c1deb74398410e747b9500dce8e67fda97fadc69a7169ef2e41ecef7a7573"
+      },
+      "gpuwm/core/mynn_sfclay.py": {
+        "size": 12103,
+        "sha256": "b5941b85a4b3372c7dd0e3f0e823f6ec1acaf823ce82de91d04e9c7706c1fc77"
+      },
+      "gpuwm/core/ruc_runtime.py": {
+        "size": 64530,
+        "sha256": "68dd8376838684e3089eb0ad8903a886692894d2609c81f49ee30771a0d17535"
+      },
+      "gpuwm/core/mynn_pbl_runtime.py": {
+        "size": 30496,
+        "sha256": "e6bc595a425d55e1ad9dce8b046a13f63a9d90ad1bd318eeaa19d13610809666"
+      },
+      "gpuwm/core/myjpbl.py": {
+        "size": 17649,
+        "sha256": "ed0507fa8a3fac9054b2e82bb0693c25b5664951b174be6226d048ae9f782c02"
+      },
+      "gpuwm/core/myjsfc.py": {
+        "size": 9683,
+        "sha256": "e7f0957674b13dea0c9afb61a8216bf34b8e9352e6903a00de0478b08ff843dc"
+      },
+      "gpuwm/core/shinhong.py": {
+        "size": 21428,
+        "sha256": "79eff982f6a0ce0a4045f728d2dbd543de73c6b1db3ea276296a9845d27808a1"
+      },
+      "gpuwm/core/sase.py": {
+        "size": 108590,
+        "sha256": "16a466a605709e67b59acef82eb94142832920bc314552e57170afcb170a9a49"
+      },
+      "gpuwm/core/radiation_carriers.py": {
+        "size": 29352,
+        "sha256": "bd4083a5a0100f1accbdf6a97da462a6db85bf05a4aedd688a79a6575d0d4441"
+      },
+      "gpuwm/ingest/wrf_ozone.py": {
+        "size": 24717,
+        "sha256": "659fe66d2ff7457961c5ab81dc2c2b47dc9846714c21188b3fe68e3635c4edad"
+      },
+      "gpuwm/ingest/soil.py": {
+        "size": 99123,
+        "sha256": "87609314c884db1bf0f467ad85fb1fbcb422c9e08e163b73bf2d193d4a52cb7a"
+      },
+      "gpuwm/core/dudhia.py": {
+        "size": 26262,
+        "sha256": "ba3a33976731ca8840a2057f7a15bdd494366e402136c23e50a88d536048f354"
+      },
+      "gpuwm/core/rrtm_lw.py": {
+        "size": 63200,
+        "sha256": "1f07143a2a33420ec27e261d118aed210187887815f5f6b31eb75b3628898fb9"
+      },
+      "gpuwm/core/rrtmg_legacy.py": {
+        "size": 164976,
+        "sha256": "4b1ae9f4f2a79938eda6f3ed5f89e81de86a17b04c011fee623be2450a6f9562"
+      },
+      "gpuwm/nvrtc_ptx_cache.py": {
+        "size": 14974,
+        "sha256": "149014ed7bb5bb0a371da4fa6f6812964aa09a4ae83f03422d8816498f89f2c9"
+      },
+      "gpuwm/kernel_compile_notice.py": {
+        "size": 22604,
+        "sha256": "45c37684964cddc7d3bc7cdb1a4de61aae2c75276b7a28c28ca76721599d32ec"
+      }
+    },
     "3.0.15": {
       "gpuwm/config.py": {
         "size": 586936,
         "sha256": "557712bf6159578ae4fd6a45d3a841cfc242c8d6c0a3b7ea5da665b8cfed1377"
+      },
+      "gpuwm/core/state.py": {
+        "size": 94459,
+        "sha256": "013003299180e7aad57761790b41a9cd0bb79072290e8bcaf206fb188ab4cb5f"
       },
       "gpuwm/core/preflight.py": {
         "size": 931691,
@@ -314,9 +546,29 @@
         "size": 195238,
         "sha256": "7bf18938491564baeed983650bf6650ae612da3ea707f0acb52656495a044688"
       },
+      "gpuwm/physics_vertical_contract.py": {
+        "size": 18905,
+        "sha256": "43936246b26ed1c9859b87c3c583dd4aa4f15fe81935b2d1ea796a7c2a6ee72d"
+      },
+      "gpuwm/core/kf.py": {
+        "size": 68291,
+        "sha256": "570cd268bdde89b931f34addfa36423b4eb0b08cfb74345792f4302ca063e76f"
+      },
+      "gpuwm/core/health_ledger.py": {
+        "size": 25891,
+        "sha256": "9b742f38eafa609d3272189c424ee4860674888675265ffeca18cba2119607c5"
+      },
+      "gpuwm/data_assets.py": {
+        "size": 29608,
+        "sha256": "1354d2b232f4fef3b76b5c8304304ddab7726096045820e6adbe663a0a9da245"
+      },
       "gpuwm/core/mynn_radiation.py": {
         "size": 8709,
         "sha256": "78416eddc8e19f10aa0d5e19d4acecdd25499d2c84a65c33859cdd1d4be99160"
+      },
+      "gpuwm/core/morrison_constants.py": {
+        "size": 5102,
+        "sha256": "1e40c65f760c4b5e6525a228eb286ff622ff627b8c1c240bc0968eaa13b492da"
       },
       "gpuwm/core/microphysics.py": {
         "size": 105016,
@@ -325,6 +577,10 @@
       "gpuwm/core/refl.py": {
         "size": 81277,
         "sha256": "5b520642fb75143e1e5dddd5cc76b02b3bdb5d24a1b58fd23b1a5374c157ef8b"
+      },
+      "gpuwm/__init__.py": {
+        "size": 14771,
+        "sha256": "fc7c1deb74398410e747b9500dce8e67fda97fadc69a7169ef2e41ecef7a7573"
       },
       "gpuwm/core/mynn_sfclay.py": {
         "size": 11612,
@@ -342,6 +598,34 @@
         "size": 28742,
         "sha256": "3dd0a12249cc346e1e8e788600aed4000fd39acbc15e87cf55992d0d9ee5fc3a"
       },
+      "gpuwm/core/myjpbl.py": {
+        "size": 17649,
+        "sha256": "ed0507fa8a3fac9054b2e82bb0693c25b5664951b174be6226d048ae9f782c02"
+      },
+      "gpuwm/core/myjsfc.py": {
+        "size": 9683,
+        "sha256": "e7f0957674b13dea0c9afb61a8216bf34b8e9352e6903a00de0478b08ff843dc"
+      },
+      "gpuwm/core/shinhong.py": {
+        "size": 21428,
+        "sha256": "79eff982f6a0ce0a4045f728d2dbd543de73c6b1db3ea276296a9845d27808a1"
+      },
+      "gpuwm/core/sase.py": {
+        "size": 108590,
+        "sha256": "16a466a605709e67b59acef82eb94142832920bc314552e57170afcb170a9a49"
+      },
+      "gpuwm/core/radiation_carriers.py": {
+        "size": 29352,
+        "sha256": "bd4083a5a0100f1accbdf6a97da462a6db85bf05a4aedd688a79a6575d0d4441"
+      },
+      "gpuwm/ingest/wrf_ozone.py": {
+        "size": 24717,
+        "sha256": "659fe66d2ff7457961c5ab81dc2c2b47dc9846714c21188b3fe68e3635c4edad"
+      },
+      "gpuwm/ingest/soil.py": {
+        "size": 99123,
+        "sha256": "87609314c884db1bf0f467ad85fb1fbcb422c9e08e163b73bf2d193d4a52cb7a"
+      },
       "gpuwm/core/dudhia.py": {
         "size": 26244,
         "sha256": "a8999ced3d70df22a60c862275ffa8e14ffdcdc9e87fded7513a19ab340b4475"
@@ -357,6 +641,10 @@
       "gpuwm/nvrtc_ptx_cache.py": {
         "size": 14299,
         "sha256": "4246d1b1e1299b3f56711be94e3cb61f4b7b4bb6617856c5b5e1ce05f246911f"
+      },
+      "gpuwm/kernel_compile_notice.py": {
+        "size": 22604,
+        "sha256": "45c37684964cddc7d3bc7cdb1a4de61aae2c75276b7a28c28ca76721599d32ec"
       }
     },
     "3.0.14": {
@@ -376,13 +664,29 @@
         "size": 195238,
         "sha256": "7bf18938491564baeed983650bf6650ae612da3ea707f0acb52656495a044688"
       },
+      "gpuwm/physics_vertical_contract.py": {
+        "size": 18905,
+        "sha256": "43936246b26ed1c9859b87c3c583dd4aa4f15fe81935b2d1ea796a7c2a6ee72d"
+      },
+      "gpuwm/core/kf.py": {
+        "size": 68291,
+        "sha256": "570cd268bdde89b931f34addfa36423b4eb0b08cfb74345792f4302ca063e76f"
+      },
       "gpuwm/core/health_ledger.py": {
         "size": 23937,
         "sha256": "523d7c1c33abd3160786a72aa5b85c8331e23526a69bcd824ff08a0e032d62e3"
       },
+      "gpuwm/data_assets.py": {
+        "size": 29608,
+        "sha256": "1354d2b232f4fef3b76b5c8304304ddab7726096045820e6adbe663a0a9da245"
+      },
       "gpuwm/core/mynn_radiation.py": {
         "size": 8709,
         "sha256": "78416eddc8e19f10aa0d5e19d4acecdd25499d2c84a65c33859cdd1d4be99160"
+      },
+      "gpuwm/core/morrison_constants.py": {
+        "size": 5102,
+        "sha256": "1e40c65f760c4b5e6525a228eb286ff622ff627b8c1c240bc0968eaa13b492da"
       },
       "gpuwm/core/microphysics.py": {
         "size": 104584,
@@ -391,6 +695,10 @@
       "gpuwm/core/refl.py": {
         "size": 79991,
         "sha256": "cd7f0b4ef8d3253348748eee1e4ec5609eff58137ddb92adc8aa385a32763282"
+      },
+      "gpuwm/__init__.py": {
+        "size": 14771,
+        "sha256": "fc7c1deb74398410e747b9500dce8e67fda97fadc69a7169ef2e41ecef7a7573"
       },
       "gpuwm/core/mynn_sfclay.py": {
         "size": 11612,
@@ -407,6 +715,34 @@
       "gpuwm/core/mynn_pbl_runtime.py": {
         "size": 28742,
         "sha256": "3dd0a12249cc346e1e8e788600aed4000fd39acbc15e87cf55992d0d9ee5fc3a"
+      },
+      "gpuwm/core/myjpbl.py": {
+        "size": 17649,
+        "sha256": "ed0507fa8a3fac9054b2e82bb0693c25b5664951b174be6226d048ae9f782c02"
+      },
+      "gpuwm/core/myjsfc.py": {
+        "size": 9683,
+        "sha256": "e7f0957674b13dea0c9afb61a8216bf34b8e9352e6903a00de0478b08ff843dc"
+      },
+      "gpuwm/core/shinhong.py": {
+        "size": 21428,
+        "sha256": "79eff982f6a0ce0a4045f728d2dbd543de73c6b1db3ea276296a9845d27808a1"
+      },
+      "gpuwm/core/sase.py": {
+        "size": 108590,
+        "sha256": "16a466a605709e67b59acef82eb94142832920bc314552e57170afcb170a9a49"
+      },
+      "gpuwm/core/radiation_carriers.py": {
+        "size": 29352,
+        "sha256": "bd4083a5a0100f1accbdf6a97da462a6db85bf05a4aedd688a79a6575d0d4441"
+      },
+      "gpuwm/ingest/wrf_ozone.py": {
+        "size": 24717,
+        "sha256": "659fe66d2ff7457961c5ab81dc2c2b47dc9846714c21188b3fe68e3635c4edad"
+      },
+      "gpuwm/ingest/soil.py": {
+        "size": 99123,
+        "sha256": "87609314c884db1bf0f467ad85fb1fbcb422c9e08e163b73bf2d193d4a52cb7a"
       },
       "gpuwm/core/dudhia.py": {
         "size": 26051,
@@ -427,6 +763,10 @@
       "gpuwm/nvrtc_ptx_cache.py": {
         "size": 14299,
         "sha256": "4246d1b1e1299b3f56711be94e3cb61f4b7b4bb6617856c5b5e1ce05f246911f"
+      },
+      "gpuwm/kernel_compile_notice.py": {
+        "size": 22604,
+        "sha256": "45c37684964cddc7d3bc7cdb1a4de61aae2c75276b7a28c28ca76721599d32ec"
       }
     },
     "3.0.12": {
@@ -446,13 +786,29 @@
         "size": 195238,
         "sha256": "7bf18938491564baeed983650bf6650ae612da3ea707f0acb52656495a044688"
       },
+      "gpuwm/physics_vertical_contract.py": {
+        "size": 18905,
+        "sha256": "43936246b26ed1c9859b87c3c583dd4aa4f15fe81935b2d1ea796a7c2a6ee72d"
+      },
+      "gpuwm/core/kf.py": {
+        "size": 68291,
+        "sha256": "570cd268bdde89b931f34addfa36423b4eb0b08cfb74345792f4302ca063e76f"
+      },
       "gpuwm/core/health_ledger.py": {
         "size": 22442,
         "sha256": "00f279b2e944beec656af89866c9414d42af3e3f3d42d8fa5ad135435d2c8fa8"
       },
+      "gpuwm/data_assets.py": {
+        "size": 29608,
+        "sha256": "1354d2b232f4fef3b76b5c8304304ddab7726096045820e6adbe663a0a9da245"
+      },
       "gpuwm/core/mynn_radiation.py": {
         "size": 8709,
         "sha256": "78416eddc8e19f10aa0d5e19d4acecdd25499d2c84a65c33859cdd1d4be99160"
+      },
+      "gpuwm/core/morrison_constants.py": {
+        "size": 5102,
+        "sha256": "1e40c65f760c4b5e6525a228eb286ff622ff627b8c1c240bc0968eaa13b492da"
       },
       "gpuwm/core/microphysics.py": {
         "size": 103645,
@@ -461,6 +817,10 @@
       "gpuwm/core/refl.py": {
         "size": 79991,
         "sha256": "cd7f0b4ef8d3253348748eee1e4ec5609eff58137ddb92adc8aa385a32763282"
+      },
+      "gpuwm/__init__.py": {
+        "size": 14771,
+        "sha256": "fc7c1deb74398410e747b9500dce8e67fda97fadc69a7169ef2e41ecef7a7573"
       },
       "gpuwm/core/mynn_sfclay.py": {
         "size": 11612,
@@ -477,6 +837,34 @@
       "gpuwm/core/mynn_pbl_runtime.py": {
         "size": 28742,
         "sha256": "3dd0a12249cc346e1e8e788600aed4000fd39acbc15e87cf55992d0d9ee5fc3a"
+      },
+      "gpuwm/core/myjpbl.py": {
+        "size": 17649,
+        "sha256": "ed0507fa8a3fac9054b2e82bb0693c25b5664951b174be6226d048ae9f782c02"
+      },
+      "gpuwm/core/myjsfc.py": {
+        "size": 9683,
+        "sha256": "e7f0957674b13dea0c9afb61a8216bf34b8e9352e6903a00de0478b08ff843dc"
+      },
+      "gpuwm/core/shinhong.py": {
+        "size": 21428,
+        "sha256": "79eff982f6a0ce0a4045f728d2dbd543de73c6b1db3ea276296a9845d27808a1"
+      },
+      "gpuwm/core/sase.py": {
+        "size": 108590,
+        "sha256": "16a466a605709e67b59acef82eb94142832920bc314552e57170afcb170a9a49"
+      },
+      "gpuwm/core/radiation_carriers.py": {
+        "size": 29352,
+        "sha256": "bd4083a5a0100f1accbdf6a97da462a6db85bf05a4aedd688a79a6575d0d4441"
+      },
+      "gpuwm/ingest/wrf_ozone.py": {
+        "size": 24717,
+        "sha256": "659fe66d2ff7457961c5ab81dc2c2b47dc9846714c21188b3fe68e3635c4edad"
+      },
+      "gpuwm/ingest/soil.py": {
+        "size": 99123,
+        "sha256": "87609314c884db1bf0f467ad85fb1fbcb422c9e08e163b73bf2d193d4a52cb7a"
       },
       "gpuwm/core/dudhia.py": {
         "size": 20646,
@@ -501,6 +889,10 @@
       "gpuwm/nvrtc_ptx_cache.py": {
         "size": 14299,
         "sha256": "4246d1b1e1299b3f56711be94e3cb61f4b7b4bb6617856c5b5e1ce05f246911f"
+      },
+      "gpuwm/kernel_compile_notice.py": {
+        "size": 22604,
+        "sha256": "45c37684964cddc7d3bc7cdb1a4de61aae2c75276b7a28c28ca76721599d32ec"
       }
     }
   }

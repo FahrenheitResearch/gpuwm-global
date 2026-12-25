@@ -116,7 +116,8 @@ def test_a_lake_skin_follows_its_energy_budget_and_the_sea_is_held():
         np.asarray(f["swdown"], np.float64) * (1.0 - albedo)
         + emissivity * np.asarray(f["glw"], np.float64)
         - emissivity * STEFAN_BOLTZMANN * np.asarray(skin, np.float64) ** 4
-        - np.asarray(f["hfx"], np.float64)
+        # the surface layer's flux of potential temperature, as energy
+        - np.asarray(f["hfx"], np.float64) * (np.asarray(exchange.p_half[-1], np.float64) / 1e5) ** (287.0 / 1004.0)
         - LATENT_HEAT_VAPORIZATION * np.asarray(f["qfx"], np.float64)
     )
     expected = skin + elapsed * net / np.asarray(surface.heat_capacity_j_m2_k, np.float64)

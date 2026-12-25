@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import math
+import os
 from pathlib import Path
 
 import numpy as np
@@ -429,6 +430,37 @@ def world_tape_title(world, world_class: str) -> str:
     return f"{TAPE_TITLE}, world {world.label} ({world_class})"
 
 
+#: The coarsest map grid a door draws on when nothing is asked: half a degree, the one grid every door
+#: drew on before 0.5.4.  A run finer than that is drawn at its own spacing (:func:`map_grid_shape`).
+HALF_DEGREE_MAP_GRID = (360, 720)
+
+
+def map_grid_shape(cfg, nlat: int | None = None, nlon: int | None = None) -> tuple[int, int]:
+    """The regular latitude-longitude grid a tape is written on: what the caller asked, or, for what it
+    did not ask, the model's own Gaussian spacing, never coarser than half a degree.
+
+    Until 0.5.4 every door wrote its tapes at 0.5 degree (360 x 720) whatever the truncation, so a T799
+    (16.7 km) or T1023 (13.0 km) forecast was drawn at 55.6 km and its detail averaged away; T383 is
+    drawn on 576 x 1152, T1023 on 1536 x 3072, and T127 and T63 stay on 360 x 720.  One number given
+    fixes the other at twice or half it (the grid's points stay square).
+    """
+    from .spectral.grid import GaussianGrid
+
+    if nlat is None and nlon is None:
+        own_lat, own_lon = GaussianGrid.shape_for(
+            int(cfg.truncation), nlat=getattr(cfg, "nlat", None), nlon=getattr(cfg, "nlon", None),
+            dealias_factor=float(getattr(cfg, "dealias_factor", 1.5)))
+        nlat, nlon = max(HALF_DEGREE_MAP_GRID[0], own_lat), max(HALF_DEGREE_MAP_GRID[1], own_lon)
+    elif nlat is None:
+        nlat = max(2, int(nlon) // 2)
+    elif nlon is None:
+        nlon = 2 * int(nlat)
+    nlat, nlon = int(nlat), int(nlon)
+    if nlat < 2 or nlon < 2:
+        raise ValueError(f"a map grid needs at least 2 x 2 points, not {nlat} x {nlon}")
+    return nlat, nlon
+
+
 def model_grid_spacing_km(grid) -> float:
     """The Gaussian grid's spacing at the equator, km: one longitude step
     on the model's own sphere (52.1 km for T255's 768 columns)."""
@@ -485,11 +517,13 @@ def subsolar_point(world, clock, valid: datetime, seconds: float):
         from .clock import solar_declination_and_equation_of_time
 
         instant = valid.replace(tzinfo=timezone.utc)
-        declination, equation_min = solar_declination_and_equation_of_time(instant)
+        own = sun.orbit == "earth" and sun.obliquity_deg == _EARTH_OBLIQUITY_DEG
+        declination, equation_min = solar_declination_and_equation_of_time(instant, wrf_orbit=not own)
         midnight = instant.replace(hour=0, minute=0, second=0, microsecond=0)
         hour = (instant - midnight).total_seconds() / 3600.0
         longitude = 180.0 - (60.0 * hour + equation_min) / 4.0
-        how = ("the model's own sun (WRF radconst declination and equation of "
+        how = ("the model's own sun at the tape's valid time" if own else
+               "the model's own sun (WRF radconst declination and equation of "
                "time on its 365-day orbit) at the tape's valid time")
     else:
         declination = 0.0
@@ -901,6 +935,37 @@ def tape_start(clock, given: datetime | None) -> datetime:
     return given.replace(tzinfo=None)
 
 
+def middle_height_pressure(p_half, p_full, virtual_temperature) -> np.ndarray:
+    """The pressure at the middle height of every layer (top first, Pa, float32): what a tape's P + PB is.
+
+    A reader of a WRF tape takes the mean of a layer's two interface heights
+    for the height at the layer's pressure.  The model's layer pressure is
+    the geometric mean of the interfaces', and that surface lies above the
+    middle height wherever the air cools upward: phi(p_k) - phi_mid =
+    R (dT_v/dln p) L**2 / 8, L = ln(p_below / p_above)
+    (``HybridCoordinate.half_layer_thickness``).  On forty layers it is 2 m
+    at 500 hPa and 6 m at 250 hPa, and every height on a map was low by it.
+    So the pressure is moved to the middle height, p_k exp(T_v' L**2 / 8 T_v):
+    0.15 hPa at 500 hPa, 0.3 hPa at 250 hPa, 0.02 K in a temperature read
+    from T and P there.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    nz, last = len(p_full), len(p_full) - 1
+    out = np.empty(np.shape(p_full), dtype=np.float32)
+
+    def layer(k):
+        above, below = max(k - 1, 0), min(k + 1, last)
+        spread = np.log(p_full[below] / p_full[above])
+        slope = (virtual_temperature[below] - virtual_temperature[above]) / spread
+        depth = np.log(p_half[k + 1] / p_half[k])
+        out[k] = p_full[k] * np.exp(slope * depth * depth / (8.0 * virtual_temperature[k]))
+
+    with ThreadPoolExecutor(min(16, os.cpu_count() or 1)) as pool:
+        list(pool.map(layer, range(nz)))
+    return out
+
+
 #: The six fields a tape synthesizes from the spectral state on the model's
 #: own device; every other value on a tape is a copy of a state array the
 #: checkpoint carries, regridded on the host.
@@ -1159,7 +1224,7 @@ class TapeGrid:
             "XLONG": self.xlong.astype(np.float32),
             "T": up(theta - _THETA_OFFSET_K),
             "P": np.zeros((nz, ny_out, nx_out), dtype=np.float32),
-            "PB": up(p_full),
+            "PB": up(middle_height_pressure(p_half, p_full, virtual)),
             "PH": np.zeros((nz + 1, ny_out, nx_out), dtype=np.float32),
             "PHB": up(phi_half),
             "QVAPOR": up(tape_species["qv"]),
@@ -1353,8 +1418,8 @@ def export_wrfout(
     checkpoints,
     outdir: str | Path,
     *,
-    nlat: int,
-    nlon: int,
+    nlat: int | None = None,
+    nlon: int | None = None,
     start_date: str | None = None,
     overwrite: bool = False,
     bbox: tuple[float, float, float, float] | None = None,
@@ -1362,7 +1427,8 @@ def export_wrfout(
     world_statement: str | None = None,
 ) -> list[Path]:
     """Write one wrfout tape per checkpoint on a regular ``nlat`` x ``nlon``
-    grid (or its ``bbox`` window).  ``extra_planes(checkpoint, bundle,
+    grid (or its ``bbox`` window); either left out is the model's own
+    spacing, never coarser than half a degree (:func:`map_grid_shape`).  ``extra_planes(checkpoint, bundle,
     regrid)`` may return further 2-D planes on the Gaussian grid or already
     regridded (a plane of the tape's shape is taken as it is) to store under
     their own names: the renderer draws any stored 2-D variable as a
@@ -1385,6 +1451,7 @@ def export_wrfout(
 
     world = getattr(cfg, "world", None) or EARTH
     parse_start_date(start_date)
+    nlat, nlon = map_grid_shape(cfg, nlat, nlon)
     # The render kernels before anything else: a machine without them
     # refuses here, with the missing-door exit and the command that stages
     # them, rather than after the model is built.

@@ -209,12 +209,12 @@ def test_the_dated_sun_is_the_models_own_where_the_hour_angle_is_zero():
                   + math.cos(math.radians(lat)) * math.cos(declination) * math.cos(hour_angle))
         assert cosine == pytest.approx(1.0, abs=1e-12)
         assert -180.0 <= lon < 180.0
-        assert "radconst" in how
+        assert "own sun" in how
 
 
 def test_the_tilt_scales_the_sine_of_the_declination_and_an_equinox_holds_it_at_zero():
     valid = datetime(2026, 6, 21, 0)
-    earth_dec, _eq = solar_declination_and_equation_of_time(valid.replace(tzinfo=timezone.utc))
+    earth_dec, _eq = solar_declination_and_equation_of_time(valid.replace(tzinfo=timezone.utc), wrf_orbit=True)
     for tilt in (0.0, 10.0, 60.0, 90.0):
         world = _world(f'[world]\nlabel = "t"\n[world.sun]\nobliquity_deg = {tilt}\n')
         lat, _lon, _how = we.subsolar_point(world, DATED, valid, 0.0)
