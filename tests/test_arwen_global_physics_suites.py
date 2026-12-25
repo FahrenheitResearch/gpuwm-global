@@ -235,7 +235,7 @@ def test_an_engine_without_a_symbol_is_refused_naming_it():
     gaps = engine_gaps(options, importer=importer)
     assert any("gpuwm.core.sas.GfsSas" in gap for gap in gaps), gaps
     assert any("gpuwm.core.shcu_nscv" in gap and "cannot import" in gap for gap in gaps), gaps
-    with pytest.raises(RuntimeError, match=r"suite 'tempo_edmf' cannot run.*gpuwm>=3\.0\.8,<3\.1"):
+    with pytest.raises(RuntimeError, match=r"suite 'tempo_edmf' cannot run.*gpuwm>=3\.0\.8,<3\.2"):
         refuse_missing_engine(options, importer=importer)
 
 

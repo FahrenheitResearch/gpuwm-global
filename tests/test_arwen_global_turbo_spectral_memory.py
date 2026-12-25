@@ -6,8 +6,8 @@ Legendre tables, ``(T+1)**2 x nlat`` elements per layout (0.1 GB at T255
 float32, 6.4 GB at T1023).  Left out of the door's price, a run the door
 admitted on a card it fits without the part runs out of memory with it; a
 transposed layout that also kept its untransposed copy held twice what it
-read.  Neither is reachable with the part unset: the price and the tables
-are the default's then.
+read.  The part is on with nothing set since 0.5.4, so the price is due
+then too; only with the part off does a run hold and pay for none of it.
 """
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ def test_a_table_holds_only_the_dense_layouts_it_was_read_in():
     assert table.dense_resident(transposed=True) is transposed
 
 
-def test_the_door_prices_the_dense_tables_only_when_the_part_is_asked(monkeypatch):
+def test_the_door_prices_the_dense_tables_unless_the_part_is_off(monkeypatch):
     from arwen_global import sizing
     from arwen_global.config import load_config
     from arwen_global.configs_dir import config_root
@@ -54,6 +54,7 @@ def test_the_door_prices_the_dense_tables_only_when_the_part_is_asked(monkeypatc
     cfg = load_config(str(config_root() / "arwen_global_gdas_t255_native_sl_si_24h.toml"))
     estimate = sizing.estimate_global_memory(cfg)
     free = 30 * 2**30
+    monkeypatch.setenv("ARWEN_GLOBAL_TURBO_SPECTRAL", "0")
     plain = sizing.plan_run_memory(cfg, free, estimate)
     assert sizing.turbo_spectral_dense_bytes(255, estimate.nlat, 4) == 0
     monkeypatch.setenv("ARWEN_GLOBAL_TURBO_SPECTRAL", "1")
@@ -65,7 +66,11 @@ def test_the_door_prices_the_dense_tables_only_when_the_part_is_asked(monkeypatc
     assert priced.live_peak_bytes - plain.live_peak_bytes == dense
     assert priced.card_bytes - plain.card_bytes == dense
     assert priced.pool_limit_bytes - plain.pool_limit_bytes == dense
-    # The umbrella asks for it too.
+    # Nothing set is the default, which runs the part and pays the same.
     monkeypatch.delenv("ARWEN_GLOBAL_TURBO_SPECTRAL")
-    monkeypatch.setenv("ARWEN_GLOBAL_TURBO", "1")
     assert sizing.plan_run_memory(cfg, free, estimate).card_bytes == priced.card_bytes
+    # The umbrella turns it off, and asks for it.
+    monkeypatch.setenv("ARWEN_GLOBAL_TURBO", "0")
+    none = sizing.plan_run_memory(cfg, free, estimate)
+    monkeypatch.setenv("ARWEN_GLOBAL_TURBO", "1")
+    assert sizing.plan_run_memory(cfg, free, estimate).card_bytes - none.card_bytes == dense

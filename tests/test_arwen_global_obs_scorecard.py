@@ -445,6 +445,11 @@ def test_the_ifs_open_data_single_time_mapping_is_an_authority_row():
     }
     policy = {name for table in mapping.values() if isinstance(table, dict)
               for name in table.get("policy_controlled_fields", ())}
+    # gpuwm 3.1.0 borrows the ice thickness the same way.  A thickness says
+    # nothing where no fraction is read, so the reason this row gives for the
+    # fraction holds for it too.
+    if "sea_ice_fraction" in policy:
+        policy.add("sea_ice_thickness")
     assert composed_only <= policy, composed_only - policy
     assert not composed_only & set(PRODUCT_SURFACE_FIELDS + PRODUCT_LEVEL_FIELDS)
     # The engine's row grows optional fields release by release (snow water

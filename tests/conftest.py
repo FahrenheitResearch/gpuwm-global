@@ -256,6 +256,19 @@ os.environ.setdefault("ARWEN_GLOBAL_TURBO", "0")
 
 
 @pytest.fixture(autouse=True)
+def _each_test_starts_as_a_fresh_process(monkeypatch):
+    """An adjoint door puts its whole process on the earlier path
+    (``arwen_global.turbo.select_earlier_path``), and nothing puts it back.
+    THE BREAKAGE THIS PREVENTS: run in one process, the suite read WRF's
+    orbit, the 0.50 off-centring and no spectral part in every test after
+    the first adjoint window, and four tests of the defaults failed that
+    pass alone."""
+    turbo = sys.modules.get("arwen_global.turbo")
+    if turbo is not None:
+        monkeypatch.setattr(turbo, "_EARLIER_PATH", False)
+
+
+@pytest.fixture(autouse=True)
 def _cpu_only_marked_tests(request, monkeypatch):
     """`pytest.mark.cpu_only` sets the device switch for ONE test and puts it
     back, because a module that sets it at import time decides it for the

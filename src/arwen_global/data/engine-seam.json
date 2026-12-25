@@ -19,8 +19,8 @@
     },
     {
       "path": "gpuwm/config.py",
-      "size": 616204,
-      "sha256": "5f67d6957c821c4e98a694880a82476d346f65ee605e0cae18bbe2e6c2e6affe",
+      "size": 616398,
+      "sha256": "f481ea507a649cf41321391b1b67b4e4cf3646810f08fae8b1d9ba56a91e26b9",
       "reached": "DEFAULT_COLUMN_CHUNK, radiation_enabled, radiation_scheme_ids, RunConfig and SASE_PBL_SCHEME.  RunConfig IS constructed in carried npref, twice, inside its reference-state builders; no door of this package and no test calls those.  Against the cut revision the file differs by 1,130 lines at gpuwm 2.7.3 (308 at 2.7.0), 105 of them inside RunConfig, and RunConfig's own 2.7.0-to-2.7.3 movement is comment text with no field, default or validation changed.  From 2.8.0 to 2.8.5 RunConfig flips moist_cq to True and appends regional fields with off defaults; the native suite hands its schemes a namespace, never a RunConfig, and the four functions it binds here are unchanged"
     },
     {
